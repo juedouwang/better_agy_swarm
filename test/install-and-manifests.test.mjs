@@ -56,7 +56,7 @@ function fixture(t) {
 }
 
 test('default install uses copy on Windows and symlink on POSIX, reports target, board size, and providers', async t => {
-  const { pluginPath, dataDir, run, status } = fixture(t);
+  const { pluginPath, dataDir, config, run, status } = fixture(t);
   assert.equal((await status()).installed, false);
   await run([]);
   const report = await status();
@@ -67,7 +67,7 @@ test('default install uses copy on Windows and symlink on POSIX, reports target,
   assert.equal(report.wakeSidecarEnabled, false);
   assert.equal(report.sidecarEnabled, false);
   assert.equal(report.boardUiReady, true);
-  assert.equal(report.boardUiBytes, ['index.html', 'styles.css', 'app.js', 'graph.js'].reduce((bytes, file) => bytes + readFileSync(path.join(root, 'sidecars/board/ui', file)).length, 0));
+  assert.equal(report.boardUiBytes, ['index.html', 'styles.css', 'app.js', 'graph.js', 'creatures.js', 'agents.js', 'inspector.js'].reduce((bytes, file) => bytes + readFileSync(path.join(root, 'sidecars/board/ui', file)).length, 0));
   if (expectedMode === 'copy') {
     assert.ok(lstatSync(pluginPath).isDirectory());
     assert.deepEqual(readdirSync(pluginPath).sort(), runtime);
@@ -76,6 +76,13 @@ test('default install uses copy on Windows and symlink on POSIX, reports target,
     assert.equal(realpathSync(pluginPath), root);
   }
   assert.ok(report.detectedProviders.some(provider => provider.id === 'antigravity' && provider.available));
+  const legacy = JSON.stringify({ sidecars: { [name + '/wake']: { enabled: true } } });
+  writeFileSync(config, legacy);
+  await run(['--copy']);
+  assert.equal(readFileSync(config, 'utf8'), legacy);
+  const upgraded = await status();
+  assert.equal(upgraded.sidecarEnabled, false);
+  assert.equal(upgraded.wakeSidecarEnabled, true);
   await checkMcp(pluginPath);
   await run(['--uninstall']);
   assert.equal((await status()).installed, false);

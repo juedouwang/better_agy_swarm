@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 
 export function isSafeId(id) {
-  return typeof id === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(id) && !id.includes('..');
+  return typeof id === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(id) && !id.includes('..') && !/\s/.test(id);
 }
 
 export function assertSafeId(id) {
@@ -13,7 +13,7 @@ export function assertSafeId(id) {
 
 export function isSafeMemberName(name) {
   return typeof name === 'string' && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(name)
-    && name !== 'all' && name !== 'coordinator' && !name.startsWith('coordinator-');
+    && !/\s/.test(name) && name !== 'all' && name !== 'coordinator' && !name.startsWith('coordinator-');
 }
 
 export function getDataRoot(env = process.env) {

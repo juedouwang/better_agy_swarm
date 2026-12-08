@@ -8,5 +8,5 @@ export function stripHostInternalEnv(env = process.env) {
 }
 export function redactEnvMap(env) {
   return Object.fromEntries(Object.entries(env).map(([key, value]) => [key,
-    /token|secret|password|passwd|credential|api[_-]?key|private[_-]?key|authorization|cookie|csrf/i.test(key) ? '[REDACTED]' : value]));
+    /token|secret|password|passwd|credential|api[_-]?key|private[_-]?key|(?:^|_)key(?:_|$)|database[_-]?url|connection[_-]?string|authorization|cookie|csrf/i.test(key) ? '[REDACTED]' : value]));
 }

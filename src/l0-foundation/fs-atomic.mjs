@@ -28,7 +28,7 @@ export function readJsonl(filePath) {
   let text;
   try { text = readFileSync(filePath, 'utf8'); }
   catch (error) { if (error.code === 'ENOENT') return []; throw error; }
-  const lines = text.split('\n');
+  const lines = text.trimEnd().split('\n');
   return lines.flatMap((line, index) => {
     if (!line.trim()) return [];
     try { return [JSON.parse(line)]; }

@@ -75,6 +75,8 @@ test('atomic JSON writes, modes, fallback and JSONL partial record handling', t 
   assert.equal(readFileSync(log, 'utf8').split('\n').length, 3);
   writeFileSync(log, `${readFileSync(log, 'utf8')}\n{"partial":`);
   assert.deepEqual(readJsonl(log), [{ text: 'line\nbreak' }, { seq: 2 }]);
+  writeFileSync(log, `${readFileSync(log, 'utf8')}\n\n`);
+  assert.equal(readJsonl(log).length, 2);
   writeFileSync(log, '{bad}\n{"seq":2}\n');
   assert.throws(() => readJsonl(log), SyntaxError);
 });
@@ -201,7 +203,7 @@ test('posting recovers a partial append and metadata lag after interrupted write
   const { id, env, dir } = await swarm(t);
   const log = path.join(dir, 'board.jsonl');
   appendJsonl(log, { seq: 5, text: 'durable', sender: 'coordinator' });
-  writeFileSync(log, `${readFileSync(log, 'utf8')}{"seq":6`);
+  writeFileSync(log, `${readFileSync(log, 'utf8')}{"seq":6\n\n`);
   const post = await board.postMessage(id, { text: 'recovered', env });
   assert.equal(post.seq, 6);
   assert.equal(readJsonl(log).length, 2);
@@ -260,7 +262,7 @@ test('real git share and branch workspaces isolate changes, diff and clean up sa
   assert.equal(getRepoRoot(repo), repo);
   assert.match(getHeadCommit(repo), /^[a-f0-9]{40,64}$/);
   assert.deepEqual(provisionWorkspace({ mode: 'inherit', repoRoot: repo, swarmId: 'swarm', memberName: 'worker', env }),
-    { workspace: repo, mode: 'inherit', branch: null, managed: false });
+    { workspace: repo, mode: 'inherit', branch: null, managed: false, baseCommit: getHeadCommit(repo) });
   for (const mode of ['share', 'branch']) {
     const workspace = provisionWorkspace({ mode, repoRoot: repo, swarmId: 'swarm', memberName: mode, env });
     assert.equal(workspace.branch, `bswarm/swarm/${mode}`);
@@ -288,6 +290,24 @@ test('real git share and branch workspaces isolate changes, diff and clean up sa
   assert.equal(cleanupWorkspace({ workspace: repo, managed: false }), false);
   assert.throws(() => cleanupWorkspace({ workspace: repo, mode: 'branch', managed: true, repoRoot: repo, env }), /outside/);
 });
+test('CLI diff includes committed share worktree changes against the member base commit', async t => {
+  const { id, repo, env } = await swarm(t, { git: true });
+  const active = { ...env, BSWARM_SWARM_ID: id };
+  const { member } = cliRun(active, ['add', '--engine', 'codex', '--no-spawn', '--name', 'worker', '--brief', 'work', '--workspace', 'share'], repo);
+  assert.equal(member.baseCommit, getHeadCommit(repo));
+  assert.match(gitRun(member.workspace, ['branch', '--show-current']), /^bswarm\//);
+  writeFileSync(path.join(member.workspace, 'file.txt'), 'committed worker change\n');
+  gitRun(member.workspace, ['add', 'file.txt']);
+  gitRun(member.workspace, ['commit', '-m', 'worker change']);
+  assert.notEqual(getHeadCommit(member.workspace), member.baseCommit);
+  assert.equal(gitRun(member.workspace, ['status', '--porcelain']), '');
+  const diff = cliRun(active, ['diff', '--name', 'worker'], repo);
+  assert.match(diff.diff, /-original/);
+  assert.match(diff.diff, /\+committed worker change/);
+  assert.deepEqual(diff.changedFiles, ['file.txt']);
+  assert.equal(cliRun(active, ['diff', '--name', 'worker', '--base', 'HEAD'], repo).diff, '');
+});
+
 test('workspace provisioning refuses traversal, symlinks, nested repositories and preexisting paths', t => {
   const { temp, repo, env } = fixture(t, { git: true });
   assert.throws(() => provisionWorkspace({ mode: 'share', repoRoot: repo, swarmId: '../escape', memberName: 'worker', env }), /Unsafe/);
@@ -312,7 +332,7 @@ test('CLI end-to-end command surface, native resolution, managed kill and JSON e
   assert.equal(cliRun(nativeEnv, ['status'], repo).swarmId, state.swarmId);
   assert.equal(cliRun(active, ['title', 'Renamed'], repo).title, 'Renamed');
   cliRun(active, ['channel', 'create', 'team'], repo);
-  const added = cliRun(active, ['add', '--engine', 'codex', '--name', 'fix-1', '--brief', 'Fix the issue', '--workspace', 'share', '--model', 'test-model', '--channel', 'team'], repo);
+  const added = cliRun(active, ['add', '--engine', 'codex', '--no-spawn', '--name', 'fix-1', '--brief', 'Fix the issue', '--workspace', 'share', '--model', 'test-model', '--channel', 'team'], repo);
   assert.equal(added.member.model, 'test-model');
   assert.equal(existsSync(added.member.workspace), true);
   cliRun(active, ['join', '--name', 'fix-1', '--conversation', 'cli-worker'], repo);

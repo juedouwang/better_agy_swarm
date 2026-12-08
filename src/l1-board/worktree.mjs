@@ -31,7 +31,8 @@ export function provisionWorkspace({ mode = 'inherit', repoRoot, swarmId, member
   assertSafeId(swarmId);
   if (!isSafeMemberName(memberName)) throw new Error('Unsafe member name');
   const root = realpathSync(repoRoot);
-  if (mode === 'inherit') return { workspace: root, mode, branch: null, managed: false };
+  const baseCommit = isGitRepo(root) ? getHeadCommit(root) : null;
+  if (mode === 'inherit') return { workspace: root, mode, branch: null, managed: false, baseCommit };
   if (!['share', 'branch'].includes(mode)) throw new Error('Unknown workspace mode');
   exactRepo(root);
   getHeadCommit(root);
@@ -59,7 +60,7 @@ export function provisionWorkspace({ mode = 'inherit', repoRoot, swarmId, member
       git(root, ['clone', '--no-hardlinks', '--', root, workspace]);
       git(workspace, ['checkout', '-b', branch]);
     }
-    const result = { workspace: realpathSync(workspace), mode, branch, managed: true };
+    const result = { workspace: realpathSync(workspace), mode, branch, managed: true, baseCommit };
     writeJsonAtomic(markerPath(workspace), { ...result, repoRoot: root });
     return result;
   } catch (error) {

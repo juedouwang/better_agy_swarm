@@ -45,11 +45,15 @@ function appendPost(state, { sender = 'coordinator', text }, env) {
   // Repair a crash-truncated final record before appending a new complete record.
   let raw = '';
   try { raw = readFileSync(file, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  if (raw && !raw.endsWith('\n')) {
-    try { JSON.parse(raw.slice(raw.lastIndexOf('\n') + 1)); appendFileSync(file, '\n'); }
-    catch (error) {
+  if (raw.trim()) {
+    const end = raw.trimEnd().length;
+    const lastLineStart = raw.lastIndexOf('\n', end - 1) + 1;
+    try {
+      JSON.parse(raw.slice(lastLineStart, end));
+      if (!raw.endsWith('\n')) appendFileSync(file, '\n');
+    } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;
-      truncateSync(file, Buffer.byteLength(raw.slice(0, raw.lastIndexOf('\n') + 1)));
+      truncateSync(file, Buffer.byteLength(raw.slice(0, lastLineStart)));
     }
   }
   const seq = messages.reduce((maximum, message) => Math.max(maximum, message.seq), state.lastSeq || 0) + 1;
@@ -93,14 +97,16 @@ export function setTitle(id, { title, ...options } = {}) {
   return mutate(id, options, state => { state.title = title; });
 }
 export function addMember(id, options = {}) {
-  const { name, engine = 'antigravity', brief, model, workspace, mode = 'inherit', branch = null, managed = false, channel } = options;
+  const { name, engine = 'antigravity', brief, model, workspace, mode = 'inherit', branch = null, managed = false, channel, extraArgs = [], baseCommit = null } = options;
+  if (!Array.isArray(extraArgs) || extraArgs.some(arg => typeof arg !== 'string')) throw new Error('extraArgs must be a string array');
   if (!isSafeMemberName(name)) throw new Error(`Unsafe or reserved member name: ${name}`);
   if (typeof brief !== 'string' || !brief.trim()) throw new Error('Public brief is required');
   return mutate(id, options, (state, env) => {
     if (Object.hasOwn(state.members, name)) throw new Error(`Member already exists: ${name}`);
     if (channel) channelOf(state, channel);
     const member = { name, engine, brief, model: model || null, workspace: workspace || state.repoRoot,
-      mode, branch, managed, status: 'working', conversationId: null, joinedAt: new Date().toISOString() };
+      mode, branch, managed, baseCommit, extraArgs: [...extraArgs], sessionId: null, lastReadSeq: 0,
+      lastStepCount: 0, lastActivity: null, pid: null, turnCount: 0, error: null, status: 'working', conversationId: null, joinedAt: new Date().toISOString() };
     state.members[name] = member;
     if (channel) state.channels[channel].members.push(name);
     const briefPost = appendPost(state, { sender: 'coordinator', text: `@${name} ${brief}` }, env);
@@ -126,8 +132,9 @@ export async function joinMember(id, options = {}) {
 }
 export function updateMember(id, options = {}) {
   const { name, patch = {} } = options;
-  const allowed = new Set(['status', 'model', 'sessionId', 'lastReadSeq', 'error']);
+  const allowed = new Set(['status', 'engine', 'model', 'extraArgs', 'sessionId', 'lastReadSeq', 'lastStepCount', 'lastActivity', 'pid', 'turnCount', 'error']);
   for (const key of Object.keys(patch)) if (!allowed.has(key)) throw new Error(`Unsupported member field: ${key}`);
+  if (patch.extraArgs !== undefined && (!Array.isArray(patch.extraArgs) || patch.extraArgs.some(arg => typeof arg !== 'string'))) throw new Error('extraArgs must be a string array');
   if (patch.status && !['working', 'waiting', 'killed', 'error'].includes(patch.status)) throw new Error('Invalid member status');
   return mutate(id, options, state => {
     const member = memberOf(state, name);

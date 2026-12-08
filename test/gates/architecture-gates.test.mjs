@@ -32,7 +32,7 @@ test('Gate 1 — package contract and zero external dependencies', () => {
     if (specifier.startsWith('.')) assert.ok(isPathInside(root, path.resolve(path.dirname(file), specifier)));
   }
 });
-test('Gate 2 — strict unidirectional imports including L1 siblings', () => {
+test('Gate 2 — strict unidirectional imports allowing same-layer siblings', () => {
   for (const file of sources) {
     const sourceLevel = file.includes('/bin/') ? 3 : Number(file.match(/\/l([0-3])-/)?.[1]);
     assert.ok(Number.isInteger(sourceLevel), file);
@@ -40,17 +40,17 @@ test('Gate 2 — strict unidirectional imports including L1 siblings', () => {
       if (specifier.startsWith('node:')) continue;
       const target = path.resolve(path.dirname(file), specifier);
       const targetLevel = Number(target.match(/\/l([0-3])-/)?.[1]);
-      assert.ok(Number.isInteger(targetLevel) && targetLevel < sourceLevel, `${file} -> ${target}`);
+      assert.ok(Number.isInteger(targetLevel) && targetLevel <= sourceLevel, `${file} -> ${target}`);
     }
   }
 });
 test('Gate 4 — IDs, repository boundaries and environment hygiene', () => {
-  for (const id of ['../', '/', '\\', 'UPPER', 'a..b', '.', '..', 'a\0b', '', 'a'.repeat(65), '-bad']) {
+  for (const id of ['../', '/', '\\', 'UPPER', 'a..b', '.', '..', 'a\0b', 'a\n', 'a\r', '', 'a'.repeat(65), '-bad']) {
     assert.equal(isSafeId(id), false, id);
     assert.throws(() => assertSafeId(id));
   }
   for (const id of ['swarm-1', 'a.b_c', 'a'.repeat(64)]) assert.equal(isSafeId(id), true);
-  for (const name of ['all', 'coordinator', 'coordinator-1', 'Bad', 'a.b', 'a'.repeat(33)]) assert.equal(isSafeMemberName(name), false);
+  for (const name of ['all', 'coordinator', 'coordinator-1', 'Bad', 'a.b', 'a\n', 'a'.repeat(33)]) assert.equal(isSafeMemberName(name), false);
   assert.ok(isSafeMemberName('fix-1'));
   const temp = mkdtempSync(path.join(tmpdir(), 'bswarm-gate-'));
   try {

@@ -73,7 +73,7 @@ export function createMcpHandler({ env = process.env } = {}) {
       await board.postMessage(id, { sender: 'coordinator', text: `@${args.name} Retry your assigned task. ${member.brief || ''}`, env });
       return triggerWorkerWakeup({ swarmId: id, memberName: args.name, env });
     }
-    const selection = args.engine || args.variant ? resolveEngineAndVariant({ engine: args.engine || member.engine, variant: args.variant, model: args.model, profile: args.profile }, { repoRoot: state.repoRoot, env }) : null;
+    const selection = args.engine || args.variant ? resolveEngineAndVariant({ engine: args.engine, variant: args.variant, model: args.model, profile: args.profile }, { repoRoot: state.repoRoot, env }) : null;
     await stopWorkerProcess({ swarmId: id, memberName: args.name, env });
     if (args.action === 'kill') {
       const killed = await board.killMember(id, { name: args.name, env });

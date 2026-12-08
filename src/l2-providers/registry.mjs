@@ -124,11 +124,14 @@ export async function upsertVariant(engine, variant, options = {}) {
     if (variant.profile && (provider.adapter || engine) !== 'codex') throw new Error('Profiles require Codex');
     const config = readConfig(options);
     const entry = config.providers[engine] || {};
-    const variants = (entry.variants || []).filter(item => item.id !== variant.id);
-    variants.push({ ...variant, enabled: variant.enabled ?? true });
+    const variants = [...(entry.variants || [])];
+    const index = variants.findIndex(item => item.id === variant.id);
+    const updated = { enabled: true, ...variants[index], ...variant };
+    if (index === -1) variants.push(updated);
+    else variants[index] = updated;
     config.providers[engine] = { ...entry, variants };
     saveProviderConfig(config, options);
-    return { ...variant, source: 'custom', enabled: variant.enabled ?? true };
+    return { ...updated, source: 'custom' };
   });
 }
 

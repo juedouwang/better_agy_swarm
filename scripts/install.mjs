@@ -16,7 +16,7 @@ const legacyWakeKey = `${pluginName}/wake`;
 const sidecarKey = `${pluginName}/board`;
 const home = path.resolve(process.env.HOME || homedir());
 const configPath = path.join(home, '.gemini/config/config.json');
-const boardAssets = ['index.html', 'styles.css', 'app.js', 'graph.js'];
+const boardAssets = ['index.html', 'styles.css', 'app.js', 'graph.js', 'creatures.js', 'agents.js', 'inspector.js'];
 const runtimeFiles = [
   'plugin.json', 'mcp_config.json', 'LICENSE', 'README.md', 'assets', 'bin',
   'rules', 'sidecars', 'skills', 'src', 'package.json',
@@ -100,13 +100,13 @@ function status(pluginPath, repoRoot) {
   const installed = Boolean(mode) && hasManifest(pluginPath);
   const boardUiBytes = installed ? boardBytes(pluginPath) : 0;
   const cfg = readConfig().config;
-  const sidecarEnabled = cfg.sidecars?.[sidecarKey]?.enabled === true || cfg.sidecars?.[legacyWakeKey]?.enabled === true;
+  const sidecarEnabled = cfg.sidecars?.[sidecarKey]?.enabled === true;
   return {
     installed, mode, pluginPath, targetPath,
     boardUiReady: boardUiBytes > 0,
     boardUiBytes,
     sidecarEnabled,
-    wakeSidecarEnabled: sidecarEnabled,
+    wakeSidecarEnabled: sidecarEnabled || cfg.sidecars?.[legacyWakeKey]?.enabled === true,
     dataDir: getDataRoot(),
     detectedProviders: detectProviders({ repoRoot, env: { ...process.env, HOME: home } }),
   };

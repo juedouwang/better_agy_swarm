@@ -11,7 +11,7 @@ import { readJsonSafe, writeJsonAtomic } from '../../src/l0-foundation/fs-atomic
 import { prepareSpawn } from '../../src/l0-foundation/process-exec.mjs';
 import { redactSecrets } from '../../src/l0-foundation/redact.mjs';
 import * as board from '../../src/l1-board/board.mjs';
-import { cleanupWorkspace, getWorkspaceDiff } from '../../src/l1-board/worktree.mjs';
+import { cleanupWorkspace, provisionWorkspace } from '../../src/l1-board/worktree.mjs';
 import { providerSummary, resolveEngineAndVariant, upsertVariant, deleteVariant, upsertCustomProvider } from '../../src/l2-providers/registry.mjs';
 import { stopWorkerProcess, triggerWorkerWakeup, wakeMentionedWorkers } from '../../src/l2-providers/runner.mjs';
 import { activeSwarmId, exportArchive, readRawFiles, snapshot, workerDetail } from '../../src/l3-surfaces/board-view-model.mjs';
@@ -24,6 +24,9 @@ const STATIC = {
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
   '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
   '/graph.js': ['graph.js', 'application/javascript; charset=utf-8'],
+  '/creatures.js': ['creatures.js', 'application/javascript; charset=utf-8'],
+  '/agents.js': ['agents.js', 'application/javascript; charset=utf-8'],
+  '/inspector.js': ['inspector.js', 'application/javascript; charset=utf-8'],
 };
 
 function sidecarDataRoot(env) {
@@ -220,7 +223,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
     getSwarm(query = {}) {
       const conv = query.conversationId || dataEnv.ANTIGRAVITY_CONVERSATION_ID || '';
       const reqEnv = resolveEnv(conv);
-      const sinceSeq = Number(query.since_seq ?? query.since ?? 0); 
+      const sinceSeq = Number(query.since_seq ?? query.since ?? 0);
       const requestedId = query.swarmId || query.swarm_id || '';
       const snap = snapshot({ swarm_id: requestedId || undefined, since_seq: 0 }, reqEnv);
       const etag = createHash('sha256').update(`${conv}|${snap.etag}`).digest('hex').slice(0, 32);
@@ -294,7 +297,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
         return triggerWorkerWakeup({ swarmId: id, memberName: data.name, env: reqEnv });
       }
       if (data.action === 'switch') {
-        const selection = data.engine || data.variant ? resolveEngineAndVariant({ engine: data.engine || member.engine, variant: data.variant, model: data.model, profile: data.profile }, { repoRoot: state.repoRoot, env: reqEnv }) : null;
+        const selection = data.engine || data.variant ? resolveEngineAndVariant({ engine: data.engine, variant: data.variant, model: data.model, profile: data.profile }, { repoRoot: state.repoRoot, env: reqEnv }) : null;
         await stopWorkerProcess({ swarmId: id, memberName: data.name, env: reqEnv });
         const patch = { status: 'waiting', error: null };
         if (selection) { const { visual, ...fields } = selection; Object.assign(patch, fields); }
@@ -317,7 +320,6 @@ export function createBoardApiHandler({ env = process.env } = {}) {
       const state = board.getSwarmState(id, { env: reqEnv });
       const { visual, ...selection } = resolveEngineAndVariant({ engine: data.engine || (data.variant ? undefined : 'codex'), variant: data.variant, model: data.model, profile: data.profile, extraArgs: data.extra_args }, { repoRoot: state.repoRoot, env: reqEnv });
       const engine = selection.engine;
-      const { provisionWorkspace, cleanupWorkspace } = await import('../../src/l1-board/worktree.mjs');
       const workspace = provisionWorkspace({ mode: data.workspace || 'inherit', repoRoot: state.repoRoot, swarmId: id, memberName: data.name, env: reqEnv });
       let result;
       try {
@@ -357,7 +359,8 @@ export function createBoardApiHandler({ env = process.env } = {}) {
       } else if (key === 'extra_args') {
         if (!Array.isArray(value) || value.some(arg => typeof arg !== 'string')) throw new Error('Invalid extra_args');
       } else if (['since_seq', 'since', 'log_limit'].includes(key)) {
-        if (!Number.isSafeInteger(Number(value)) || Number(value) < 0) throw new Error('Invalid ' + key);
+        const numeric = typeof value === 'number' || (typeof value === 'string' && /^\d+$/.test(value));
+        if (!numeric || !Number.isSafeInteger(Number(value)) || Number(value) < 0) throw new Error('Invalid ' + key);
       } else if (['resetSession', 'include_diff', 'omitRaw'].includes(key)) {
         if (![true, false, 'true', 'false', '1', '0'].includes(value)) throw new Error('Invalid ' + key);
       } else if (typeof value !== 'string') throw new Error('Invalid ' + key);

@@ -4,274 +4,118 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Better Swarm</title>
-  <script src="/preload.js"></script>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/styles.css">
+  <script src="/preload.js"></script>
+  <script defer src="/creatures.js"></script>
+  <script defer src="/graph.js"></script>
+  <script defer src="/agents.js"></script>
+  <script defer src="/inspector.js"></script>
+  <script defer src="/app.js"></script>
 </head>
 <body>
-  <div id="loading" class="loading" data-testid="bswarm-loading" aria-live="polite" aria-busy="true">
-    <div class="skel-header">
-      <span class="skel skel-line" style="width: 44%; height: 14px"></span>
-      <span class="skel skel-line" style="width: 30%"></span>
+  <header class="shell-head">
+    <div class="identity">
+      <div class="brand"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2.5 21 7.5v9L12 21.5l-9-5v-9zM3 7.5l9 5 9-5M12 12.5v9M7.5 5l9 5v4.5" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/></svg>Better Swarm</div>
+      <span class="shell-divider" aria-hidden="true"></span>
+      <label class="swarm-choice"><span class="sr-only">Select swarm</span><select id="swarm-select" hidden></select><span id="swarm-label">No swarm selected</span></label>
+      <span id="connection" class="connection" role="status"><i class="status-dot"></i><span id="connection-text">Connecting</span></span>
     </div>
-    <div class="skel-tabs">
-      <span class="skel skel-tab"></span>
-      <span class="skel skel-tab"></span>
-      <span class="skel skel-tab"></span>
-      <span class="skel skel-tab"></span>
-    </div>
-    <div class="skel-rows" aria-hidden="true">
-      <div class="skel-stack"><span class="skel skel-line" style="width: 24%"></span><span class="skel skel-line" style="width: 86%"></span></div>
-      <div class="skel-stack"><span class="skel skel-line" style="width: 20%"></span><span class="skel skel-line" style="width: 72%"></span></div>
-    </div>
-    <p class="loading-caption">Connecting to Better Swarm…</p>
-  </div>
+    <nav class="tabs main-tabs" aria-label="Swarm views" role="tablist">
+      <button id="tab-hive" role="tab" aria-controls="view-hive" aria-selected="true" data-tab="hive">Hive</button>
+      <button id="tab-board" role="tab" aria-controls="view-board" aria-selected="false" tabindex="-1" data-tab="board">Board</button>
+      <button id="tab-members" role="tab" aria-controls="view-members" aria-selected="false" tabindex="-1" data-tab="members">Members</button>
+      <button id="tab-agents" role="tab" aria-controls="view-agents" aria-selected="false" tabindex="-1" data-tab="agents">Agents</button>
+      <button id="tab-raw" role="tab" aria-controls="view-raw" aria-selected="false" tabindex="-1" data-tab="raw">Raw</button>
+    </nav>
+  </header>
 
-  <div id="shell" class="board hidden" data-testid="bswarm-board">
-    <header class="header">
-      <div class="header-row">
-        <div class="title-wrap">
-          <h1 id="swarm-title" class="swarm-title" data-testid="bswarm-title">Better Swarm</h1>
-          <select id="swarm-select" class="swarm-select hidden" aria-label="Select swarm" data-testid="bswarm-swarm-select"></select>
-        </div>
-        <span id="live" class="live" role="status" title="Auto-updating" data-testid="bswarm-live">
-          <span class="live-dot" aria-hidden="true"></span>
-          <span id="live-label" class="live-label">Live</span>
-        </span>
-      </div>
-      <div id="swarm-meta" class="meta" data-testid="bswarm-meta"></div>
-      <nav class="tabs" role="tablist" aria-label="Swarm views" data-testid="bswarm-tabs">
-        <button type="button" role="tab" id="tabbtn-overview" aria-controls="tab-overview" aria-selected="true" data-tab="overview" class="tab active" data-testid="bswarm-tab-overview">Overview<span id="tab-badge-overview" class="tab-badge hidden"></span></button>
-        <button type="button" role="tab" id="tabbtn-feed" aria-controls="tab-feed" aria-selected="false" tabindex="-1" data-tab="feed" class="tab" data-testid="bswarm-tab-feed">Board<span id="tab-count-feed" class="tab-count"></span></button>
-        <button type="button" role="tab" id="tabbtn-members" aria-controls="tab-members" aria-selected="false" tabindex="-1" data-tab="members" class="tab" data-testid="bswarm-tab-members">Members<span id="tab-count-members" class="tab-count"></span></button>
-        <button type="button" role="tab" id="tabbtn-graph" aria-controls="tab-graph" aria-selected="false" tabindex="-1" data-tab="graph" class="tab" data-testid="bswarm-tab-graph">Graph</button>
-        <button type="button" role="tab" id="tabbtn-raw" aria-controls="tab-raw" aria-selected="false" tabindex="-1" data-tab="raw" class="tab" data-testid="bswarm-tab-raw">Raw</button>
-      </nav>
-    </header>
-
-    <main class="main">
-      <!-- Overview -->
-      <section id="tab-overview" class="tab-body active" role="tabpanel" aria-labelledby="tabbtn-overview" data-testid="bswarm-overview">
-        <div id="ov-status" class="ov-status"></div>
-        <div id="ov-attention" class="ov-attention hidden" role="list" aria-label="Attention"></div>
-        <div id="ov-workstreams" class="ov-section"></div>
-        <div id="ov-milestones" class="ov-section"></div>
-      </section>
-
-      <!-- Board -->
-      <section id="tab-feed" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-feed">
-        <div id="feed-toolbar" class="toolbar">
-          <div class="searchbar">
-            <label class="search">
-              <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.25"/><path d="m10.25 10.25 3.25 3.25"/></svg>
-              <input id="f-search" type="search" placeholder="Search board (#seq, @member, text)" aria-label="Search posts" autocomplete="off" data-testid="bswarm-search">
-            </label>
-            <button id="f-toggle" type="button" class="icon-btn filter-toggle" aria-expanded="false" aria-controls="filters" title="Filters" aria-label="Filters" data-testid="bswarm-filter-toggle">
-              <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h11M4.5 8h7M6.5 11.5h3"/></svg>
-              <span class="filter-dot" aria-hidden="true"></span>
-            </button>
+  <div id="workspace" class="workspace">
+    <main id="main">
+      <div id="swarm-empty" class="empty surface"><div id="empty-queen" class="empty-art" aria-hidden="true"></div><h1 id="empty-title">Connecting to Better Swarm</h1><p id="empty-hint">Loading your workspace…</p><button type="button" data-goto="agents">Set up Agents</button></div>
+      <section id="view-hive" role="tabpanel" aria-labelledby="tab-hive" data-needs-swarm hidden>
+        <header class="page-head"><div><p class="eyebrow">Swarm activity</p><h1 id="swarm-title"></h1></div><div id="hive-counts" class="count-strip"></div></header>
+        <div id="attention" class="attention" hidden></div>
+        <section class="surface stage-panel">
+          <header class="section-head"><div class="segmented" role="group" aria-label="Hive view"><button id="gview-hive" type="button" aria-pressed="true">Living Hive</button><button id="gview-mentions" type="button" aria-pressed="false">Mention Graph</button></div><span id="hive-exchange" class="stage-note"></span></header>
+          <div id="living-stage" class="living-stage">
+            <svg id="flight-lines" class="flight-lines" aria-label="Recent mention handoffs"></svg>
+            <div id="queen-row" class="queen-row"></div>
+            <div id="hive-workers" class="hive-workers"></div>
           </div>
-          <div id="channel-tabs" class="channel-tabs hidden" role="tablist" aria-label="Channels"></div>
-          <div id="filters" class="filters hidden">
-            <div class="toolbar-row">
-              <span class="select"><select id="f-agent" aria-label="Filter by poster"><option value="">From anyone</option></select></span>
-              <span class="select"><select id="f-mention" aria-label="Filter by recipient"><option value="">To anyone</option></select></span>
-              <span class="spacer"></span>
-              <label class="switch" title="Keep the newest post in view">
-                <input type="checkbox" id="f-autoscroll" checked><span class="switch-track" aria-hidden="true"></span><span>Follow</span>
-              </label>
+          <div id="graph-panel" hidden>
+            <svg id="mention-graph" class="graph" aria-label="Mention graph"></svg>
+            <div class="replay-toolbar">
+              <div class="cluster"><button id="replay-start" type="button" title="Jump to start" aria-label="Jump to start">|◀</button><button id="replay-back" type="button" aria-label="Previous post">◀</button><button id="replay-play" type="button" aria-label="Play replay">▶</button><button id="replay-fwd" type="button" aria-label="Next post">▶|</button></div>
+              <input id="replay-slider" type="range" min="0" max="0" value="0" aria-label="Replay position">
+              <button id="replay-live" type="button" aria-pressed="true">Live</button>
             </div>
-            <div id="agents" class="agents" role="group" aria-label="Filter by member"></div>
+            <div class="replay-meta"><span id="replay-label" class="mono" aria-live="polite"></span><label><input id="g-hide-inactive" type="checkbox"> Hide inactive</label><label><input id="g-all" type="checkbox"> Expand @all</label><select id="replay-speed" aria-label="Replay speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></div>
+            <div id="replay-caption" class="replay-caption" hidden></div>
           </div>
-        </div>
-        <div id="feed" class="feed" data-testid="bswarm-feed" aria-live="polite"></div>
-        <button id="jump-latest" type="button" class="jump hidden" data-testid="bswarm-jump-latest">
-          <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v9.5M4 9l4 4 4-4"/></svg>Latest
-        </button>
-        <form id="composer" class="composer" data-testid="bswarm-composer">
-          <div class="composer-row">
-            <textarea id="post-text" rows="1" placeholder="Post as Coordinator (@worker to wake)…" aria-label="Post message as Coordinator" required></textarea>
-            <button id="post-send" type="submit" class="primary-btn">Post</button>
-          </div>
-        </form>
+        </section>
+        <section class="milestone-section" aria-labelledby="milestone-title"><div class="section-heading"><h2 id="milestone-title">Recent milestones</h2><button type="button" class="text-button" data-goto="board">Open Board ↗</button></div><div id="milestones" class="milestones"></div></section>
       </section>
 
-      <!-- Members -->
-      <section id="tab-members" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-members">
-        <div id="members-toolbar" class="members-toolbar">
-          <span id="members-summary" class="members-summary"></span>
-          <span class="spacer"></span>
-          <label id="show-killed-wrap" class="switch hidden">
-            <input type="checkbox" id="m-show-killed"><span class="switch-track" aria-hidden="true"></span><span id="show-killed-label">Show killed</span>
-          </label>
-        </div>
-        <div id="members" class="members" data-testid="bswarm-members" role="list"></div>
+      <section id="view-board" role="tabpanel" aria-labelledby="tab-board" data-needs-swarm hidden>
+        <header class="page-head"><div><h1>Handoff Board</h1><p id="post-count" class="muted"></p></div><button id="jump-latest" type="button">Latest post ↓</button></header>
+        <form id="composer" class="composer surface"><label class="sr-only" for="post-text">Post as Coordinator</label><textarea id="post-text" rows="2" placeholder="Post as Coordinator. Use @name to hand off work." required></textarea><div class="composer-foot"><span id="post-note" class="muted"></span><button type="submit" class="primary">Post message</button></div></form>
+        <div class="board-filters"><input id="f-search" type="search" placeholder="Search posts, @members or #seq" aria-label="Search posts"><select id="f-channel" aria-label="Filter by channel"><option value="">All channels</option></select></div>
+        <div id="member-chips" class="chips" aria-label="Filter by member"></div><div id="pair-filter" class="pair-filter" hidden><span id="pair-label"></span><button id="pair-clear" class="text-button" type="button">Clear pair</button></div>
+        <div id="message-list" class="message-list" aria-label="Board posts"></div>
       </section>
 
-      <!-- Graph -->
-      <section id="tab-graph" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-graph">
-        <div class="player">
-          <div class="player-row">
-            <div class="btn-group" role="group" aria-label="Replay">
-              <button id="replay-start" type="button" class="icon-btn" title="Jump to start" aria-label="Jump to start">
-                <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 3.5v9"/><path class="fill" d="M12.5 3.8v8.4a.4.4 0 0 1-.62.33L6.3 8.33a.4.4 0 0 1 0-.66l5.58-4.2a.4.4 0 0 1 .62.33z"/></svg>
-              </button>
-              <button id="replay-back" type="button" class="icon-btn" title="Previous post" aria-label="Previous post">
-                <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg>
-              </button>
-              <button id="replay-play" type="button" class="icon-btn play" title="Play / pause replay" aria-label="Play replay" data-testid="bswarm-replay-play"></button>
-              <button id="replay-fwd" type="button" class="icon-btn" title="Next post" aria-label="Next post">
-                <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
-              </button>
-            </div>
-            <input id="replay-slider" class="slider" type="range" min="0" max="0" value="0" aria-label="Replay position">
-            <button id="replay-live" type="button" class="pill-btn on" aria-pressed="true"><span class="live-dot" aria-hidden="true"></span>Live</button>
-          </div>
-          <div class="player-row sub">
-            <span id="replay-label" class="replay-label"></span>
-            <span class="spacer"></span>
-            <div class="segmented" role="group" aria-label="Graph mode">
-              <button type="button" id="gview-hive" data-gview="hive" class="gview-btn on" aria-pressed="true">Hive</button>
-              <button type="button" id="gview-mentions" data-gview="mentions" class="gview-btn" aria-pressed="false">Mentions</button>
-            </div>
-            <label class="switch" title="Hide killed and inactive members">
-              <input type="checkbox" id="g-hide-inactive"><span class="switch-track" aria-hidden="true"></span><span>Hide inactive</span>
-            </label>
-            <label class="switch" title="Draw @all broadcasts as edges">
-              <input type="checkbox" id="g-all"><span class="switch-track" aria-hidden="true"></span><span>Expand @all</span>
-            </label>
-            <span class="select sm"><select id="replay-speed" aria-label="Replay speed">
-              <option value="0.5">0.5×</option>
-              <option value="1" selected>1×</option>
-              <option value="2">2×</option>
-              <option value="4">4×</option>
-              <option value="8">8×</option>
-            </select></span>
-          </div>
-        </div>
-        <div id="hive" class="hive" data-testid="bswarm-hive"></div>
-        <svg id="graph" class="graph hidden" data-testid="bswarm-graph" preserveAspectRatio="xMidYMin meet" role="img" aria-label="Mention topology"></svg>
-        <div id="replay-caption" class="msg replay-caption hidden" aria-live="polite"></div>
+      <section id="view-members" role="tabpanel" aria-labelledby="tab-members" data-needs-swarm hidden>
+        <header class="page-head"><div><h1>Members</h1><p id="member-count" class="muted"></p></div><div class="cluster"><label class="checkbox"><input id="m-show-killed" type="checkbox"> Show killed</label><button id="close-swarm" class="danger" type="button">Close Swarm</button></div></header>
+        <details id="add-worker" class="surface add-worker"><summary>Add worker</summary><form id="add-form" class="editor">
+          <div class="form-grid"><label>Name<input name="name" required maxlength="32" pattern="[a-z0-9][a-z0-9_\-]*" placeholder="worker-name"></label><label>Workspace<select name="workspace"><option value="inherit">Current workspace</option><option value="share">Isolated worktree</option></select></label><label>Engine<select id="add-engine" name="engine" required></select></label><label>Variant<select id="add-variant" name="variant" required></select></label></div>
+          <label>Public brief<textarea name="brief" rows="2" required></textarea></label><div class="form-foot"><button type="submit" class="primary">Add worker</button></div>
+        </form></details>
+        <div id="member-groups"></div>
       </section>
 
-      <!-- Raw -->
-      <section id="tab-raw" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-raw">
-        <div class="raw-toolbar">
-          <div class="segmented" role="group" aria-label="Raw file">
-            <button type="button" data-raw="members" class="raw-btn on" aria-pressed="true">members.json</button>
-            <button type="button" data-raw="board" class="raw-btn" aria-pressed="false">board.jsonl</button>
-            <button type="button" data-raw="archive" class="raw-btn" aria-pressed="false">archive.md</button>
-          </div>
-          <span class="spacer"></span>
-          <button id="raw-copy" type="button" class="ghost-btn">
-            <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5v-1.5a1.5 1.5 0 0 0-1.5-1.5H4a1.5 1.5 0 0 0-1.5 1.5v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg><span id="raw-copy-label">Copy</span>
-          </button>
-        </div>
-        <div id="raw-meta" class="raw-meta"></div>
-        <pre id="raw" class="raw" data-testid="bswarm-raw" tabindex="0"></pre>
+      <section id="view-agents" role="tabpanel" aria-labelledby="tab-agents" hidden>
+        <header class="page-head"><div><p class="eyebrow">Worker engines</p><h1>Agents</h1><p class="muted">Manage local CLI engines and choose the variants available to your swarm.</p></div><button id="refresh-agents" type="button">Refresh engines</button></header>
+        <div id="agent-families" class="families"></div>
+        <div id="agent-detail" class="agent-detail" hidden></div>
+        <div id="agent-editor" hidden></div>
+      </section>
+
+      <section id="view-raw" role="tabpanel" aria-labelledby="tab-raw" data-needs-swarm hidden>
+        <header class="page-head"><div><h1>Raw</h1><p class="muted">On-disk board and roster for this swarm.</p></div><div class="cluster"><button id="raw-copy" type="button">Copy file</button><button id="raw-export" class="primary" type="button">Export Markdown</button></div></header>
+        <div class="segmented raw-files" role="group" aria-label="Raw file"><button type="button" data-raw="members" aria-pressed="true">members.json</button><button type="button" data-raw="board" aria-pressed="false">board.jsonl</button></div>
+        <pre id="raw-content" class="code-block"></pre>
       </section>
     </main>
+
+    <button id="inspector-backdrop" class="inspector-backdrop" type="button" aria-label="Dismiss Inspector" hidden></button>
+    <aside id="inspector" class="inspector" aria-labelledby="inspector-title" hidden>
+      <div class="inspector-head"><div><p class="eyebrow">Inspector</p><h2 id="inspector-title">Worker</h2></div><button id="inspector-close" class="icon-button" type="button" aria-label="Close Inspector">×</button></div>
+      <div id="inspector-member" class="inspector-member"></div>
+      <div class="tabs inspector-tabs" aria-label="Inspector views" role="tablist">
+        <button id="inspect-tab-stream" type="button" role="tab" aria-controls="inspect-stream" aria-selected="true" data-inspect="stream">Stream</button>
+        <button id="inspect-tab-diff" type="button" role="tab" aria-controls="inspect-diff" aria-selected="false" tabindex="-1" data-inspect="diff">Diff</button>
+        <button id="inspect-tab-controls" type="button" role="tab" aria-controls="inspect-controls" aria-selected="false" tabindex="-1" data-inspect="controls">Direct &amp; Controls</button>
+      </div>
+      <p id="inspector-error" class="notice error" role="status" hidden></p>
+      <div class="inspector-body">
+        <section id="inspect-stream" role="tabpanel" aria-labelledby="inspect-tab-stream">
+          <div class="inspector-toolbar"><select id="stream-kind" aria-label="Stream format"><option value="steps">Tool steps</option><option value="jsonl">Raw JSONL</option><option value="native">Native transcript</option></select><button id="worker-refresh" type="button">Refresh</button></div><div id="stream-content"></div>
+        </section>
+        <section id="inspect-diff" role="tabpanel" aria-labelledby="inspect-tab-diff" hidden><div id="diff-content"></div></section>
+        <section id="inspect-controls" role="tabpanel" aria-labelledby="inspect-tab-controls" hidden>
+          <div id="worker-controls">
+            <form id="direct-form" class="control-section"><label for="direct-text">Direct message</label><textarea id="direct-text" rows="2" placeholder="Send a private correction" required></textarea><button class="primary" type="submit">Send direct message</button></form><div id="direct-history"></div>
+            <form id="switch-form" class="control-section"><h3>Switch worker variant</h3><label>Engine<select id="switch-engine" required></select></label><label>Variant<select id="switch-variant" required></select></label><label class="checkbox"><input id="reset-session" type="checkbox"> Start a fresh session</label><button type="submit">Switch worker</button></form>
+            <div class="cluster control-section"><button id="worker-retry" type="button">Retry</button><button id="worker-native" type="button" hidden>Open Native Conversation</button><button id="worker-kill" class="danger" type="button">Kill worker</button></div>
+          </div>
+          <div id="takeover" class="control-section" hidden><h3>Terminal takeover</h3><p id="takeover-shell" class="muted"></p><pre id="takeover-command" class="code-block"></pre><button id="takeover-copy" type="button">Copy command</button></div>
+        </section>
+      </div>
+    </aside>
   </div>
 
-  <!-- Empty state -->
-  <section id="empty" class="empty hidden" data-testid="bswarm-empty">
-    <div class="empty-card">
-      <svg class="empty-icon" width="56" height="56" viewBox="0 0 96 96" aria-hidden="true">
-        <g class="links">
-          <line x1="48" y1="26" x2="25" y2="66"/>
-          <line x1="48" y1="26" x2="71" y2="66"/>
-          <line x1="25" y1="66" x2="71" y2="66"/>
-        </g>
-        <circle class="node" cx="48" cy="26" r="9"/>
-        <circle class="node" cx="25" cy="66" r="8"/>
-        <circle class="node" cx="71" cy="66" r="8"/>
-      </svg>
-      <h2 class="empty-title">No active Better Swarm</h2>
-      <p class="empty-body">Start one with <code>/bswarm</code> combining Codex, Claude Code, OpenCode, or native Antigravity workers.</p>
-      <p class="empty-hint"><span class="live-dot" aria-hidden="true"></span>Watching for a swarm</p>
-    </div>
-  </section>
-
-  <!-- Worker Detail Drawer -->
-  <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
-  <aside id="drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-title" data-testid="bswarm-drawer">
-    <header class="drawer-head">
-      <div class="drawer-title-wrap">
-        <h2 id="drawer-title" class="drawer-title">Worker</h2>
-        <div id="drawer-badges" class="drawer-badges"></div>
-      </div>
-      <button id="drawer-close" type="button" class="icon-btn" aria-label="Close worker drawer">
-        <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
-      </button>
-    </header>
-    <div id="drawer-meta" class="drawer-meta"></div>
-    <div id="drawer-takeover" class="drawer-takeover hidden">
-      <div class="takeover-head">
-        <span>Terminal takeover</span>
-        <button id="copy-takeover" type="button" class="ghost-btn sm">Copy command</button>
-      </div>
-      <pre id="takeover-cmd" class="takeover-cmd"></pre>
-    </div>
-    <nav class="tabs drawer-tabs" role="tablist" aria-label="Worker detail views">
-      <button type="button" role="tab" id="dtabbtn-stream" aria-controls="dtab-stream" aria-selected="true" data-dtab="stream" class="tab active">Stream</button>
-      <button type="button" role="tab" id="dtabbtn-diff" aria-controls="dtab-diff" aria-selected="false" tabindex="-1" data-dtab="diff" class="tab">Diff</button>
-      <button type="button" role="tab" id="dtabbtn-direct" aria-controls="dtab-direct" aria-selected="false" tabindex="-1" data-dtab="direct" class="tab">Direct &amp; Controls</button>
-    </nav>
-    <div class="drawer-body">
-      <section id="dtab-stream" class="dtab-body active">
-        <div id="drawer-error" class="ov-sys error hidden"></div>
-        <div class="drawer-toolbar">
-          <label class="switch">
-            <input type="checkbox" id="d-raw-logs"><span class="switch-track" aria-hidden="true"></span><span>Raw JSONL</span>
-          </label>
-          <span class="spacer"></span>
-          <button id="d-refresh" type="button" class="ghost-btn sm">Refresh</button>
-        </div>
-        <ol id="d-steps" class="steps"></ol>
-        <pre id="d-raw-pre" class="raw hidden"></pre>
-      </section>
-      <section id="dtab-diff" class="dtab-body">
-        <ul id="d-changed" class="changed-files"></ul>
-        <p id="d-diff-note" class="muted hidden"></p>
-        <div id="d-diff-view" class="diff-view"></div>
-      </section>
-      <section id="dtab-direct" class="dtab-body">
-        <form id="direct-form" class="action-card">
-          <label for="direct-text" class="action-label">Private follow-up</label>
-          <p class="action-hint">Resumes the worker's CLI session privately without posting to the public board.</p>
-          <textarea id="direct-text" rows="3" placeholder="Ask or instruct this worker privately…" required></textarea>
-          <div class="action-row">
-            <button id="direct-send" type="submit" class="primary-btn">Send privately</button>
-          </div>
-        </form>
-        <div id="d-direct-history" class="direct-history"></div>
-        <form id="switch-form" class="action-card">
-          <div class="action-label">Switch Engine / Model</div>
-          <div class="switch-grid">
-            <label>Engine<select id="d-engine"></select></label>
-            <label>Model<input id="d-model" placeholder="Provider default"></label>
-          </div>
-          <label class="switch">
-            <input type="checkbox" id="d-reset-session"><span class="switch-track" aria-hidden="true"></span><span>Reset session ID</span>
-          </label>
-          <div class="action-row">
-            <button id="d-switch-btn" type="submit" class="secondary-btn">Apply switch</button>
-          </div>
-        </form>
-        <div class="action-card action-buttons">
-          <button id="d-retry" type="button" class="secondary-btn">Retry turn</button>
-          <button id="d-open-conv" type="button" class="secondary-btn hidden">Open conversation</button>
-          <span class="spacer"></span>
-          <button id="d-kill" type="button" class="danger-btn">Kill worker</button>
-          <button id="d-kill-confirm" type="button" class="danger-btn hidden">Confirm kill</button>
-          <button id="d-kill-cancel" type="button" class="ghost-btn hidden">Cancel</button>
-        </div>
-      </section>
-    </div>
-  </aside>
-
-  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-
-  <script src="/graph.js"></script>
-  <script src="/app.js"></script>
+  <dialog id="confirm" aria-labelledby="confirm-title"><form method="dialog"><h2 id="confirm-title"></h2><p id="confirm-text"></p><div class="form-foot"><button value="cancel" autofocus>Cancel</button><button id="confirm-action" class="danger" value="confirm">Confirm</button></div></form></dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
 </body>
 </html>

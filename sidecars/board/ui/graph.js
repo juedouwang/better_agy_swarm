@@ -15,10 +15,6 @@
     return ENGINE_LABELS[engine] || engine || 'worker';
   }
 
-  function esc(s) {
-    return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  }
-
   function svgEl(tag, attrs = {}, text) {
     const el = document.createElementNS(SVG_NS, tag);
     for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
@@ -26,9 +22,9 @@
     return el;
   }
 
-  function createGraphController({ hiveContainer, svgElNode, captionEl, onOpenWorker }) {
+  function createGraphController({ svgElNode, captionEl, onOpenWorker, onPair }) {
     let snap = null;
-    let mode = 'hive'; // 'hive' | 'mentions'
+    let visible = false;
     let hideInactive = false;
     let expandAll = false;
     let speed = 1;
@@ -85,28 +81,11 @@
       return { members: visibleMembers, posts, slice, total, currentPost, activeNames, edges: [...edges.values()], broadcasts };
     }
 
-    function renderHive(ctx) {
-      hiveContainer.innerHTML = ctx.members.map(m => {
-        const isHot = ctx.currentPost && (m.name === ctx.currentPost.sender || (ctx.currentPost.recipients || []).includes(m.name));
-        const bcast = ctx.broadcasts.get(m.name) || 0;
-        const cls = ['hive-cell', isHot ? 'hot' : '', m.status === 'killed' ? 'killed' : ''].filter(Boolean).join(' ');
-        const usageText = m.usage ? ` · ${Number(m.usage.input_tokens || 0) + Number(m.usage.output_tokens || 0)} tok` : '';
-        return `<div class="${cls}" data-worker="${esc(m.name)}">
-          <div class="hive-cell-top">
-            <span class="status-dot ${esc(m.status)}"></span>
-            <span class="hive-cell-name">${esc(m.name)}</span>
-            <span class="engine-badge ${esc(m.engine)}">${esc(engineLabel(m.engine))}</span>
-          </div>
-          <div class="hive-cell-sub">${esc(m.status)}${m.stepCount ? ` · ${m.stepCount} steps` : ''}${usageText}${bcast ? ` · @all ${bcast}` : ''}</div>
-          <div class="hive-cell-sub">${esc(m.activity || (m.brief ? String(m.brief).slice(0, 64) : 'Coordinator'))}</div>
-        </div>`;
-      }).join('') || '<div class="muted">No members yet.</div>';
-      for (const card of hiveContainer.querySelectorAll('.hive-cell[data-worker]')) {
-        card.addEventListener('click', () => {
-          const name = card.dataset.worker;
-          if (name && name !== 'coordinator') onOpenWorker(name);
-        });
-      }
+    function makeClickable(element, action) {
+      element.addEventListener('click', action);
+      element.addEventListener('keydown', event => {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); action(); }
+      });
     }
 
     function renderMentions(ctx) {
@@ -171,7 +150,10 @@
           class: ['edge', e.direct === 0 ? 'via-all' : '', isCurrent ? 'cur' : ''].filter(Boolean).join(' '),
           'stroke-width': Math.min(4.5, 1 + Math.log2(Math.max(1, total))),
           'marker-end': 'url(#bswarm-arrow)',
+          tabindex: 0, role: 'button', 'aria-label': `${e.from} to ${e.to}, ${total} handoffs`,
         });
+        const last = ctx.slice.findLast(post => post.sender === e.from && post.recipients?.includes(e.to));
+        makeClickable(pathNode, () => onPair(e.from, e.to, last?.seq));
         svgElNode.append(pathNode);
         const lx = (a.x + 2 * mx + b.x) / 4;
         const ly = (a.y + 2 * my + b.y) / 4;
@@ -194,33 +176,27 @@
         const label = `${m.name} (${engineLabel(m.engine)})`;
         const short = label.length > 17 ? `${label.slice(0, 16)}…` : label;
         g.append(svgEl('text', { x: 24, y: p.h / 2 + 4, class: 'node-label' }, short));
-        g.addEventListener('click', () => {
-          if (m.name !== 'coordinator') onOpenWorker(m.name);
-        });
+        if (m.name !== 'coordinator') {
+          g.setAttribute('tabindex', '0');
+          g.setAttribute('role', 'button');
+          g.setAttribute('aria-label', `Inspect ${m.name}`);
+          makeClickable(g, () => onOpenWorker(m.name));
+        }
         svgElNode.append(g);
       }
     }
 
     function renderCaption(ctx) {
-      if (!ctx.currentPost || live) {
-        captionEl.classList.add('hidden');
-        return;
-      }
-      captionEl.classList.remove('hidden');
-      captionEl.innerHTML = `<div class="msg-head">
-        <span class="msg-who"><span class="msg-author">@${esc(ctx.currentPost.sender)}</span></span>
-        <span class="ts">#${ctx.currentPost.seq}</span>
-      </div>
-      <div class="msg-body">${esc(ctx.currentPost.text)}</div>`;
+      captionEl.hidden = !ctx.currentPost || live;
+      if (captionEl.hidden) return;
+      const post = ctx.currentPost;
+      captionEl.textContent = `#${post.seq} · ${post.sender} — ${post.text}`;
     }
 
     function render() {
-      if (!snap?.swarm) return;
+      if (!visible || !snap?.swarm) return;
       const ctx = computeState();
-      hiveContainer.classList.toggle('hidden', mode !== 'hive');
-      svgElNode.classList.toggle('hidden', mode !== 'mentions');
-      if (mode === 'hive') renderHive(ctx);
-      else renderMentions(ctx);
+      renderMentions(ctx);
       renderCaption(ctx);
 
       const slider = document.getElementById('replay-slider');
@@ -237,12 +213,12 @@
           : `Replay ${replayIndex} / ${ctx.total}${ctx.currentPost ? ` (#${ctx.currentPost.seq} ${ctx.currentPost.sender})` : ''}`;
       }
       if (playBtn) {
+        playBtn.setAttribute('aria-label', playing ? 'Pause replay' : 'Play replay');
         playBtn.innerHTML = playing
           ? '<svg class="icon" width="14" height="14" viewBox="0 0 16 16"><rect class="fill" x="4" y="3.5" width="2.75" height="9" rx=".75"/><rect class="fill" x="9.25" y="3.5" width="2.75" height="9" rx=".75"/></svg>'
           : '<svg class="icon" width="14" height="14" viewBox="0 0 16 16"><path class="fill" d="M5 3.6v8.8a.5.5 0 0 0 .76.43l7-4.4a.5.5 0 0 0 0-.86l-7-4.4A.5.5 0 0 0 5 3.6z"/></svg>';
       }
       if (liveBtn) {
-        liveBtn.classList.toggle('on', live);
         liveBtn.setAttribute('aria-pressed', String(live));
       }
     }
@@ -262,18 +238,6 @@
     }
 
     function bindControls() {
-      document.getElementById('gview-hive')?.addEventListener('click', () => {
-        mode = 'hive';
-        document.getElementById('gview-hive').classList.add('on');
-        document.getElementById('gview-mentions').classList.remove('on');
-        render();
-      });
-      document.getElementById('gview-mentions')?.addEventListener('click', () => {
-        mode = 'mentions';
-        document.getElementById('gview-mentions').classList.add('on');
-        document.getElementById('gview-hive').classList.remove('on');
-        render();
-      });
       document.getElementById('g-hide-inactive')?.addEventListener('change', e => {
         hideInactive = e.target.checked;
         render();
@@ -332,13 +296,21 @@
     }
 
     bindControls();
+    let graphWidth = 0;
+    new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width === graphWidth) return;
+      graphWidth = entry.contentRect.width;
+      render();
+    }).observe(svgElNode);
 
     return {
       update(nextSnap) {
         snap = nextSnap;
         render();
       },
-      render,
+      setVisible(next) { visible = next; if (!next) stop(); },
+      pause: stop,
+      reset() { stop(); live = true; replayIndex = 0; snap = null; },
     };
   }
 

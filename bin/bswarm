@@ -81,7 +81,7 @@ async function main({ options: o, positional: p }) {
       if (!Object.hasOwn(state.members, name) || name === 'coordinator') throw new Error('Unknown worker');
       const patch = {};
       if (o.engine || o.variant) {
-        const { visual, ...selection } = resolveEngineAndVariant({ engine: o.engine || state.members[name].engine, variant: o.variant, model: o.model, profile: o.profile }, { repoRoot: state.repoRoot });
+        const { visual, ...selection } = resolveEngineAndVariant({ engine: o.engine, variant: o.variant, model: o.model, profile: o.profile }, { repoRoot: state.repoRoot });
         Object.assign(patch, selection);
       }
       if (o.model !== undefined) patch.model = o.model || null;

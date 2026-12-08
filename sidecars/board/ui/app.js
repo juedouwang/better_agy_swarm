@@ -2,716 +2,546 @@
   'use strict';
 
   const $ = id => document.getElementById(id);
-  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const engineLabel = window.BetterSwarmGraph?.engineLabel || (e => e || 'worker');
-  const params = new URLSearchParams(location.search);
-
-  const state = {
-    swarmId: params.get('swarmId') || '',
-    etag: '',
-    snap: null,
-    messages: [],
-    tab: 'overview',
-    channel: '',
-    hiddenAgents: new Set(),
-    expandedSeqs: new Set(),
-    follow: true,
-    showKilled: false,
-    rawKind: 'members',
-    rawCache: null,
-    drawerWorker: null,
-    drawerTab: 'stream',
-    drawerDetail: null,
-    pollTimer: null,
+  const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+  const sprite = window.BetterSwarmCreatures.render;
+  const graphModule = window.BetterSwarmGraph;
+  const engineLabel = engine => ({ codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity', dsh: 'DeepSeek Harness', opencode: 'OpenCode', pi: 'Pi' })[engine] || engine || 'Worker';
+  const statusLabels = { working: 'Working', waiting: 'Waiting', error: 'Error', killed: 'Killed' };
+  const status = value => `<span class="worker-status ${Object.hasOwn(statusLabels, value) ? value : ''}"><i class="status-dot"></i>${esc(statusLabels[value] || value || 'Unknown')}</span>`;
+  const short = (value, length = 70) => {
+    const text = String(value || '').replace(/^\s*\[done\]\s*/i, '').replace(/\s+/g, ' ').trim();
+    return text.length <= length ? text : `${text.slice(0, length - 1)}…`;
   };
-
-  function syncThemeScheme() {
-    const probe = document.createElement('span');
-    probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--background, #f7f7f8)';
-    document.documentElement.appendChild(probe);
-    const color = getComputedStyle(probe).color;
-    probe.remove();
-    const nums = (color.match(/[\d.]+/g) || []).map(Number);
-    if (nums.length >= 3) {
-      const scale = color.startsWith('color(') ? 1 : 255;
-      const [r, g, b] = nums.slice(0, 3).map(v => v / scale);
-      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-      const next = lum < 0.5 ? 'dark' : 'light';
-      if (document.documentElement.dataset.theme !== next) document.documentElement.dataset.theme = next;
-    }
-  }
-  syncThemeScheme();
-  new MutationObserver(syncThemeScheme).observe(document.documentElement, { attributes: true, attributeFilter: ['style'] });
-
-  function apiFetch(url, options = {}) {
-    const f = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
-    return f(url, options);
+  const state = { tab: 'hive', hiveMode: 'living', selected: '', snap: null, posts: new Map(), providers: [], pair: null, member: '', raw: 'members', rawFiles: null };
+  const getSwarm = () => state.snap?.swarm;
+  const getMember = name => getSwarm()?.members?.[name];
+  const htmlCache = new WeakMap();
+  function setHTML(element, html) {
+    if (htmlCache.get(element) === html) return;
+    htmlCache.set(element, html);
+    element.innerHTML = html;
   }
 
-  async function apiGet(path) {
-    const res = await apiFetch(path, { method: 'GET' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.json();
-  }
-
-  async function apiPost(path, payload) {
-    const res = await apiFetch(path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    return data;
-  }
-
-  let toastTimer = null;
-  function showToast(text) {
-    const el = $('toast');
-    el.textContent = text;
-    el.classList.remove('hidden');
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add('hidden'), 2400);
-  }
-
-  function fmtClock(iso) {
-    if (!iso) return '';
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return '';
-    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  }
-
-  function fmtTokens(usage) {
-    if (!usage || typeof usage !== 'object') return '';
-    const input = Number(usage.input_tokens || usage.inputTokens || 0);
-    const output = Number(usage.output_tokens || usage.outputTokens || 0);
-    if (!input && !output) return '';
-    return `${input + output} tok`;
-  }
-
-  function selectTab(tab) {
-    state.tab = tab;
-    for (const btn of document.querySelectorAll('#shell > .header .tab[data-tab]')) {
-      const active = btn.dataset.tab === tab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-      btn.tabIndex = active ? 0 : -1;
-      $(`tab-${btn.dataset.tab}`)?.classList.toggle('active', active);
-    }
-    if (tab === 'raw') void loadRaw();
-    if (tab === 'graph' && graphCtrl) graphCtrl.update({ ...state.snap, messages: state.messages });
-  }
-
-  function selectDrawerTab(tab) {
-    state.drawerTab = tab;
-    for (const btn of document.querySelectorAll('#drawer .tab[data-dtab]')) {
-      const active = btn.dataset.dtab === tab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-      btn.tabIndex = active ? 0 : -1;
-      $(`dtab-${btn.dataset.dtab}`)?.classList.toggle('active', active);
-    }
-  }
-
-  const graphCtrl = window.BetterSwarmGraph?.createGraphController({
-    hiveContainer: $('hive'),
-    svgElNode: $('graph'),
-    captionEl: $('replay-caption'),
-    onOpenWorker: name => openDrawer(name),
-  });
-
-  function renderHeader() {
-    const swarm = state.snap?.swarm;
-    const swarms = state.snap?.swarms || [];
-    const sel = $('swarm-select');
-    sel.innerHTML = swarms.map(s => `<option value="${esc(s.swarmId)}">${esc(s.title || s.swarmId)}${s.closed ? ' (closed)' : ''}</option>`).join('');
-    sel.value = swarm?.swarmId || '';
-    sel.classList.toggle('hidden', swarms.length < 2);
-
-    $('swarm-title').textContent = swarm?.title || swarm?.swarmId || 'Better Swarm';
-    const workers = Object.values(swarm?.members || {}).filter(m => m.name !== 'coordinator');
-    const active = workers.filter(m => m.status === 'working').length;
-    const waiting = workers.filter(m => m.status === 'waiting').length;
-    const error = workers.filter(m => m.status === 'error').length;
-    const killed = workers.filter(m => m.status === 'killed').length;
-    $('swarm-meta').textContent = `${active} active · ${waiting} waiting · ${error} error${killed ? ` · ${killed} killed` : ''} · ${state.messages.length} posts${swarm?.closed ? ' · closed' : ''}`;
-
-    $('tab-count-feed').textContent = state.messages.length ? String(state.messages.length) : '';
-    $('tab-count-members').textContent = workers.length ? String(workers.length) : '';
-    const attCount = state.snap?.overview?.attention?.length || 0;
-    const badge = $('tab-badge-overview');
-    badge.textContent = attCount ? String(attCount) : '';
-    badge.classList.toggle('hidden', !attCount);
-
-    const postDisabled = !swarm || Boolean(swarm.closed);
-    $('post-text').disabled = postDisabled;
-    $('post-send').disabled = postDisabled;
-  }
-
-  function renderOverview() {
-    const ov = state.snap?.overview;
-    if (!ov) return;
-    const members = Object.values(state.snap?.swarm?.members || {});
-    const workers = members.filter(m => m.name !== 'coordinator');
-    $('ov-status').innerHTML = `<span>${esc(ov.counts.active)} active</span><span>·</span><span>${esc(ov.counts.waiting)} waiting</span><span>·</span><span>${esc(ov.counts.error)} error</span><span>·</span><span>${esc(workers.length)} workers</span>`;
-
-    const attEl = $('ov-attention');
-    if (ov.attention.length) {
-      attEl.classList.remove('hidden');
-      attEl.innerHTML = ov.attention.map(a => `<div class="ov-sys error" role="listitem">
-        <span>⚠ <strong>${esc(a.member)}</strong> (${esc(engineLabel(a.engine))}): ${esc(a.title)}</span>
-        <span class="spacer"></span>
-        <button type="button" class="ghost-btn sm" data-open-worker="${esc(a.member)}">Inspect</button>
-      </div>`).join('');
-      for (const btn of attEl.querySelectorAll('[data-open-worker]')) {
-        btn.addEventListener('click', () => openDrawer(btn.dataset.openWorker));
-      }
-    } else {
-      attEl.classList.add('hidden');
-      attEl.innerHTML = '';
-    }
-
-    $('ov-workstreams').innerHTML = `<h3 class="ov-h">Workstreams</h3>
-      <div class="ws-grid">${ov.workstreams.map(ws => {
-        const tok = fmtTokens(ws.usage);
-        return `<button type="button" class="ws-card" data-ws-worker="${esc(ws.title)}">
-          <div class="ws-top">
-            <span class="status-dot ${esc(ws.state === 'active' ? 'working' : ws.state === 'failed' ? 'error' : ws.state)}"></span>
-            <span class="ws-name">${esc(ws.title)}</span>
-            <span class="spacer"></span>
-            <span class="engine-badge ${esc(ws.engine)}">${esc(engineLabel(ws.engine))}</span>
-          </div>
-          <div class="ws-note">${esc(ws.note || 'Standing by')}</div>
-          <div class="ws-foot">
-            <span>${esc(ws.mode || 'inherit')}</span>
-            <span>${ws.steps} steps</span>
-            <span>${ws.posts} posts</span>
-            ${tok ? `<span>${esc(tok)}</span>` : ''}
-          </div>
-        </button>`;
-      }).join('') || '<div class="muted">No workers added yet.</div>'}</div>`;
-
-    for (const card of $('ov-workstreams').querySelectorAll('[data-ws-worker]')) {
-      card.addEventListener('click', () => openDrawer(card.dataset.wsWorker));
-    }
-
-    $('ov-milestones').innerHTML = ov.milestones.length
-      ? `<h3 class="ov-h">Recent Milestones</h3><div class="milestones">${ov.milestones.slice().reverse().map(m => `<div class="milestone">
-          <button type="button" class="ref-btn" data-jump-seq="${m.seq}">#${m.seq}</button>
-          <strong>${esc(m.sender)}</strong>
-          <span class="spacer">${esc(m.text)}</span>
-          <span class="ts">${esc(fmtClock(m.timestamp))}</span>
-        </div>`).join('')}</div>`
-      : '';
-    for (const btn of $('ov-milestones').querySelectorAll('[data-jump-seq]')) {
-      btn.addEventListener('click', () => jumpToSeq(Number(btn.dataset.jumpSeq)));
-    }
-  }
-
-  function renderMessageBody(text) {
-    const escaped = esc(text);
-    return escaped
-      .replace(/(^|[^\w@])(@(?:#)?[a-z0-9][a-z0-9_-]{0,31})/gi, '$1<span class="mention">$2</span>')
-      .replace(/(^|[^\w@])#([1-9][0-9]*)\b/g, '$1<button type="button" class="ref-btn" data-jump-seq="$2">#$2</button>');
-  }
-
-  function renderFeedFilters() {
-    const members = Object.values(state.snap?.swarm?.members || {});
-    const fromSel = $('f-agent');
-    const toSel = $('f-mention');
-    const prevFrom = fromSel.value;
-    const prevTo = toSel.value;
-    const opts = '<option value="">Anyone</option>' + members.map(m => `<option value="${esc(m.name)}">${esc(m.name)}</option>`).join('');
-    fromSel.innerHTML = opts.replace('Anyone', 'From anyone');
-    toSel.innerHTML = opts.replace('Anyone', 'To anyone');
-    fromSel.value = prevFrom;
-    toSel.value = prevTo;
-
-    const channels = Object.values(state.snap?.swarm?.channels || {});
-    const chTabs = $('channel-tabs');
-    if (channels.length) {
-      chTabs.classList.remove('hidden');
-      chTabs.innerHTML = [`<button type="button" class="channel-tab ${state.channel === '' ? 'on' : ''}" data-ch="">All</button>`]
-        .concat(channels.map(c => `<button type="button" class="channel-tab ${state.channel === c.name ? 'on' : ''}" data-ch="${esc(c.name)}">#${esc(c.name)}${c.archived ? ' (archived)' : ''}</button>`))
-        .join('');
-      for (const btn of chTabs.querySelectorAll('[data-ch]')) {
-        btn.addEventListener('click', () => { state.channel = btn.dataset.ch; renderFeed(); });
-      }
-    } else {
-      chTabs.classList.add('hidden');
-    }
-
-    $('agents').innerHTML = members.map(m => {
-      const hidden = state.hiddenAgents.has(m.name);
-      return `<button type="button" class="chip ${hidden ? 'dim' : ''}" data-chip="${esc(m.name)}">
-        <span class="status-dot ${esc(m.status)}"></span>
-        <span>${esc(m.name)}</span>
-      </button>`;
-    }).join('');
-    for (const chip of $('agents').querySelectorAll('[data-chip]')) {
-      chip.addEventListener('click', () => {
-        const name = chip.dataset.chip;
-        if (state.hiddenAgents.has(name)) state.hiddenAgents.delete(name);
-        else state.hiddenAgents.add(name);
-        renderFeed();
-      });
-    }
-  }
-
-  function renderFeed() {
-    renderFeedFilters();
-    const members = state.snap?.swarm?.members || {};
-    const search = $('f-search').value.trim().toLowerCase();
-    const from = $('f-agent').value;
-    const to = $('f-mention').value;
-
-    const activeFilter = Boolean(search || from || to || state.channel || state.hiddenAgents.size);
-    $('f-toggle').classList.toggle('active', activeFilter);
-
-    const filtered = state.messages.filter(m => {
-      if (state.hiddenAgents.has(m.sender)) return false;
-      if (from && m.sender !== from) return false;
-      if (to && !(m.recipients || []).includes(to)) return false;
-      if (state.channel && !(m.channels || []).includes(state.channel)) return false;
-      if (search && !`${m.sender} #${m.seq} ${m.text}`.toLowerCase().includes(search)) return false;
-      return true;
-    });
-
-    const feed = $('feed');
-    if (!filtered.length) {
-      feed.innerHTML = `<div class="empty-card" style="margin:36px auto">
-        <div class="empty-title">No matching messages</div>
-        <div class="empty-body">${activeFilter ? 'Try clearing your active search or member filters.' : 'Messages posted to the board appear here in real time.'}</div>
-      </div>`;
+  // Match the host palette when it provides a background, otherwise follow the OS scheme.
+  function syncTheme() {
+    const root = document.documentElement;
+    if (!getComputedStyle(document.body).getPropertyValue('--background').trim()) {
+      delete root.dataset.theme;
       return;
     }
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const context = canvas.getContext('2d');
+    context.fillStyle = getComputedStyle(document.body).backgroundColor;
+    context.fillRect(0, 0, 1, 1);
+    const [r, g, b] = context.getImageData(0, 0, 1, 1).data;
+    root.dataset.theme = (0.2126 * r + 0.7152 * g + 0.0722 * b) < 128 ? 'dark' : 'light';
+  }
+  syncTheme();
+  const themeObserver = new MutationObserver(syncTheme);
+  themeObserver.observe(document.documentElement, { attributeFilter: ['style', 'class'] });
+  themeObserver.observe(document.body, { attributeFilter: ['style', 'class'] });
 
-    const html = [];
-    for (let i = 0; i < filtered.length; i++) {
-      const m = filtered[i];
-      const prev = filtered[i - 1];
-      const sameSender = prev && prev.sender === m.sender && (Date.parse(m.timestamp) - Date.parse(prev.timestamp) < 10 * 60 * 1000);
-      const toCoord = (m.recipients || []).includes('coordinator');
-      const engine = members[m.sender]?.engine;
-      const recipients = (m.recipients || []).map(r => `@${r}`).join(' ');
-      const long = String(m.text || '').length > 420 || String(m.text || '').split('\n').length > 6;
-      const expanded = state.expandedSeqs.has(m.seq);
-
-      html.push(`<article class="msg ${sameSender ? 'grouped' : ''} ${toCoord ? 'to-coord' : ''}" data-seq="${m.seq}">
-        ${sameSender ? '' : `<header class="msg-head">
-          <span class="msg-who">
-            <span class="msg-author">${esc(m.sender)}</span>
-            ${engine ? `<span class="engine-badge ${esc(engine)}">${esc(engineLabel(engine))}</span>` : ''}
-            ${recipients ? `<span class="msg-to"><svg class="icon arrow" viewBox="0 0 16 16"><path d="M3 8h9.5M9 4.5 12.5 8 9 11.5"/></svg>${esc(recipients)}</span>` : ''}
-            ${m.done ? '<span class="done-pill">done</span>' : ''}
-          </span>
-          <time class="ts" title="#${m.seq} · ${esc(m.timestamp)}">#${m.seq} · ${esc(fmtClock(m.timestamp))}</time>
-        </header>`}
-        <div class="msg-body ${long && !expanded ? 'clamped' : ''}">${renderMessageBody(m.text)}</div>
-        ${long ? `<button type="button" class="msg-more" data-more="${m.seq}">${expanded ? 'Show less' : 'Show more'}</button>` : ''}
-      </article>`);
-    }
-    feed.innerHTML = html.join('');
-
-    for (const btn of feed.querySelectorAll('[data-more]')) {
-      btn.addEventListener('click', () => {
-        const seq = Number(btn.dataset.more);
-        if (state.expandedSeqs.has(seq)) state.expandedSeqs.delete(seq);
-        else state.expandedSeqs.add(seq);
-        renderFeed();
-      });
-    }
-    for (const btn of feed.querySelectorAll('[data-jump-seq]')) {
-      btn.addEventListener('click', () => jumpToSeq(Number(btn.dataset.jumpSeq)));
-    }
-    if (state.follow && state.tab === 'feed') {
-      window.scrollTo({ top: document.documentElement.scrollHeight });
-    }
+  const hostConversation = () => window.sidecar?.conversationId || '';
+  function scoped(fields = {}) {
+    const swarmId = getSwarm()?.swarmId || state.selected;
+    const conversationId = hostConversation();
+    return { ...(swarmId ? { swarmId } : {}), ...(conversationId ? { conversationId } : {}), ...fields };
+  }
+  const query = (url, params) => `${url}?${new URLSearchParams(params)}`;
+  async function request(url, method = 'GET', payload) {
+    const init = payload ? { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) } : { method };
+    const response = await (window.sidecar?.fetch ? window.sidecar.fetch(url, init) : fetch(url, init));
+    const result = await response.json();
+    if (!response.ok) throw new Error(result?.error || `HTTP ${response.status}`);
+    return result;
   }
 
-  function jumpToSeq(seq) {
-    selectTab('feed');
-    const target = $('feed').querySelector(`[data-seq="${seq}"]`);
-    if (target) {
-      target.classList.add('target');
-      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      setTimeout(() => target.classList.remove('target'), 2000);
+  let toastTimer;
+  function toast(message) {
+    const element = $('toast');
+    element.textContent = message;
+    element.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { element.hidden = true; }, 3000);
+  }
+  async function submit(event, action) {
+    event.preventDefault();
+    const button = event.submitter || event.target.querySelector('[type="submit"]');
+    if (button?.disabled) return;
+    if (button) button.disabled = true;
+    try { await action(); }
+    catch (error) { toast(error.message); }
+    finally { if (button) button.disabled = false; }
+  }
+  function ask(title, message, label) {
+    const dialog = $('confirm');
+    if (dialog.open) return Promise.resolve(false);
+    $('confirm-title').textContent = title;
+    $('confirm-text').textContent = message;
+    $('confirm-action').textContent = label;
+    dialog.returnValue = '';
+    dialog.showModal();
+    return new Promise(resolve => dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), { once: true }));
+  }
+  async function copy(text) {
+    if (!text) return;
+    try { await navigator.clipboard.writeText(text); toast('Copied to clipboard.'); }
+    catch { toast('Clipboard is unavailable. Select and copy the text.'); }
+  }
+  function bindTabs(selector, key, panelPrefix, onSelect) {
+    const tabs = [...document.querySelectorAll(selector)];
+    for (const [index, button] of tabs.entries()) {
+      button.addEventListener('click', () => onSelect(button.dataset[key]));
+      button.addEventListener('keydown', event => {
+        const next = { ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length, Home: 0, End: tabs.length - 1 }[event.key];
+        if (next === undefined) return;
+        event.preventDefault();
+        onSelect(tabs[next].dataset[key]);
+        tabs[next].focus();
+      });
     }
+    return selected => {
+      for (const button of tabs) {
+        const value = button.dataset[key];
+        button.setAttribute('aria-selected', String(value === selected));
+        button.tabIndex = value === selected ? 0 : -1;
+        const panel = $(panelPrefix + value);
+        panel.hidden = value !== selected || (panel.hasAttribute('data-needs-swarm') && !getSwarm());
+      }
+    };
+  }
+
+  function fillOptions(select, options, preferred, placeholder = 'No enabled variants') {
+    setHTML(select, options.length ? options.map(item => `<option value="${esc(item.value)}" ${item.disabled ? 'disabled' : ''}>${esc(item.label)}</option>`).join('') : `<option value="">${esc(placeholder)}</option>`);
+    const match = options.find(item => item.value === preferred);
+    select.value = match?.value || options.find(item => !item.disabled)?.value || '';
+  }
+  function dispatchProviders() {
+    const merged = new Map(state.providers.map(provider => [provider.id, provider]));
+    for (const provider of state.snap?.providers || []) merged.set(provider.id, provider);
+    return [...merged.values()];
+  }
+  function fillEngines(element, preferred, includeNative = false) {
+    const options = dispatchProviders().filter(provider => (includeNative || !provider.native) && (provider.enabled || provider.id === preferred)).map(provider => ({ value: provider.id,
+      label: engineLabel(provider.id) + (provider.available ? '' : ' (Missing CLI)'), disabled: !provider.available || !provider.enabled }));
+    fillOptions(element, options, preferred, 'No engines available');
+  }
+  function fillVariants(element, engine, preferred) {
+    const provider = dispatchProviders().find(item => item.id === engine && item.enabled && item.available);
+    fillOptions(element, (provider?.variants || []).filter(item => item.enabled).map(item => ({ value: item.id, label: item.id })), preferred);
+  }
+  function updateAddForm() {
+    fillEngines($('add-engine'), $('add-engine').value || 'codex');
+    fillVariants($('add-variant'), $('add-engine').value, $('add-variant').value);
+    $('add-form').querySelector('[type="submit"]').disabled = !$('add-variant').value;
+  }
+  async function getProviders() {
+    const data = await request('/api/providers');
+    state.providers = data.providers || [];
+    if (state.tab === 'agents') agents.update(state.providers);
+    if (getSwarm()) { updateAddForm(); inspector.updateChoices(); }
+    return state.providers;
+  }
+
+  const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+  function timeLabel(value) {
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? '' : clock.format(date);
+  }
+  function renderHeader() {
+    const swarm = getSwarm();
+    const options = (state.snap?.swarms || []).map(item => ({ value: item.swarmId, label: `${item.title || item.swarmId}${item.closed ? ' (Closed)' : ''}` }));
+    const select = $('swarm-select');
+    fillOptions(select, options, swarm?.swarmId, 'No swarm selected');
+    if (!swarm && options.length) select.value = '';
+    select.hidden = !options.length;
+    $('swarm-label').hidden = options.length > 0;
+    if (swarm) $('swarm-title').textContent = swarm.title || swarm.swarmId;
+  }
+
+  const stage = $('living-stage');
+  const flightLines = $('flight-lines');
+  const svgNS = 'http://www.w3.org/2000/svg';
+  function svg(tag, attributes, text) {
+    const element = document.createElementNS(svgNS, tag);
+    for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, value);
+    if (text !== undefined) element.textContent = text;
+    return element;
+  }
+  function recentLinks() {
+    const links = new Map();
+    for (const post of (state.snap?.messages || []).slice(-24).reverse()) {
+      for (const recipient of post.recipients || []) {
+        if (post.sender === recipient) continue;
+        const key = [post.sender, recipient].sort().join(':');
+        if (!links.has(key)) links.set(key, { post, recipient });
+        if (links.size >= 6) return [...links.values()];
+      }
+    }
+    return [...links.values()];
+  }
+  function drawFlights() {
+    if (stage.hidden || !stage.clientWidth) return;
+    const links = recentLinks();
+    const bounds = stage.getBoundingClientRect();
+    const positions = new Map([...stage.querySelectorAll('[data-flight-anchor]')].map(card => [card.dataset.flightAnchor, card.getBoundingClientRect()]));
+    flightLines.setAttribute('viewBox', `0 0 ${bounds.width} ${bounds.height}`);
+    flightLines.replaceChildren();
+    links.forEach(({ post, recipient }, index) => {
+      const a = positions.get(post.sender);
+      const b = positions.get(recipient);
+      if (!a || !b) return;
+      const ax = a.left + a.width / 2 - bounds.left;
+      const bx = b.left + b.width / 2 - bounds.left;
+      const ac = a.top + a.height / 2;
+      const bc = b.top + b.height / 2;
+      const row = Math.abs(ac - bc) < 24;
+      const ay = (row || ac > bc ? a.top : a.bottom) - bounds.top;
+      const by = (row || bc > ac ? b.top : b.bottom) - bounds.top;
+      const curve = row ? Math.min(34, Math.abs(bx - ax) * 0.15) : 10 + index * 4;
+      const cx = (ax + bx) / 2 + (row ? 0 : Math.min(50, Math.abs(by - ay) * 0.32) * (index % 2 ? 1 : -1));
+      const cy = (ay + by) / 2 - curve;
+      const x = (ax + bx + 2 * cx) / 4;
+      const y = (ay + by + 2 * cy) / 4;
+      const label = `#${post.seq} ${post.sender} → ${recipient}: ${short(post.text, 100)}`;
+      const recent = Date.now() - Date.parse(post.timestamp) < 16000;
+      const group = svg('g', { class: `flight${recent ? ' recent' : ''}`, role: 'button', tabindex: 0, 'aria-label': label });
+      group.append(svg('title', {}, label));
+      const d = `M${ax},${ay} Q${cx},${cy} ${bx},${by}`;
+      group.append(svg('path', { class: 'flight-trail', d }), svg('path', { class: 'flight-target', d }));
+      group.append(svg('circle', { class: 'flight-pip', cx: x, cy: y, r: 3 }));
+      if (index === 0) {
+        group.append(svg('rect', { class: 'flight-badge', x: x - 15, y: y - 8, width: 30, height: 16, rx: 6 }), svg('text', { x, y: y + 3.5, 'text-anchor': 'middle' }, `#${post.seq}`));
+      }
+      group.addEventListener('click', () => openPair(post.sender, recipient, post.seq));
+      group.addEventListener('keydown', event => {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openPair(post.sender, recipient, post.seq); }
+      });
+      flightLines.append(group);
+    });
+  }
+  const stageObserver = new ResizeObserver(drawFlights);
+  stageObserver.observe(stage);
+  let lastFlightKey = '';
+
+  function renderHive() {
+    const swarm = getSwarm();
+    const overview = state.snap.overview;
+    const workers = Object.values(swarm.members).filter(member => member.name !== 'coordinator' && member.status !== 'killed');
+    const queen = getMember('coordinator');
+    const roster = `${workers.length} ${workers.length === 1 ? 'worker' : 'workers'}`;
+    setHTML($('hive-counts'), (swarm.closed ? '<span class="tag">Closed</span>' : '') + [
+      ['working', 'Working', overview?.counts?.active], ['waiting', 'Waiting', overview?.counts?.waiting], ['error', 'Errors', overview?.counts?.error],
+    ].map(([kind, label, count]) => `<span class="count-cell ${kind}"><i class="status-dot"></i><strong>${count || 0}</strong> ${label}</span>`).join(''));
+    const alerts = overview?.attention || [];
+    $('attention').hidden = !alerts.length;
+    setHTML($('attention'), alerts.map(alert => {
+      const permission = /permission|approval|required by sandbox|not allowed|access denied/i.test(alert.title);
+      return `<button type="button" class="notice error" data-worker="${esc(alert.member)}"><span class="tag negative">${permission ? 'Permission' : alert.kind === 'quota' ? 'Quota' : 'Error'}</span><span>${esc(alert.title)}</span><span aria-hidden="true">↗</span></button>`;
+    }).join(''));
+    const lastHandoff = recentLinks()[0];
+    setHTML($('hive-exchange'), lastHandoff ? `<button class="text-button exchange" type="button" data-pair-from="${esc(lastHandoff.post.sender)}" data-pair-to="${esc(lastHandoff.recipient)}" data-seq="${lastHandoff.post.seq}" title="${esc(short(lastHandoff.post.text, 160))}"><span>${esc(lastHandoff.post.sender)} → ${esc(lastHandoff.recipient)}</span><b>#${lastHandoff.post.seq}</b></button>` : esc(roster));
+    setHTML($('queen-row'), queen ? `<button type="button" class="hive-queen" data-flight-anchor="coordinator" data-member-filter="coordinator"><span class="queen-tile">${sprite({ ...queen, status: 'waiting', queen: true })}</span><span><strong>Coordinator</strong><small>Antigravity</small></span></button>` : '');
+    const workerHtml = workers.map(member => `<div class="hive-worker"><div class="activity-slot">${member.status === 'working' && member.activity ? `<span class="activity" title="${esc(member.activity)}">${esc(short(member.activity, 46))}</span>` : ''}</div>
+      <button type="button" class="hive-card ${esc(member.status)}" data-worker="${esc(member.name)}" data-flight-anchor="${esc(member.name)}" aria-label="Inspect ${esc(member.name)}"><span class="worker-art">${sprite(member)}</span><span class="worker-caption"><strong>${esc(member.name)}</strong><small>${esc(member.variant || engineLabel(member.engine))}</small></span>${status(member.status)}</button></div>`).join('');
+    setHTML($('hive-workers'), workerHtml || '<p class="muted stage-empty">Add workers from Members to start a handoff.</p>');
+    const flightKey = `${swarm.swarmId}:${state.snap.head}:${workerHtml}`;
+    if (flightKey !== lastFlightKey) { lastFlightKey = flightKey; drawFlights(); }
+    setHTML($('milestones'), (overview?.milestones || []).slice(-3).reverse().map(item => `<article class="milestone surface"><span class="tag positive">Done</span><button type="button" class="text-button seq" data-jump="${item.seq}">#${item.seq}</button><p>${esc(item.text)}</p><small class="muted">${esc(item.sender)} · ${esc(timeLabel(item.timestamp))}</small></article>`).join('') || '<p class="muted">Deliveries marked [done] appear here.</p>');
+  }
+
+  function matchPair(post) {
+    if (!state.pair) return true;
+    const [a, b] = state.pair;
+    return (post.sender === a && post.recipients?.includes(b)) || (post.sender === b && post.recipients?.includes(a));
+  }
+  function bodyLinks(text) {
+    return String(text || '').split(/(#\d+|@[a-z0-9_-]+)/gi).map(value => {
+      if (/^#\d+$/.test(value)) {
+        const target = state.posts.get(Number(value.slice(1)));
+        if (target) return `<button type="button" class="reference" data-jump="${target.seq}" data-preview="${esc(`${target.sender}: ${short(target.text, 150)}`)}" aria-label="Jump to post ${target.seq}: ${esc(short(target.text, 90))}">${esc(value)}</button>`;
+      }
+      if (value.startsWith('@')) return `<span class="mention">${esc(value)}</span>`;
+      return esc(value);
+    }).join('');
+  }
+  function renderBoard() {
+    const swarm = getSwarm();
+    const allPosts = state.snap.messages;
+    const phrase = $('f-search').value.trim().toLowerCase();
+    const channel = $('f-channel').value;
+    const channels = new Set(Object.keys(swarm.channels || {}));
+    for (const post of allPosts) for (const name of post.channels || []) channels.add(name);
+    fillOptions($('f-channel'), [{ value: '', label: 'All channels' }, ...[...channels].sort().map(name => ({ value: name, label: `#${name}` }))], channel);
+    const memberFilters = [{ name: '', label: 'Everyone' }, ...Object.values(swarm.members).map(member => ({ name: member.name, label: `@${member.name}` }))];
+    setHTML($('member-chips'), memberFilters.map(({ name, label }) => `<button type="button" class="chip" data-member-filter="${esc(name)}" aria-pressed="${state.member === name}">${esc(label)}</button>`).join(''));
+    $('pair-filter').hidden = !state.pair;
+    $('pair-label').textContent = state.pair ? `${state.pair[0]} ↔ ${state.pair[1]}` : '';
+    $('composer').hidden = swarm.closed;
+    $('post-note').textContent = 'Posts are visible to the whole swarm.';
+    const posts = allPosts.filter(post => matchPair(post)
+      && (!channel || post.channels?.includes(channel))
+      && (!state.member || post.sender === state.member || post.recipients?.includes(state.member))
+      && (!phrase || `#${post.seq} @${post.sender} ${(post.recipients || []).map(name => `@${name}`).join(' ')} ${post.text}`.toLowerCase().includes(phrase)));
+    $('post-count').textContent = `${posts.length}${posts.length !== allPosts.length ? ` of ${allPosts.length}` : ''} ${allPosts.length === 1 ? 'post' : 'posts'}`;
+    $('jump-latest').disabled = !posts.length;
+    setHTML($('message-list'), posts.map(post => {
+      const member = getMember(post.sender);
+      const worker = post.sender !== 'coordinator' && !!member;
+      const isAlert = /^(?:\[error\]\s*)?(?:worker error|permission denied|approval required|error:)\b/i.test(post.text || '');
+      const recipients = post.recipients?.length ? post.recipients.map(name => `@${name}`).join(', ') : 'Board';
+      const when = timeLabel(post.timestamp);
+      const files = member?.changedFileCount;
+      const channels = post.channels || [];
+      return `<article id="post-${post.seq}" tabindex="-1" class="post surface${post.done ? ' delivery' : ''}${isAlert ? ' alerted' : ''}">
+        <div class="post-head"><span class="sprite-tile">${sprite({ ...member, status: 'waiting', queen: !worker })}</span><div class="handoff"><div class="handoff-names">${worker ? `<button type="button" class="text-button author" data-worker="${esc(member.name)}">${esc(post.sender)}</button>` : `<strong>${esc(post.sender)}</strong>`}<span class="handoff-arrow" aria-hidden="true">→</span><span class="recipient">${esc(recipients)}</span></div>${member?.variant ? `<span class="tag mono">${esc(member.variant)}</span>` : ''}${channels.map(name => `<span class="tag">#${esc(name)}</span>`).join('')}</div><div class="post-stamp"><button type="button" class="text-button seq" data-jump="${post.seq}">#${post.seq}</button><time datetime="${esc(post.timestamp)}">${esc(when)}</time></div></div>
+        <div class="post-body">${bodyLinks(post.done ? post.text.replace(/^\s*\[done\]\s*/i, '') : post.text)}</div>
+        ${post.done ? `<div class="delivery-foot"><span class="tag positive">Delivered</span><span class="muted">${files == null ? '' : `${files} changed ${files === 1 ? 'file' : 'files'}`}</span>${worker ? `<button type="button" data-worker="${esc(member.name)}" data-worker-view="diff">View Diff</button>` : ''}</div>` : ''}</article>`;
+    }).join('') || '<p class="empty-feed surface">No posts match this view.</p>');
+  }
+  function clearBoardFilters() {
+    $('f-search').value = '';
+    $('f-channel').value = '';
+    state.member = '';
+    state.pair = null;
+  }
+  function jumpToSeq(seq) {
+    if (!state.posts.has(seq)) return;
+    if (state.tab !== 'board') selectTab('board');
+    if (!$(`post-${seq}`)) { clearBoardFilters(); renderBoard(); }
+    const target = $(`post-${seq}`);
+    if (!target) return;
+    document.querySelector('.post.highlight')?.classList.remove('highlight');
+    target.classList.add('highlight');
+    target.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+    target.focus({ preventScroll: true });
+  }
+  function openPair(from, to, seq) {
+    clearBoardFilters();
+    state.pair = [from, to];
+    selectTab('board');
+    if (seq) jumpToSeq(seq);
   }
 
   function renderMembers() {
-    const members = Object.values(state.snap?.swarm?.members || {});
-    const order = { working: 0, error: 1, waiting: 2, killed: 3 };
-    const sorted = members.slice().sort((a, b) => {
-      if (a.name === 'coordinator') return -1;
-      if (b.name === 'coordinator') return 1;
-      return (order[a.status] ?? 4) - (order[b.status] ?? 4) || a.name.localeCompare(b.name);
-    });
-    const killedCount = sorted.filter(m => m.status === 'killed').length;
-    $('show-killed-wrap').classList.toggle('hidden', killedCount === 0);
-    $('show-killed-label').textContent = `Show killed (${killedCount})`;
-
-    const visible = sorted.filter(m => state.showKilled || m.status !== 'killed');
-    $('members-summary').textContent = `${visible.length} shown · click any worker to inspect logs, diff, or take over`;
-
-    $('members').innerHTML = visible.map(m => {
-      const tok = fmtTokens(m.usage);
-      const isActive = m.status === 'working';
-      return `<div class="member-row ${m.status === 'killed' ? 'killed' : ''}" data-worker="${esc(m.name)}" role="listitem">
-        <span class="status-dot ${esc(m.status)}"></span>
-        <div class="member-main">
-          <div class="member-top">
-            <span class="member-name">${esc(m.name)}</span>
-            <span class="engine-badge ${esc(m.engine)}">${esc(engineLabel(m.engine))}</span>
-            ${m.model ? `<span class="engine-badge">${esc(m.model)}</span>` : ''}
-            ${m.mode && m.mode !== 'inherit' ? `<span class="engine-badge">${esc(m.mode)}</span>` : ''}
-          </div>
-          <div class="member-meta">${esc(m.status)} · ${m.stepCount || 0} steps · ${m.posts || 0} posts · ${m.unread || 0} unread${tok ? ` · ${esc(tok)}` : ''}</div>
-          ${m.activity ? `<div class="member-activity ${isActive ? 'shimmer' : ''}">${esc(m.activity)}</div>` : ''}
-          ${m.error ? `<div class="member-activity" style="color:var(--sw-error)">${esc(m.error)}</div>` : ''}
-        </div>
-        ${m.name !== 'coordinator' ? '<button type="button" class="ghost-btn sm">Inspect →</button>' : ''}
-      </div>`;
-    }).join('');
-
-    for (const row of $('members').querySelectorAll('.member-row[data-worker]')) {
-      row.addEventListener('click', () => {
-        const name = row.dataset.worker;
-        if (name && name !== 'coordinator') openDrawer(name);
-      });
-    }
+    const swarm = getSwarm();
+    const all = Object.values(swarm.members).filter(member => member.name !== 'coordinator');
+    const groups = ['working', 'waiting', 'error', 'killed'];
+    $('member-count').textContent = `${all.length} ${all.length === 1 ? 'worker' : 'workers'} · ${swarm.closed ? 'Closed' : 'Active'}`;
+    $('close-swarm').disabled = swarm.closed;
+    $('add-worker').hidden = swarm.closed;
+    updateAddForm();
+    setHTML($('member-groups'), groups.map(kind => {
+      if (kind === 'killed' && !$('m-show-killed').checked) return '';
+      const items = all.filter(member => member.status === kind);
+      if (!items.length) return '';
+      return `<section class="member-group"><h2>${statusLabels[kind]} <span class="muted">${items.length}</span></h2><div class="surface member-list">${items.map(member => {
+        const tokens = Number(member.usage?.input_tokens || 0) + Number(member.usage?.output_tokens || 0);
+        return `<button class="member-row" type="button" data-worker="${esc(member.name)}"><span class="sprite-tile">${sprite(member)}</span><span class="member-info"><strong>${esc(member.name)} <span class="tag mono">${esc(member.variant || engineLabel(member.engine))}</span></strong><small>${esc(member.branch || member.mode || 'Workspace')}${member.activity ? ` · ${esc(member.activity)}` : ''}</small></span><span class="member-stats">${member.stepCount || 0} steps · ${member.posts || 0} posts · ${tokens.toLocaleString()} tokens</span><span aria-hidden="true">↗</span></button>`;
+      }).join('')}</div></section>`;
+    }).join('') || '<p class="empty-feed surface">No workers match this view.</p>');
   }
 
+  let rawGeneration = 0;
+  function renderRaw() {
+    $('raw-content').textContent = state.rawFiles?.[state.raw] || (state.rawFiles ? 'File is empty.' : 'Loading raw file…');
+    document.querySelectorAll('[data-raw]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.raw === state.raw)));
+  }
   async function loadRaw() {
-    if (!state.snap?.swarm) return;
+    if (!getSwarm() || document.hidden) return;
+    const token = ++rawGeneration;
     try {
-      if (state.rawKind === 'archive') {
-        const arch = await apiPost('/api/worker/action', { swarmId: state.snap.swarm.swarmId, action: 'export' });
-        $('raw-meta').textContent = 'Exported Markdown archive';
-        $('raw').textContent = arch.markdown || '';
-        return;
-      }
-      const data = await apiGet(`/api/swarm/raw?swarmId=${encodeURIComponent(state.snap.swarm.swarmId)}`);
-      state.rawCache = data.raw || { members: '', board: '' };
-      const text = state.rawKind === 'members' ? state.rawCache.members : state.rawCache.board;
-      $('raw-meta').textContent = `${state.rawKind === 'members' ? 'members.json' : 'board.jsonl'} · ${text.length} chars`;
-      $('raw').textContent = text || '(empty)';
-    } catch (err) {
-      $('raw').textContent = `Failed to load raw data: ${err.message}`;
+      const data = await request(query('/api/swarm/raw', scoped()));
+      if (token !== rawGeneration) return;
+      state.rawFiles = data.raw;
+      if (state.tab === 'raw') renderRaw();
+    } catch (error) { if (token === rawGeneration && state.tab === 'raw') toast(error.message); }
+  }
+
+  const context = { $, esc, sprite, engineLabel, status, request, query, scoped, toast, submit, ask, copy, bindTabs, fillEngines, fillVariants, getMember, getSwarm, getProviders, onChange: () => poll({ force: true }) };
+  const inspector = window.BetterSwarmInspector.createInspector(context);
+  const agents = window.BetterSwarmAgents.createAgents(context);
+  const graph = graphModule.createGraphController({ svgElNode: $('mention-graph'), captionEl: $('replay-caption'), onOpenWorker: name => inspector.open(name), onPair: openPair });
+  const setTab = bindTabs('[data-tab]', 'tab', 'view-', selectTab);
+  function selectTab(tab) {
+    state.tab = tab;
+    renderActiveView();
+    if (tab === 'agents') {
+      agents.update(state.providers);
+      void getProviders().catch(error => toast(error.message));
     }
+    if (tab === 'raw') void loadRaw();
   }
-
-  async function openDrawer(name) {
-    state.drawerWorker = name;
-    $('drawer-backdrop').classList.remove('hidden');
-    $('drawer').classList.remove('hidden');
-    $('d-kill-confirm').classList.add('hidden');
-    $('d-kill-cancel').classList.add('hidden');
-    $('d-kill').classList.remove('hidden');
-    await refreshDrawer();
-  }
-
-  function closeDrawer() {
-    state.drawerWorker = null;
-    $('drawer-backdrop').classList.add('hidden');
-    $('drawer').classList.add('hidden');
-  }
-
-  function renderDiff(diff) {
-    const changed = $('d-changed');
-    const note = $('d-diff-note');
-    const view = $('d-diff-view');
-    if (!diff || diff.error) {
-      changed.innerHTML = '';
-      note.textContent = diff?.error || 'Diff unavailable';
-      note.classList.remove('hidden');
-      view.innerHTML = '';
-      return;
+  function renderActiveView() {
+    setTab(state.tab);
+    const hasSwarm = Boolean(getSwarm());
+    $('swarm-empty').hidden = hasSwarm || state.tab === 'agents';
+    $('empty-title').textContent = state.snap ? 'No active swarm' : 'Connecting to Better Swarm';
+    $('empty-hint').textContent = state.snap ? 'Run /bswarm in your Coordinator conversation to create one.' : 'Loading your workspace…';
+    const showGraph = hasSwarm && state.tab === 'hive' && state.hiveMode === 'graph';
+    graph.setVisible(showGraph);
+    if (!hasSwarm) return;
+    if (state.tab === 'hive') {
+      stage.hidden = showGraph;
+      $('graph-panel').hidden = !showGraph;
+      $('gview-hive').setAttribute('aria-pressed', String(!showGraph));
+      $('gview-mentions').setAttribute('aria-pressed', String(showGraph));
+      renderHive();
+      if (showGraph) graph.update(state.snap);
     }
-    changed.innerHTML = (diff.changedFiles || []).map(f => `<li>${esc(f)}</li>`).join('');
-    if (!diff.diff) {
-      note.textContent = diff.statusShort || 'Working tree clean.';
-      note.classList.remove('hidden');
-      view.innerHTML = '';
-      return;
-    }
-    note.classList.add('hidden');
-    view.innerHTML = diff.diff.split('\n').map(line => {
-      const cls = line.startsWith('+') && !line.startsWith('+++') ? 'add'
-        : line.startsWith('-') && !line.startsWith('---') ? 'del'
-        : line.startsWith('@@') ? 'hunk' : '';
-      return `<div class="diff-line ${cls}">${esc(line)}</div>`;
-    }).join('');
+    if (state.tab === 'board') renderBoard();
+    if (state.tab === 'members') renderMembers();
+    if (state.tab === 'raw') renderRaw();
   }
 
-  async function refreshDrawer() {
-    if (!state.drawerWorker || !state.snap?.swarm) return;
+  let pollTimer;
+  let pollGeneration = 0;
+  let polling = false;
+  function connection(label, mode) {
+    $('connection-text').textContent = label;
+    $('connection').dataset.mode = mode;
+  }
+  function clearSelection() {
+    inspector.close({ restoreFocus: false });
+    state.posts.clear();
+    state.rawFiles = null;
+    rawGeneration++;
+    graph.reset();
+    clearBoardFilters();
+    $('post-text').value = '';
+  }
+  async function poll({ force = false, full = false } = {}) {
+    clearTimeout(pollTimer);
+    if (document.hidden || (polling && !force)) return;
+    const token = ++pollGeneration;
+    polling = true;
+    const prior = state.snap;
+    const conversationId = hostConversation();
+    const params = { omitRaw: '1', ...(state.selected ? { swarmId: state.selected } : {}), ...(conversationId ? { conversationId } : {}) };
+    const sameContext = prior && conversationId === (prior.conversationId || '');
+    const since = !full && sameContext && prior.swarm && state.posts.size ? prior.head : 0;
+    const valid = () => token === pollGeneration && !document.hidden;
     try {
-      const detail = await apiGet(`/api/worker?swarmId=${encodeURIComponent(state.snap.swarm.swarmId)}&name=${encodeURIComponent(state.drawerWorker)}`);
-      state.drawerDetail = detail;
-      const m = detail.member;
-      $('drawer-title').textContent = m.name;
-      $('drawer-badges').innerHTML = `<span class="engine-badge ${esc(m.engine)}">${esc(engineLabel(m.engine))}</span>
-        <span class="engine-badge">${esc(m.status)}</span>
-        ${m.model ? `<span class="engine-badge">${esc(m.model)}</span>` : ''}`;
-      $('drawer-meta').textContent = `Workspace: ${m.workspace}${m.branch ? ` (${m.branch})` : ''} · session: ${m.sessionId || 'none'} · turns: ${m.turnCount || 0}`;
-
-      if (detail.takeoverCommand) {
-        $('drawer-takeover').classList.remove('hidden');
-        $('takeover-cmd').textContent = detail.takeoverCommand;
-      } else {
-        $('drawer-takeover').classList.add('hidden');
-      }
-
-      const errEl = $('drawer-error');
-      if (m.error) {
-        errEl.classList.remove('hidden');
-        errEl.textContent = m.error;
-      } else {
-        errEl.classList.add('hidden');
-      }
-
-      const showRaw = $('d-raw-logs').checked;
-      $('d-steps').classList.toggle('hidden', showRaw);
-      $('d-raw-pre').classList.toggle('hidden', !showRaw);
-
-      if (showRaw) {
-        $('d-raw-pre').textContent = (detail.logs || []).map(l => `[${l.stream}] ${l.raw}`).join('\n') || '(no logs yet)';
-      } else {
-        const steps = detail.summary?.steps || [];
-        $('d-steps').innerHTML = steps.slice(-60).map(st => {
-          const err = st.is_error || st.status === 'failed' || st.exit_code > 0;
-          const title = st.type || 'step';
-          const body = st.command || st.cmd || st.file || st.text || st.name || JSON.stringify(st).slice(0, 240);
-          return `<li class="step-item ${err ? 'err' : ''}">
-            <div class="step-head">${esc(title)}${st.status ? ` · ${esc(st.status)}` : ''}</div>
-            <div class="step-detail">${esc(body)}</div>
-          </li>`;
-        }).join('') || '<li class="step-item">No tool steps recorded yet.</li>';
-      }
-
-      renderDiff(detail.diff);
-
-      $('d-direct-history').innerHTML = (detail.directMessages || []).map(dm => `<div class="direct-entry">
-        <div class="q">You → ${esc(m.name)}: ${esc(dm.request)}</div>
-        <div>${esc(dm.reply || dm.error || '')}</div>
-      </div>`).join('');
-
-      const providers = state.snap?.providers || [];
-      $('d-engine').innerHTML = providers.map(p => `<option value="${esc(p.id)}">${esc(p.id)}${p.available ? '' : ' (unavailable)'}</option>`).join('');
-      $('d-engine').value = m.engine;
-      $('d-model').value = m.model || '';
-      $('d-open-conv').classList.toggle('hidden', !(m.conversationId && window.sidecar?.ui?.toggleConversation));
-    } catch (err) {
-      showToast(`Drawer refresh failed: ${err.message}`);
-    }
-  }
-
-  async function poll() {
-    clearTimeout(state.pollTimer);
-    try {
-      const since = state.etag ? 0 : 0;
-      const q = new URLSearchParams();
-      if (state.swarmId) q.set('swarmId', state.swarmId);
-      if (state.etag) q.set('etag', state.etag);
-      q.set('omitRaw', '1');
-      if (since) q.set('since_seq', String(since));
-
-      const data = await apiGet(`/api/swarm?${q.toString()}`);
-      $('loading').classList.add('hidden');
-      $('live').classList.remove('err', 'stale');
-      $('live-label').textContent = 'Live';
-
-      if (!data.swarm) {
-        $('shell').classList.add('hidden');
-        $('empty').classList.remove('hidden');
-        state.etag = '';
-        state.snap = null;
-        state.messages = [];
-      } else {
-        $('empty').classList.add('hidden');
-        $('shell').classList.remove('hidden');
-        if (!data.unchanged) {
-          state.etag = data.etag || '';
-          state.snap = data;
-          state.swarmId = data.swarm.swarmId;
-          state.messages = data.messages || [];
-          renderHeader();
-          renderOverview();
-          renderFeed();
-          renderMembers();
-          if (graphCtrl) graphCtrl.update({ ...state.snap, messages: state.messages });
-          if (state.tab === 'raw') void loadRaw();
-          if (state.drawerWorker) void refreshDrawer();
+      let next = await request(query('/api/swarm', { ...params, ...(since ? { since_seq: since } : {}), ...(!full && sameContext && prior.etag ? { etag: prior.etag } : {}) }));
+      if (!valid()) return;
+      if (!next.unchanged) {
+        const sameSwarm = next.swarm?.swarmId === prior?.swarm?.swarmId;
+        // The conversation binding may change while the board is open, or an on-disk archive may be restored.
+        if (next.delta && (!sameSwarm || next.head < since || next.totalMessages < state.posts.size)) {
+          next = await request(query('/api/swarm', params));
+          if (!valid()) return;
         }
+        if (next.swarm?.swarmId !== prior?.swarm?.swarmId) clearSelection();
+        if (!next.delta) state.posts.clear();
+        for (const post of next.messages || []) state.posts.set(post.seq, post);
+        next.messages = [...state.posts.values()].sort((a, b) => a.seq - b.seq);
+        state.snap = next;
+        renderHeader();
+        renderActiveView();
+        inspector.render();
+        if (state.tab === 'raw') void loadRaw();
       }
-    } catch {
-      $('live').classList.add('err');
-      $('live-label').textContent = 'Reconnecting';
+      connection('Live', 'live');
+      void inspector.refresh();
+    } catch (error) {
+      if (!valid()) return;
+      connection('Disconnected', 'error');
+      if (!getSwarm()) { $('empty-title').textContent = 'Board unavailable'; $('empty-hint').textContent = error.message; }
     } finally {
-      state.pollTimer = setTimeout(poll, state.snap?.swarm ? 1500 : 2500);
+      if (token === pollGeneration) {
+        polling = false;
+        if (!document.hidden) pollTimer = setTimeout(poll, 2400);
+      }
     }
   }
 
-  function bindEvents() {
-    for (const btn of document.querySelectorAll('#shell > .header .tab[data-tab]')) {
-      btn.addEventListener('click', () => selectTab(btn.dataset.tab));
+  document.addEventListener('visibilitychange', () => {
+    clearTimeout(pollTimer);
+    if (document.hidden) {
+      pollGeneration++;
+      polling = false;
+      graph.pause();
+      connection('Paused', 'paused');
+      return;
     }
-    for (const btn of document.querySelectorAll('#drawer .tab[data-dtab]')) {
-      btn.addEventListener('click', () => selectDrawerTab(btn.dataset.dtab));
-    }
-    $('swarm-select').addEventListener('change', e => {
-      state.swarmId = e.target.value;
-      state.etag = '';
-      void poll();
-    });
-    $('f-search').addEventListener('input', renderFeed);
-    $('f-agent').addEventListener('change', renderFeed);
-    $('f-mention').addEventListener('change', renderFeed);
-    $('f-autoscroll').addEventListener('change', e => { state.follow = e.target.checked; });
-    $('f-toggle').addEventListener('click', () => {
-      const open = $('filters').classList.toggle('hidden') === false;
-      $('f-toggle').setAttribute('aria-expanded', String(open));
-    });
-    $('jump-latest').addEventListener('click', () => {
-      state.follow = true;
-      $('f-autoscroll').checked = true;
-      window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' });
-    });
-    window.addEventListener('scroll', () => {
-      const nearBottom = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 80;
-      $('jump-latest').classList.toggle('hidden', state.tab !== 'feed' || nearBottom);
-    }, { passive: true });
-
-    $('m-show-killed').addEventListener('change', e => { state.showKilled = e.target.checked; renderMembers(); });
-
-    $('composer').addEventListener('submit', async e => {
-      e.preventDefault();
-      const text = $('post-text').value.trim();
-      if (!text || !state.snap?.swarm) return;
-      $('post-send').disabled = true;
-      try {
-        await apiPost('/api/post', { swarmId: state.snap.swarm.swarmId, text });
-        $('post-text').value = '';
-        state.etag = '';
-        await poll();
-      } catch (err) {
-        showToast(err.message);
-      } finally {
-        $('post-send').disabled = false;
-      }
-    });
-
-    for (const btn of document.querySelectorAll('.raw-btn[data-raw]')) {
-      btn.addEventListener('click', () => {
-        state.rawKind = btn.dataset.raw;
-        for (const b of document.querySelectorAll('.raw-btn[data-raw]')) {
-          b.classList.toggle('on', b === btn);
-          b.setAttribute('aria-pressed', String(b === btn));
-        }
-        void loadRaw();
-      });
-    }
-    $('raw-copy').addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText($('raw').textContent || '');
-        showToast('Copied to clipboard');
-      } catch {
-        showToast('Clipboard unavailable');
-      }
-    });
-
-    $('drawer-close').addEventListener('click', closeDrawer);
-    $('drawer-backdrop').addEventListener('click', closeDrawer);
-    $('d-refresh').addEventListener('click', () => void refreshDrawer());
-    $('d-raw-logs').addEventListener('change', () => void refreshDrawer());
-    $('copy-takeover').addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText($('takeover-cmd').textContent || '');
-        showToast('Takeover command copied');
-      } catch {
-        showToast('Clipboard unavailable');
-      }
-    });
-
-    $('direct-form').addEventListener('submit', async e => {
-      e.preventDefault();
-      const text = $('direct-text').value.trim();
-      if (!text || !state.drawerWorker || !state.snap?.swarm) return;
-      $('direct-send').disabled = true;
-      try {
-        await apiPost('/api/direct', { swarmId: state.snap.swarm.swarmId, name: state.drawerWorker, text });
-        $('direct-text').value = '';
-        showToast(`Private follow-up queued for ${state.drawerWorker}`);
-        setTimeout(() => void refreshDrawer(), 400);
-      } catch (err) {
-        showToast(err.message);
-      } finally {
-        $('direct-send').disabled = false;
-      }
-    });
-
-    $('switch-form').addEventListener('submit', async e => {
-      e.preventDefault();
-      if (!state.drawerWorker || !state.snap?.swarm) return;
-      try {
-        await apiPost('/api/worker/action', {
-          swarmId: state.snap.swarm.swarmId,
-          name: state.drawerWorker,
-          action: 'switch',
-          engine: $('d-engine').value,
-          model: $('d-model').value.trim(),
-          resetSession: $('d-reset-session').checked,
-        });
-        showToast('Worker engine updated');
-        state.etag = '';
-        await poll();
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
-
-    $('d-retry').addEventListener('click', async () => {
-      if (!state.drawerWorker || !state.snap?.swarm) return;
-      try {
-        await apiPost('/api/worker/action', { swarmId: state.snap.swarm.swarmId, name: state.drawerWorker, action: 'retry' });
-        showToast(`Retrying ${state.drawerWorker}`);
-        state.etag = '';
-        await poll();
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
-
-    $('d-open-conv').addEventListener('click', () => {
-      const convId = state.drawerDetail?.member?.conversationId;
-      if (convId && window.sidecar?.ui?.toggleConversation) window.sidecar.ui.toggleConversation(convId);
-    });
-
-    $('d-kill').addEventListener('click', () => {
-      $('d-kill').classList.add('hidden');
-      $('d-kill-confirm').classList.remove('hidden');
-      $('d-kill-cancel').classList.remove('hidden');
-    });
-    $('d-kill-cancel').addEventListener('click', () => {
-      $('d-kill-confirm').classList.add('hidden');
-      $('d-kill-cancel').classList.add('hidden');
-      $('d-kill').classList.remove('hidden');
-    });
-    $('d-kill-confirm').addEventListener('click', async () => {
-      if (!state.drawerWorker || !state.snap?.swarm) return;
-      try {
-        await apiPost('/api/worker/action', { swarmId: state.snap.swarm.swarmId, name: state.drawerWorker, action: 'kill' });
-        showToast(`Killed ${state.drawerWorker}`);
-        closeDrawer();
-        state.etag = '';
-        await poll();
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
+    void poll({ force: true });
+    if (state.tab === 'raw') void loadRaw();
+  });
+  $('swarm-select').addEventListener('change', event => {
+    state.selected = event.target.value;
+    state.snap = null;
+    clearSelection();
+    renderActiveView();
+    void poll({ force: true, full: true });
+  });
+  for (const [id, mode] of [['gview-hive', 'living'], ['gview-mentions', 'graph']]) {
+    $(id).addEventListener('click', () => { state.hiveMode = mode; renderActiveView(); });
   }
+  $('main').addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    if (button.dataset.goto) selectTab(button.dataset.goto);
+    if (button.dataset.worker) inspector.open(button.dataset.worker, button.dataset.workerView || 'stream');
+    if (button.dataset.pairFrom) openPair(button.dataset.pairFrom, button.dataset.pairTo, Number(button.dataset.seq));
+    if (button.dataset.jump) jumpToSeq(Number(button.dataset.jump));
+    if (button.hasAttribute('data-member-filter')) {
+      state.member = button.dataset.memberFilter;
+      selectTab('board');
+    }
+    if (button.dataset.raw) { state.raw = button.dataset.raw; renderRaw(); }
+  });
+  $('f-search').addEventListener('input', renderBoard);
+  $('f-channel').addEventListener('change', renderBoard);
+  $('pair-clear').addEventListener('click', () => { state.pair = null; renderBoard(); });
+  $('jump-latest').addEventListener('click', () => {
+    const post = $('message-list').lastElementChild;
+    if (post?.matches('.post')) jumpToSeq(Number(post.id.slice(5)));
+  });
+  $('composer').addEventListener('submit', event => submit(event, async () => {
+    const input = $('post-text');
+    const text = input.value.trim();
+    if (!text) return;
+    const post = await request('/api/post', 'POST', scoped({ text }));
+    if (input.value.trim() === text) input.value = '';
+    await poll({ force: true });
+    jumpToSeq(post.seq);
+  }));
+  $('add-engine').addEventListener('change', updateAddForm);
+  $('m-show-killed').addEventListener('change', renderMembers);
+  $('add-form').addEventListener('submit', event => submit(event, async () => {
+    const data = Object.fromEntries(new FormData(event.target));
+    await request('/api/worker/add', 'POST', scoped(data));
+    event.target.reset();
+    $('add-worker').open = false;
+    await poll({ force: true });
+    toast(`Added ${data.name}.`);
+  }));
+  $('close-swarm').addEventListener('click', async () => {
+    const swarm = getSwarm();
+    if (!swarm || !await ask('Close Swarm?', 'Stop the workers and archive the board. You can still read and export it.', 'Close Swarm')) return;
+    try {
+      await request('/api/worker/action', 'POST', scoped({ action: 'close', swarmId: swarm.swarmId }));
+      await poll({ force: true });
+      toast('Swarm closed.');
+    } catch (error) { toast(error.message); }
+  });
+  $('raw-copy').addEventListener('click', () => void copy(state.rawFiles?.[state.raw]));
+  $('raw-export').addEventListener('click', async () => {
+    const id = getSwarm()?.swarmId;
+    if (!id) return;
+    try {
+      const data = await request('/api/worker/action', 'POST', scoped({ action: 'export' }));
+      const url = URL.createObjectURL(new Blob([data.markdown], { type: 'text/markdown;charset=utf-8' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${id}.md`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) { toast(error.message); }
+  });
 
-  bindEvents();
+  $('empty-queen').innerHTML = sprite({ queen: true });
+  renderActiveView();
   void poll();
 })();

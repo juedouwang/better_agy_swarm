@@ -1,8 +1,10 @@
 import { takeover, recordStep, recordError, jsonEvent } from './common.mjs';
 
-export function buildTurnCommand({ prompt, cwd, sessionId, model, extraArgs = [], bin = 'codex' }) {
+export function buildTurnCommand({ prompt, cwd, sessionId, model, profile, reasoningEffort, extraArgs = [], bin = 'codex' }) {
   const args = sessionId ? ['exec', 'resume', '--json'] : ['exec', '--json', '-C', cwd];
+  if (profile) args.push('-p', profile);
   if (model) args.push('-m', model);
+  if (reasoningEffort) args.push('-c', 'model_reasoning_effort=' + JSON.stringify(reasoningEffort));
   args.push(...extraArgs, ...(sessionId ? [sessionId, '-'] : ['-']));
   return { bin, args, cwd, prompt, promptMode: 'stdin' };
 }

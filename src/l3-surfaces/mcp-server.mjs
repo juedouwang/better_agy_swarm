@@ -4,7 +4,7 @@ import * as board from '../l1-board/board.mjs';
 import { waitForBoardEvent } from '../l1-board/waiter.mjs';
 import { provisionWorkspace, cleanupWorkspace, getWorkspaceDiff } from '../l1-board/worktree.mjs';
 import { getSwarmDir, isMainModule, isSafeMemberName } from '../l0-foundation/paths.mjs';
-import { detectProviders, getProvider } from '../l2-providers/registry.mjs';
+import { providerSummary, resolveEngineAndVariant } from '../l2-providers/registry.mjs';
 import { triggerWorkerWakeup, wakeMentionedWorkers, stopWorkerProcess } from '../l2-providers/runner.mjs';
 import { buildNativeWorkerPrompt } from '../l2-providers/adapters/antigravity.mjs';
 import { snapshot, activeSwarmId, exportArchive } from './board-view-model.mjs';
@@ -20,12 +20,12 @@ function tool(name, description, properties, required = []) {
 const tools = [
   tool('bswarm_init', 'Open the Sidecar board or create and title a swarm.', { title: str, repo_root: str, conversation_id: str, swarm_id: str }),
   tool('bswarm_add', 'Provision and dispatch native or external workers.', { swarm_id: str, engine: { ...str, default: 'antigravity' }, name: str, brief: str,
-    workspace: choice(['inherit', 'share', 'branch']), model: str, channel: str, extra_args: { type: 'array', items: str }, tasks: { type: 'array', items: str, minItems: 1 }, no_spawn: bool }, ['name', 'brief']),
+    workspace: choice(['inherit', 'share', 'branch']), variant: str, profile: str, model: str, channel: str, extra_args: { type: 'array', items: str }, tasks: { type: 'array', items: str, minItems: 1 }, no_spawn: bool }, ['name', 'brief']),
   tool('bswarm_post', 'Post to the board and wake mentioned external workers.', { swarm_id: str, text: str, sender: { ...str, default: 'coordinator' } }, ['text']),
   tool('bswarm_read', 'Read chronological board messages.', { swarm_id: str, since_seq: { ...seq, default: 0 }, all: { ...bool, default: true } }),
   tool('bswarm_status', 'Summarize the roster and available providers.', { swarm_id: str, include_providers: { ...bool, default: true } }),
   tool('bswarm_wait', 'Wait reactively for a board event.', { swarm_id: str, since_seq: seq, timeout_ms: { type: 'integer', default: 30000 }, all: bool }),
-  tool('bswarm_manage', 'Manage workers, channels, diffs and Markdown archives.', { swarm_id: str, action: choice(actions), name: str, engine: str, model: str, reset_session: bool, channel: str, base_ref: str }, ['action']),
+  tool('bswarm_manage', 'Manage workers, channels, diffs and Markdown archives.', { swarm_id: str, action: choice(actions), name: str, engine: str, variant: str, profile: str, model: str, reset_session: bool, channel: str, base_ref: str }, ['action']),
 ];
 function validate(schema, value, label = 'arguments') {
   const validType = schema.type === 'object' ? value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -73,7 +73,7 @@ export function createMcpHandler({ env = process.env } = {}) {
       await board.postMessage(id, { sender: 'coordinator', text: `@${args.name} Retry your assigned task. ${member.brief || ''}`, env });
       return triggerWorkerWakeup({ swarmId: id, memberName: args.name, env });
     }
-    if (args.engine) getProvider(args.engine, { repoRoot: state.repoRoot, env });
+    const selection = args.engine || args.variant ? resolveEngineAndVariant({ engine: args.engine || member.engine, variant: args.variant, model: args.model, profile: args.profile }, { repoRoot: state.repoRoot, env }) : null;
     await stopWorkerProcess({ swarmId: id, memberName: args.name, env });
     if (args.action === 'kill') {
       const killed = await board.killMember(id, { name: args.name, env });
@@ -81,16 +81,16 @@ export function createMcpHandler({ env = process.env } = {}) {
       return killed;
     }
     const patch = { status: 'waiting', error: null };
-    if (args.engine) patch.engine = args.engine;
+    if (selection) { const { visual, ...fields } = selection; Object.assign(patch, fields); }
     if (args.model !== undefined) patch.model = args.model;
-    if (args.reset_session || (args.engine && args.engine !== member.engine)) patch.sessionId = null;
+    if (args.reset_session || (selection && selection.engine !== member.engine)) patch.sessionId = null;
     return board.updateMember(id, { name: args.name, patch, env });
   }
   async function call(name, args) {
     if (['bswarm_init', 'bswarm_add'].includes(name)
       || (name === 'bswarm_manage' && !['diff', 'export'].includes(args.action))) guard();
     if (name === 'bswarm_init') {
-      if (args.title === undefined && args.repo_root === undefined && args.swarm_id === undefined) return snapshot({}, env);
+      if (args.title === undefined && args.repo_root === undefined && args.swarm_id === undefined) return { ...snapshot({}, env), open_board: '[Better Swarm](sidecar://better-agy-swarm/board/)' };
       const conversationId = args.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID;
       let id;
       if (args.swarm_id) {
@@ -103,7 +103,7 @@ export function createMcpHandler({ env = process.env } = {}) {
       const existing = id && board.listSwarms({ env }).find(state => state.swarmId === id);
       const swarm = existing ? (args.title !== undefined ? await board.setTitle(id, { title: args.title, env }) : existing)
         : await board.createSwarm({ swarmId: id, title: args.title, repoRoot: args.repo_root, conversationId, env });
-      return { swarm, open_board: '[Better Swarm](sidecar://better-agy-swarm/board/)', providers: detectProviders({ repoRoot: swarm.repoRoot, env }) };
+      return { swarm, open_board: '[Better Swarm](sidecar://better-agy-swarm/board/)', providers: providerSummary({ repoRoot: swarm.repoRoot, env }) };
     }
     const id = resolve(args);
     if (name === 'bswarm_manage') return manage(id, args);
@@ -120,10 +120,10 @@ export function createMcpHandler({ env = process.env } = {}) {
       const workers = roster.filter(member => member.name !== 'coordinator');
       const counts = { active: workers.filter(member => member.status === 'working').length, waiting: workers.filter(member => member.status === 'waiting').length, error: workers.filter(member => member.status === 'error').length };
       return { swarm_id: id, title: state.title, closed: state.closed, open_board: '[Better Swarm](sidecar://better-agy-swarm/board/)', summary: `${state.title || id}: ${counts.active} active, ${counts.waiting} waiting, ${counts.error} error`, roster, ...counts,
-        ...(args.include_providers === false ? {} : { providers: detectProviders({ repoRoot: state.repoRoot, env }) }) };
+        ...(args.include_providers === false ? {} : { providers: providerSummary({ repoRoot: state.repoRoot, env }) }) };
     }
-    const engine = args.engine || 'antigravity';
-    getProvider(engine, { repoRoot: state.repoRoot, env });
+    const { visual, ...selection } = resolveEngineAndVariant({ engine: args.engine, variant: args.variant, model: args.model, profile: args.profile, extraArgs: args.extra_args }, { repoRoot: state.repoRoot, env });
+    const engine = selection.engine;
     const plans = (args.tasks || [args.brief]).map((brief, index) => ({ name: args.tasks ? `${args.name}-${index + 1}` : args.name, brief }));
     for (const plan of plans) {
       if (!isSafeMemberName(plan.name) || Object.hasOwn(state.members, plan.name) || !plan.brief.trim()) throw new Error('Invalid or duplicate worker name or empty brief');
@@ -134,7 +134,7 @@ export function createMcpHandler({ env = process.env } = {}) {
     for (const plan of plans) {
       const workspace = provisionWorkspace({ mode: args.workspace || 'inherit', repoRoot: state.repoRoot, swarmId: id, memberName: plan.name, env });
       let result;
-      try { result = await board.addMember(id, { ...plan, engine, model: args.model, channel: args.channel, extraArgs: args.extra_args, ...workspace, env }); }
+      try { result = await board.addMember(id, { ...plan, ...selection, channel: args.channel, ...workspace, env }); }
       catch (error) { cleanupWorkspace({ ...workspace, repoRoot: state.repoRoot, env }); throw error; }
       if (engine === 'antigravity') result.nativePrompt = buildNativeWorkerPrompt({ swarmId: id, ...plan, ...workspace, briefSeq: result.briefPost.seq, channels: args.channel ? [args.channel] : [] });
       else if (!args.no_spawn) result.wakeup = triggerWorkerWakeup({ swarmId: id, memberName: plan.name, env });

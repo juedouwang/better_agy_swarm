@@ -262,7 +262,7 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
             isFirstTurn: !(member.turnCount > 0), bswarmBin,
           });
           const command = adapter.buildTurnCommand({
-            prompt, cwd: member.workspace, sessionId: state.sessionId, model: member.model,
+            prompt, cwd: member.workspace, sessionId: state.sessionId, model: member.model, profile: member.profile, reasoningEffort: member.reasoningEffort,
             extraArgs: member.extraArgs || [], bin: adapter.provider.bin, workerName: memberName, swarmId, bswarmBin,
           });
           const childEnv = {

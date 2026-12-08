@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { writeSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { detectProviders, getProvider } from '../src/l2-providers/registry.mjs';
+import { detectProviders, resolveEngineAndVariant } from '../src/l2-providers/registry.mjs';
 import { triggerWorkerWakeup, stopWorkerProcess, wakeMentionedWorkers } from '../src/l2-providers/runner.mjs';
 import { buildNativeWorkerPrompt } from '../src/l2-providers/adapters/antigravity.mjs';
 import * as board from '../src/l1-board/board.mjs';
@@ -13,7 +13,7 @@ function parse(args) {
   const options = {};
   const positional = [];
   const flags = new Set(['json', 'all', 'no-spawn', 'reset-session']);
-  const values = new Set(['swarm', 'as', 'title', 'repo', 'conversation', 'engine', 'name', 'brief', 'workspace', 'model', 'channel', 'since', 'timeout', 'base', 'max-chars', 'extra-arg']);
+  const values = new Set(['swarm', 'as', 'title', 'repo', 'conversation', 'engine', 'name', 'brief', 'workspace', 'variant', 'profile', 'model', 'channel', 'since', 'timeout', 'base', 'max-chars', 'extra-arg']);
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (arg === '--') { positional.push(...args.slice(index + 1)); break; }
@@ -53,8 +53,8 @@ async function main({ options: o, positional: p }) {
     case 'add': {
       if (process.env.BSWARM_WORKER === '1') throw new Error('Workers cannot create nested workers');
       const state = board.getSwarmState(id);
-      const engine = o.engine || 'antigravity';
-      getProvider(engine, { repoRoot: state.repoRoot });
+      const { visual, ...selection } = resolveEngineAndVariant({ engine: o.engine, variant: o.variant, model: o.model, profile: o.profile, extraArgs: o['extra-arg'] }, { repoRoot: state.repoRoot });
+      const engine = selection.engine;
       const name = o.name || p[0] || `${engine}-${Object.keys(state.members).length}`;
       if (!isSafeMemberName(name)) throw new Error('Unsafe or reserved member name');
       if (state.closed || Object.hasOwn(state.members, name)) throw new Error('Swarm closed or member already exists');
@@ -62,7 +62,7 @@ async function main({ options: o, positional: p }) {
       if (o.channel && (!Object.hasOwn(state.channels, o.channel) || state.channels[o.channel].archived)) throw new Error('Unknown or archived channel');
       const workspace = provisionWorkspace({ mode: o.workspace || 'inherit', repoRoot: state.repoRoot, swarmId: id, memberName: name });
       let result;
-      try { result = await board.addMember(id, { name, engine, brief: o.brief, model: o.model, extraArgs: o['extra-arg'], channel: o.channel, ...workspace }); }
+      try { result = await board.addMember(id, { name, ...selection, brief: o.brief, channel: o.channel, ...workspace }); }
       catch (error) { cleanupWorkspace({ ...workspace, repoRoot: state.repoRoot }); throw error; }
       if (engine === 'antigravity') result.nativePrompt = buildNativeWorkerPrompt({ swarmId: id, name, brief: o.brief, briefSeq: result.briefPost.seq,
         ...workspace, channels: o.channel ? [o.channel] : [], bswarmBin: fileURLToPath(import.meta.url) });
@@ -80,9 +80,12 @@ async function main({ options: o, positional: p }) {
       const name = o.name || p[0];
       if (!Object.hasOwn(state.members, name) || name === 'coordinator') throw new Error('Unknown worker');
       const patch = {};
-      if (o.engine) { getProvider(o.engine, { repoRoot: state.repoRoot }); patch.engine = o.engine; }
+      if (o.engine || o.variant) {
+        const { visual, ...selection } = resolveEngineAndVariant({ engine: o.engine || state.members[name].engine, variant: o.variant, model: o.model, profile: o.profile }, { repoRoot: state.repoRoot });
+        Object.assign(patch, selection);
+      }
       if (o.model !== undefined) patch.model = o.model || null;
-      if (o['reset-session'] || (o.engine && o.engine !== state.members[name].engine)) patch.sessionId = null;
+      if (o['reset-session'] || (patch.engine && patch.engine !== state.members[name].engine)) patch.sessionId = null;
       await stopWorkerProcess({ swarmId: id, memberName: name });
       return board.updateMember(id, { name, patch: { ...patch, status: 'waiting' } });
     }

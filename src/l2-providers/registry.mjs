@@ -1,7 +1,10 @@
 import path from 'node:path';
 import { homedir } from 'node:os';
-import { readJsonSafe } from '../l0-foundation/fs-atomic.mjs';
+import { readFileSync } from 'node:fs';
+import { readJsonSafe, writeJsonAtomic, withDirLock } from '../l0-foundation/fs-atomic.mjs';
+import { isSafeId } from '../l0-foundation/paths.mjs';
 import { resolveExecutable } from '../l0-foundation/process-exec.mjs';
+import { discoverVariants } from './discover.mjs';
 import * as claude from './adapters/claude.mjs';
 import * as codex from './adapters/codex.mjs';
 import * as antigravity from './adapters/antigravity.mjs';
@@ -29,36 +32,188 @@ const defaults = {
   },
 };
 
+
+const visuals = {
+  codex: { creature: 'bee', color: '#f4f1e8', highlight: '#bfcce1', badge: 'CX' },
+  claude: { creature: 'bee', color: '#d58363', highlight: '#ffc88f', badge: 'CL' },
+  antigravity: { creature: 'bee', color: '#a78bfa', highlight: '#ddd0ff', badge: 'AGY' },
+  dsh: { creature: 'whale', color: '#4b9cdd', highlight: '#b2e6ff', badge: 'DSH' },
+  opencode: { creature: 'bee', color: '#262934', highlight: '#e0e5f0', badge: 'OC' },
+  pi: { creature: 'bee', color: '#b2cf86', highlight: '#e0f4bf', badge: 'PI' },
+};
+const providerFields = ['id', 'bin', 'adapter', 'enabled', 'model', 'args', 'resumeArgs', 'turnTemplate', 'modelArgs', 'promptMode', 'outputFormat', 'sessionIdField', 'sessionIdRegex', 'takeoverTemplate', 'visual', 'variants'];
+const variantFields = ['id', 'label', 'model', 'profile', 'reasoningEffort', 'extraArgs', 'accent', 'enabled'];
+const pick = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
+const safeId = value => isSafeId(value) && !['constructor', 'prototype', '__proto__'].includes(value);
+const accents = ['#9bb9ed', '#f4ba8d', '#b5a0ef', '#7acbd1', '#ddb4d8'];
+
+export function providerConfigPath({ env = process.env } = {}) {
+  return path.join(env.HOME || env.USERPROFILE || homedir(), '.gemini/config/better-agy-swarm/providers.json');
+}
+
+function readConfig(options) {
+  try {
+    const config = JSON.parse(readFileSync(providerConfigPath(options), 'utf8'));
+    if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Invalid provider config');
+    const entries = config.providers || config;
+    return { providers: Object.fromEntries(Array.isArray(entries) ? entries.map(entry => [entry.id, entry]) : Object.entries(entries)) };
+  } catch (error) {
+    if (error.code === 'ENOENT') return { providers: {} };
+    throw error;
+  }
+}
+
+function validateArgs(value, label) {
+  if (!Array.isArray(value) || value.length > 64 || value.some(arg => typeof arg !== 'string' || arg.length > 2048 || /[\0\r\n]/.test(arg))) throw new Error('Invalid ' + label);
+  if (value.some(arg => /(?:api[_-]?key|access[_-]?token|authorization|credential|password|secret)/i.test(arg))) throw new Error('Credential arguments are not supported');
+}
+
+function validateVariant(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !variantFields.includes(key))) throw new Error('Unknown variant field');
+  if (!safeId(value.id)) throw new Error('Invalid variant ID');
+  for (const key of ['label', 'model', 'profile']) if (value[key] != null && (typeof value[key] !== 'string' || value[key].length > 160 || /[\0\r\n]/.test(value[key]))) throw new Error('Invalid ' + key);
+  if (value.reasoningEffort != null && !['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(value.reasoningEffort)) throw new Error('Invalid reasoning effort');
+  if (value.accent !== undefined && !/^#[a-fA-F0-9]{6}$/.test(value.accent)) throw new Error('Invalid accent color');
+  if (value.enabled !== undefined && typeof value.enabled !== 'boolean') throw new Error('Invalid enabled flag');
+  if (value.extraArgs !== undefined) validateArgs(value.extraArgs, 'extraArgs');
+  return structuredClone(value);
+}
+
+function validateProvider(id, value) {
+  if (!safeId(id) || !value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid provider ID or definition');
+  if (Object.keys(value).some(key => !providerFields.includes(key))) throw new Error('Unknown provider field');
+  if (value.enabled !== undefined && typeof value.enabled !== 'boolean') throw new Error('Invalid enabled flag');
+  for (const key of ['bin', 'sessionIdField', 'sessionIdRegex', 'takeoverTemplate', 'model']) if (value[key] !== undefined && (typeof value[key] !== 'string' || value[key].length > 2048 || /[\0\r\n]/.test(value[key]))) throw new Error('Invalid ' + key);
+  if (value.adapter !== undefined && !['claude', 'codex', 'generic'].includes(value.adapter)) throw new Error('Invalid adapter');
+  if (value.promptMode !== undefined && !['stdin', 'arg'].includes(value.promptMode)) throw new Error('Invalid prompt mode');
+  if (value.outputFormat !== undefined && !['text', 'ndjson'].includes(value.outputFormat)) throw new Error('Invalid output format');
+  for (const key of ['args', 'resumeArgs', 'turnTemplate', 'modelArgs']) if (value[key] !== undefined) validateArgs(value[key], key);
+  if (value.visual) {
+    if (Object.keys(value.visual).some(key => !['creature', 'color', 'highlight', 'badge'].includes(key))) throw new Error('Unknown visual field');
+    if (value.visual.creature && !['bee', 'whale'].includes(value.visual.creature)) throw new Error('Invalid creature');
+    for (const key of ['color', 'highlight']) if (value.visual[key] && !/^#[a-fA-F0-9]{6}$/.test(value.visual[key])) throw new Error('Invalid visual color');
+    if (value.visual.badge && !/^[A-Za-z0-9]{1,6}$/.test(value.visual.badge)) throw new Error('Invalid badge');
+  }
+  if (value.variants !== undefined) {
+    if (!Array.isArray(value.variants)) throw new Error('Invalid variants');
+    value.variants.forEach(validateVariant);
+  }
+  return value;
+}
+
+export function saveProviderConfig(config, options = {}) {
+  if (!config || Object.keys(config).some(key => key !== 'providers') || !config.providers || typeof config.providers !== 'object' || Array.isArray(config.providers)) throw new Error('Invalid provider config');
+  const ids = new Set();
+  for (const [id, provider] of Object.entries(config.providers)) {
+    validateProvider(id, provider);
+    for (const variant of provider.variants || []) {
+      if (ids.has(variant.id)) throw new Error('Duplicate variant ID');
+      ids.add(variant.id);
+    }
+  }
+  writeJsonAtomic(providerConfigPath(options), config, { mode: 0o600 });
+  return config;
+}
+
+export async function upsertVariant(engine, variant, options = {}) {
+  validateVariant(variant);
+  return withDirLock(providerConfigPath(options) + '.lock', () => {
+    const provider = getProvider(engine, { ...options, includeDisabled: true });
+    if (variant.id === engine || (Object.hasOwn(defaults, variant.id) && variant.id !== engine)) throw new Error('Variant ID conflicts with engine');
+    for (const other of Object.values(catalog(options))) if (other.id !== engine && other.variants.some(item => item.id === variant.id)) throw new Error('Variant ID belongs to another engine');
+    if (variant.profile && (provider.adapter || engine) !== 'codex') throw new Error('Profiles require Codex');
+    const config = readConfig(options);
+    const entry = config.providers[engine] || {};
+    const variants = (entry.variants || []).filter(item => item.id !== variant.id);
+    variants.push({ ...variant, enabled: variant.enabled ?? true });
+    config.providers[engine] = { ...entry, variants };
+    saveProviderConfig(config, options);
+    return { ...variant, source: 'custom', enabled: variant.enabled ?? true };
+  });
+}
+
+export async function deleteVariant(engine, id, options = {}) {
+  if (!safeId(engine) || !safeId(id)) throw new Error('Invalid engine or variant ID');
+  return withDirLock(providerConfigPath(options) + '.lock', () => {
+    const config = readConfig(options);
+    const entry = config.providers[engine];
+    if (!entry?.variants?.some(variant => variant.id === id)) throw new Error('Unknown custom variant');
+    entry.variants = entry.variants.filter(variant => variant.id !== id);
+    saveProviderConfig(config, options);
+    return { deleted: id, engine };
+  });
+}
+
+export async function upsertCustomProvider(provider, options = {}) {
+  validateProvider(provider?.id, provider);
+  if (Object.hasOwn(defaults, provider.id)) throw new Error('Use variants to configure a built-in engine');
+  if (!provider.bin?.trim()) throw new Error('Executable is required');
+  return withDirLock(providerConfigPath(options) + '.lock', () => {
+    const config = readConfig(options);
+    config.providers[provider.id] = { ...config.providers[provider.id], ...provider };
+    saveProviderConfig(config, options);
+    return getProvider(provider.id, { ...options, includeDisabled: true });
+  });
+}
+
 function catalog({ repoRoot, env = process.env } = {}) {
   const providers = structuredClone(defaults);
-  const files = [
-    path.join(env.HOME || homedir(), '.gemini/config/better-agy-swarm/providers.json'),
-    env.PLUGIN_DATA && path.join(env.PLUGIN_DATA, 'providers.json'),
-    repoRoot && path.join(repoRoot, '.agents/bswarm-providers.json'),
-  ].filter(Boolean);
+  const files = [providerConfigPath({ env }), env.PLUGIN_DATA && path.join(env.PLUGIN_DATA, 'providers.json'), repoRoot && path.join(repoRoot, '.agents/bswarm-providers.json')].filter(Boolean);
   for (const file of files) {
     const config = readJsonSafe(file, {});
     const entries = config.providers || config;
     for (const [key, value] of Array.isArray(entries) ? entries.map(entry => [entry.id, entry]) : Object.entries(entries)) {
-      if (!/^[a-z0-9][a-z0-9_-]*$/.test(key) || !value || typeof value !== 'object') continue;
-      providers[key] = { ...providers[key], ...value, id: key, overridden: true };
+      if (!safeId(key) || !value || typeof value !== 'object') continue;
+      const existing = Object.hasOwn(providers, key) ? providers[key] : {};
+      const variants = [...(existing.variants || []), ...(Array.isArray(value.variants) ? value.variants : [])];
+      providers[key] = { ...existing, ...pick(value, providerFields), id: key, variants, overridden: true };
     }
+  }
+  const discovered = discoverVariants({ env });
+  for (const provider of Object.values(providers)) {
+    provider.visual = { ...(visuals[provider.id] || visuals.pi), ...provider.visual };
+    const builtin = provider.native ? ['inherit', 'pro', 'flash', 'flash_lite'].map(model => ({ id: provider.id + '-' + model, label: model, model: model === 'inherit' ? null : model, source: 'builtin', enabled: true }))
+      : [{ id: provider.id + '-default', label: 'CLI default', model: null, source: 'builtin', enabled: true }];
+    const variants = new Map([...builtin, ...(discovered[provider.id] || [])].map(variant => [variant.id, variant]));
+    for (const value of provider.variants || []) {
+      try { validateVariant(value); } catch { continue; }
+      variants.set(value.id, { ...variants.get(value.id), ...value, source: 'custom' });
+    }
+    provider.variants = [...variants.values()].map((variant, index) => ({ ...variant, accent: variant.accent || accents[index % accents.length], extraArgs: variant.extraArgs || [], enabled: variant.enabled !== false }));
   }
   return providers;
 }
 
 export function detectProviders(options = {}) {
   const env = options.env || process.env;
-  return Object.values(catalog(options)).map(provider => ({
-    ...provider,
-    available: !!provider.native || Boolean(resolveExecutable(provider.bin || provider.id, env)),
-  })).filter(provider => provider.enabled !== false && (provider.available || provider.overridden));
+  return Object.values(catalog(options)).map(provider => ({ ...provider, available: !!provider.native || Boolean(resolveExecutable(provider.bin || provider.id, env)) }))
+    .filter(provider => options.includeUnavailable || (provider.enabled !== false && (provider.available || provider.overridden)));
+}
+
+export function providerSummary(options = {}) {
+  return detectProviders(options).map(provider => ({ id: provider.id, native: !!provider.native, bin: provider.bin || null, available: provider.available,
+    enabled: provider.enabled !== false, visual: provider.visual, variants: provider.variants }));
 }
 
 export function getProvider(id, options = {}) {
   const providers = catalog(options);
-  if (!Object.hasOwn(providers, id) || providers[id].enabled === false) throw new Error(`Unknown or disabled provider: ${id}`);
+  if (!Object.hasOwn(providers, id) || (!options.includeDisabled && providers[id].enabled === false)) throw new Error('Unknown or disabled provider: ' + id);
   return providers[id];
+}
+
+export function resolveEngineAndVariant(spec, options = {}) {
+  const request = typeof spec === 'string' ? { engine: spec, ...pick(options, ['variant', 'model', 'profile', 'extraArgs']) } : spec;
+  const providers = catalog(options);
+  const requestedEngine = request.engine || Object.values(providers).find(item => item.variants.some(variant => variant.id === request.variant))?.id || 'antigravity';
+  let provider = Object.hasOwn(providers, requestedEngine) ? providers[requestedEngine] : Object.values(providers).find(item => item.variants.some(variant => variant.id === requestedEngine));
+  if (!provider || provider.enabled === false) throw new Error('Unknown or disabled provider: ' + requestedEngine);
+  const id = request.variant || (provider.id === requestedEngine ? provider.variants[0].id : requestedEngine);
+  const variant = provider.variants.find(item => item.id === id);
+  if (!variant || !variant.enabled) throw new Error('Unknown or disabled variant: ' + id);
+  if (request.extraArgs !== undefined) validateArgs(request.extraArgs, 'extraArgs');
+  return { engine: provider.id, variant: variant.id, model: request.model !== undefined ? request.model || null : variant.model || null,
+    profile: request.profile !== undefined ? request.profile || null : variant.profile || null, reasoningEffort: variant.reasoningEffort || null,
+    extraArgs: [...variant.extraArgs, ...(request.extraArgs || [])], variantAccent: variant.accent, visual: { ...provider.visual, accent: variant.accent } };
 }
 
 export function resolveAdapter(engine, options = {}) {

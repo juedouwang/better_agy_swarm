@@ -3,11 +3,23 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import * as board from '../l1-board/board.mjs';
-import { getWorkspaceDiff } from '../l1-board/worktree.mjs';
+import { getWorkspaceDiff, getWorkspaceChangeCount } from '../l1-board/worktree.mjs';
 import { getSwarmDir } from '../l0-foundation/paths.mjs';
 import { readJsonl } from '../l0-foundation/fs-atomic.mjs';
-import { detectProviders, resolveAdapter } from '../l2-providers/registry.mjs';
+import { providerSummary, resolveAdapter } from '../l2-providers/registry.mjs';
 import { readWorkerLog, readWorkerSummary } from '../l2-providers/runner.mjs';
+
+const changeCounts = new Map();
+function changedFileCount(member) {
+  const key = JSON.stringify([member.workspace, member.baseCommit]);
+  const cached = changeCounts.get(key);
+  if (cached && Date.now() - cached.time < 5000) return cached.count;
+  let count = null;
+  try { count = getWorkspaceChangeCount(member.workspace, { baseRef: member.baseCommit || 'HEAD' }); } catch {}
+  changeCounts.set(key, { count, time: Date.now() });
+  if (changeCounts.size > 256) changeCounts.delete(changeCounts.keys().next().value);
+  return count;
+}
 
 export function activeSwarmId(swarmId, env) {
   if (swarmId) return board.resolveSwarmId({ swarmId, env });
@@ -47,7 +59,7 @@ export function snapshot({ swarm_id, since_seq = 0, etag } = {}, env = process.e
   const activeSwarmIdValue = activeSwarmId(swarm_id, env);
   const swarm = swarms.find(state => state.swarmId === activeSwarmIdValue) || null;
   const messages = swarm ? board.readMessages(swarm.swarmId, { all: true, env }) : [];
-  const providers = detectProviders({ repoRoot: swarm?.repoRoot, env });
+  const providers = providerSummary({ repoRoot: swarm?.repoRoot, env });
 
   const postStats = new Map();
   const edges = new Map();
@@ -80,8 +92,13 @@ export function snapshot({ swarm_id, since_seq = 0, etag } = {}, env = process.e
       const activity = m.status === 'working' ? (summarizeWorkerStep(latestStep) || (m.engine !== 'antigravity' ? 'Running turn…' : 'Active')) : '';
       const lastRead = m.lastReadSeq || 0;
       const unread = Math.max(0, head - lastRead);
+      const provider = providers.find(provider => provider.id === m.engine);
+      const variant = provider?.variants.find(variant => variant.id === m.variant);
       enrichedMembers[name] = {
         ...m,
+        variant: m.variant || provider?.variants[0]?.id || null,
+        visual: { ...provider?.visual, accent: m.variantAccent || variant?.accent },
+        changedFileCount: name === 'coordinator' || m.status === 'killed' ? null : changedFileCount(m),
         posts: stats.posts,
         lastPostSeq: stats.lastPostSeq,
         lastPostTime: stats.lastPostTime,

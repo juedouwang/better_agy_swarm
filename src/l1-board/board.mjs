@@ -97,14 +97,14 @@ export function setTitle(id, { title, ...options } = {}) {
   return mutate(id, options, state => { state.title = title; });
 }
 export function addMember(id, options = {}) {
-  const { name, engine = 'antigravity', brief, model, workspace, mode = 'inherit', branch = null, managed = false, channel, extraArgs = [], baseCommit = null } = options;
+  const { name, engine = 'antigravity', brief, model, variant = null, variantAccent = null, profile = null, reasoningEffort = null, workspace, mode = 'inherit', branch = null, managed = false, channel, extraArgs = [], baseCommit = null } = options;
   if (!Array.isArray(extraArgs) || extraArgs.some(arg => typeof arg !== 'string')) throw new Error('extraArgs must be a string array');
   if (!isSafeMemberName(name)) throw new Error(`Unsafe or reserved member name: ${name}`);
   if (typeof brief !== 'string' || !brief.trim()) throw new Error('Public brief is required');
   return mutate(id, options, (state, env) => {
     if (Object.hasOwn(state.members, name)) throw new Error(`Member already exists: ${name}`);
     if (channel) channelOf(state, channel);
-    const member = { name, engine, brief, model: model || null, workspace: workspace || state.repoRoot,
+    const member = { name, engine, variant, variantAccent, profile, reasoningEffort, brief, model: model || null, workspace: workspace || state.repoRoot,
       mode, branch, managed, baseCommit, extraArgs: [...extraArgs], sessionId: null, lastReadSeq: 0,
       lastStepCount: 0, lastActivity: null, lastUsage: null, pid: null, turnCount: 0, error: null, status: 'working', conversationId: null, joinedAt: new Date().toISOString() };
     state.members[name] = member;
@@ -132,7 +132,7 @@ export async function joinMember(id, options = {}) {
 }
 export function updateMember(id, options = {}) {
   const { name, patch = {} } = options;
-  const allowed = new Set(['status', 'engine', 'model', 'extraArgs', 'sessionId', 'lastReadSeq', 'lastStepCount', 'lastActivity', 'lastUsage', 'pid', 'turnCount', 'error']);
+  const allowed = new Set(['status', 'engine', 'variant', 'variantAccent', 'profile', 'reasoningEffort', 'model', 'extraArgs', 'sessionId', 'lastReadSeq', 'lastStepCount', 'lastActivity', 'lastUsage', 'pid', 'turnCount', 'error']);
   for (const key of Object.keys(patch)) if (!allowed.has(key)) throw new Error(`Unsupported member field: ${key}`);
   if (patch.extraArgs !== undefined && (!Array.isArray(patch.extraArgs) || patch.extraArgs.some(arg => typeof arg !== 'string'))) throw new Error('extraArgs must be a string array');
   if (patch.status && !['working', 'waiting', 'killed', 'error'].includes(patch.status)) throw new Error('Invalid member status');

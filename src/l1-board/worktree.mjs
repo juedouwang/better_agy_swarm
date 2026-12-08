@@ -75,6 +75,13 @@ export function provisionWorkspace({ mode = 'inherit', repoRoot, swarmId, member
     throw error;
   }
 }
+export function getWorkspaceChangeCount(workspace, { baseRef = 'HEAD' } = {}) {
+  const root = exactRepo(workspace);
+  const base = checkedBase(root, baseRef);
+  const tracked = git(root, ['diff', '--name-only', '-z', base, '--']).split('\0').filter(Boolean);
+  const untracked = git(root, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean);
+  return new Set([...tracked, ...untracked]).size;
+}
 export function getWorkspaceDiff(workspace, { baseRef = 'HEAD', maxChars = 20000 } = {}) {
   const root = exactRepo(workspace);
   if (!Number.isSafeInteger(maxChars) || maxChars < 0) throw new Error('Invalid maxChars');

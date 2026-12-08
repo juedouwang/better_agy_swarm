@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, mkdtempSync, mkdirSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { Script } from 'node:vm';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isSafeId, assertSafeId, isSafeMemberName, isPathInside, getDataRoot } from '../../src/l0-foundation/paths.mjs';
 import { stripHostInternalEnv, redactEnvMap } from '../../src/l0-foundation/redact.mjs';
+import { createMcpHandler } from '../../src/l3-surfaces/mcp-server.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 function files(dir) {
@@ -27,7 +30,7 @@ test('Gate 1 — package contract and zero external dependencies', () => {
   assert.equal(Object.keys(pkg.dependencies || {}).length, 0);
   assert.equal(Object.keys(pkg.devDependencies || {}).length, 0);
   assert.deepEqual(pkg.bin, { bswarm: './bin/bswarm' });
-  for (const file of sources) for (const specifier of imports(file)) {
+  for (const file of [...sources, ...files(path.join(root, 'scripts'))]) for (const specifier of imports(file)) {
     assert.ok(specifier.startsWith('node:') || specifier.startsWith('.'), `${file}: ${specifier}`);
     if (specifier.startsWith('.')) assert.ok(isPathInside(root, path.resolve(path.dirname(file), specifier)));
   }
@@ -43,6 +46,32 @@ test('Gate 2 — strict unidirectional imports allowing same-layer siblings', ()
       assert.ok(Number.isInteger(targetLevel) && targetLevel <= sourceLevel, `${file} -> ${target}`);
     }
   }
+});
+test('Gate 3 — deterministic offline UI bundle and exact MCP resource bytes', async () => {
+  const builder = path.join(root, 'scripts/build-ui.mjs');
+  const output = path.join(root, 'dist/board.html');
+  const build = (...args) => execFileSync(process.execPath, [builder, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+  build('--check');
+  const initial = readFileSync(output);
+  build();
+  const rebuilt = readFileSync(output);
+  assert.deepEqual(rebuilt, initial);
+  build('--check');
+
+  const html = rebuilt.toString('utf8');
+  assert.ok(Buffer.byteLength(html) < 150 * 1024);
+  assert.doesNotMatch(html, /<(?:script|link)\b[^>]*(?:https?:)?\/\//i);
+  assert.doesNotMatch(html, /@import\b|\beval\s*\(|\bnew\s+Function\s*\(/i);
+  const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)];
+  assert.equal(scripts.length, 1);
+  assert.doesNotThrow(() => new Script(scripts[0][1], { filename: 'board.html' }));
+
+  const handle = createMcpHandler({ env: {} });
+  const uri = 'ui://better-agy-swarm/board.html';
+  const response = await handle({ jsonrpc: '2.0', id: 1, method: 'resources/read', params: { uri } });
+  const [resource] = response.result.contents;
+  assert.equal(resource.mimeType, 'text/html;profile=mcp-app');
+  assert.deepEqual(Buffer.from(resource.text), rebuilt);
 });
 test('Gate 4 — IDs, repository boundaries and environment hygiene', () => {
   for (const id of ['../', '/', '\\', 'UPPER', 'a..b', '.', '..', 'a\0b', 'a\n', 'a\r', '', 'a'.repeat(65), '-bad']) {

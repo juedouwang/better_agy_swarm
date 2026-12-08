@@ -20,12 +20,17 @@ export function createWakeWatcher({ env = process.env, agentApiBin = 'agentapi',
   let rootWatcher;
   function candidate(swarm) {
     const cursor = Object.hasOwn(cursors, swarm.swarmId) ? cursors[swarm.swarmId] : { lastWokenSeq: 0, lastErrorKey: '' };
-    const external = Object.values(swarm.members).filter(member => member.name !== 'coordinator' && member.engine !== 'antigravity' && member.status !== 'killed');
-    const errors = external.filter(member => member.status === 'error').map(member => [member.name, member.error || 'Unknown worker error']).sort((a, b) => a[0].localeCompare(b[0]));
+    const workers = Object.values(swarm.members).filter(member => member.name !== 'coordinator' && member.status !== 'killed');
+    const external = workers.filter(member => member.engine !== 'antigravity');
+    const errors = workers.filter(member => member.status === 'error')
+      .map(member => [member.name, typeof member.error === 'string' ? member.error : JSON.stringify(member.error || 'Unknown worker error')])
+      .sort((a, b) => a[0].localeCompare(b[0]));
+    const previousErrors = new Map(JSON.parse(cursor.lastErrorKey || '[]'));
+    const newErrors = errors.filter(([name, error]) => previousErrors.get(name) !== error);
     const errorKey = errors.length ? JSON.stringify(errors) : '';
     const messages = readMessages(swarm.swarmId, { sinceSeq: cursor.lastWokenSeq, all: true, env }).filter(message => message.sender !== 'coordinator'
       && (message.recipients?.includes('coordinator') || (message.done && external.length > 0 && external.every(member => member.status === 'waiting'))));
-    return { cursor, messages, errors, errorKey, needed: messages.length > 0 || (errorKey && errorKey !== cursor.lastErrorKey) };
+    return { cursor, messages, newErrors, errorKey, needed: messages.length > 0 || newErrors.length > 0 };
   }
   async function deliver(id) {
     if (stopped) return;
@@ -34,7 +39,7 @@ export function createWakeWatcher({ env = process.env, agentApiBin = 'agentapi',
     const event = candidate(swarm);
     if (!event.needed) return;
     const updates = event.messages.map(message => `#${message.seq} ${message.sender}: ${message.text.slice(0, 400)}`);
-    const errors = event.errorKey !== event.cursor.lastErrorKey ? event.errors.map(([name, error]) => `${name} error: ${String(error).slice(0, 400)}`) : [];
+    const errors = event.newErrors.map(([name, error]) => `${name} error: ${String(error).slice(0, 400)}`);
     const message = `Better Swarm ${swarm.title || id} has updates. Read the board and coordinate next steps.\n${[...updates, ...errors].join('\n').slice(-4000)}`;
     await execute(agentApiBin, ['send-message', swarm.conversationId, message], { env, timeout: 30000, maxBuffer: 1024 * 1024 });
     Object.defineProperty(cursors, id, { value: { lastWokenSeq: Math.max(event.cursor.lastWokenSeq, ...event.messages.map(item => item.seq)), lastErrorKey: event.errorKey }, enumerable: true, configurable: true, writable: true });
@@ -57,8 +62,8 @@ export function createWakeWatcher({ env = process.env, agentApiBin = 'agentapi',
       }
       const event = candidate(swarm);
       // Remember recovery so the same error after a recovery is a new transition.
-      if (!event.errorKey && event.cursor.lastErrorKey && !running.has(id)) {
-        cursors[id].lastErrorKey = '';
+      if (event.errorKey !== event.cursor.lastErrorKey && !event.newErrors.length && !running.has(id)) {
+        cursors[id].lastErrorKey = event.errorKey;
         writeJsonAtomic(stateFile, cursors);
       }
       if (event.needed && !timers.has(id) && !running.has(id)) {

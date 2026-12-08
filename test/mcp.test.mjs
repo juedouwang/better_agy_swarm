@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createMcpHandler } from '../src/l3-surfaces/mcp-server.mjs';
@@ -112,6 +113,21 @@ test('MCP stdio initialization, exact tool visibility, entrypoints and HTML reso
   assert.deepEqual(content._meta, { ui: { csp: {} } });
 });
 
+test('MCP stdio ignores blank lines and still reports malformed JSON', { timeout: 5000 }, async t => {
+  const ping = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' });
+  const child = spawn(process.execPath, [serverFile], { stdio: ['pipe', 'pipe', 'inherit'] });
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  let stdout = '';
+  child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+  child.stdin.end('\n \t\r\n{\n' + ping + '\n \n\n');
+  const [code] = await once(child, 'close');
+  assert.equal(code, 0);
+  assert.deepEqual(stdout.trim().split('\n').map(line => JSON.parse(line)), [
+    { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } },
+    { jsonrpc: '2.0', id: 1, result: {} },
+  ]);
+});
+
 test('MCP stdio full workflow including shards, external CLI, channels and Markdown export', async t => {
   const f = fixture(t);
   const call = toolCaller(stdio(t, f.env));
@@ -160,6 +176,7 @@ test('MCP app tools include weighted graph, ETag, live logs, transcript, diff an
   await eventually(() => board.getSwarmState('app', { env: f.env }).members.worker.status === 'waiting');
   await call('ui_post_coordinator', { swarm_id: 'app', text: '@worker continue' });
   await eventually(() => board.getSwarmState('app', { env: f.env }).members.worker.turnCount === 2 && board.getSwarmState('app', { env: f.env }).members.worker.status === 'waiting');
+  await stopWorkerProcess({ swarmId: 'app', memberName: 'worker', env: f.env });
   const snap = await call('ui_snapshot', { swarm_id: 'app' });
   assert.equal(snap.graph.edges.find(edge => edge.from === 'coordinator' && edge.to === 'worker').count, 2);
   assert.equal(snap.graph.edges[0].seqs.length, 2);
@@ -186,7 +203,8 @@ test('MCP app tools include weighted graph, ETag, live logs, transcript, diff an
   writeFileSync(path.join(transcriptDir, 'transcript.jsonl'), '{"text":"hello"}\n{"text":"last"}\n');
   assert.deepEqual((await call('ui_worker_detail', { swarm_id: 'app', name: 'native', log_limit: 1, include_diff: false })).nativeTranscript, [{ text: 'last' }]);
   await call('ui_worker_action', { swarm_id: 'app', action: 'retry', name: 'worker' });
-  // Retry consumes unread board input only. Give it a private follow-up to exercise resume again.
+  await eventually(() => board.getSwarmState('app', { env: f.env }).members.worker.turnCount === 4
+    && board.getSwarmState('app', { env: f.env }).members.worker.status === 'waiting');
   await call('ui_direct_message', { swarm_id: 'app', name: 'worker', text: 'Again' });
   await eventually(() => readJsonl(path.join(f.env.BSWARM_DATA_DIR, 'swarms/app/logs/worker.direct.jsonl')).length === 2);
   assert.equal((await call('ui_worker_action', { swarm_id: 'app', action: 'switch', name: 'worker', engine: 'antigravity' })).engine, 'antigravity');
@@ -207,6 +225,8 @@ test('MCP recursion guard covers management and app mutations, with read-only ac
     assert.equal(result.isError, true);
     assert.match(result.content[0].text, /Recursion guard/);
   }
+  const unbound = programmatic({ ...f.env, BSWARM_WORKER: '1', BSWARM_SWARM_ID: '' });
+  assert.match((await unbound('tools/call', { name: 'bswarm_manage', arguments: { action: 'close' } })).result.content[0].text, /Recursion guard/);
   assert.ok((await toolCaller(rpc)('bswarm_manage', { action: 'export' })).markdown);
   assert.equal((await toolCaller(rpc)('bswarm_status')).roster.length, 1);
 });
@@ -272,10 +292,19 @@ test('Wake sidecar debounces, deduplicates, persists cursor and ignores closed s
   assert.equal(readJsonl(f.env.CAPTURE).length, 2);
   await board.updateMember('wake', { name: 'worker', patch: { status: 'error', error: 'Different error' }, env: f.env });
   await eventually(() => readJsonl(f.env.CAPTURE).length === 3);
+  await board.addMember('wake', { name: 'second', engine: 'codex', brief: 'Work', env: f.env });
+  await board.updateMember('wake', { name: 'second', patch: { status: 'error', error: 'Second error' }, env: f.env });
+  await eventually(() => readJsonl(f.env.CAPTURE).length === 4);
+  assert.doesNotMatch(readJsonl(f.env.CAPTURE)[3][2], /Different error/);
+  await board.updateMember('wake', { name: 'second', patch: { status: 'waiting', error: null }, env: f.env });
+  await delay(150);
+  assert.equal(readJsonl(f.env.CAPTURE).length, 4);
+  await board.updateMember('wake', { name: 'second', patch: { status: 'error', error: 'Second error' }, env: f.env });
+  await eventually(() => readJsonl(f.env.CAPTURE).length === 5);
   await board.postMessage('wake', { sender: 'worker', text: '@coordinator pending', env: f.env });
   await board.closeSwarm('wake', { env: f.env });
   await delay(180);
-  assert.equal(readJsonl(f.env.CAPTURE).length, 3);
+  assert.equal(readJsonl(f.env.CAPTURE).length, 5);
 });
 
 test('Wake sidecar completion waits for all external workers and uses executable data dir', async t => {

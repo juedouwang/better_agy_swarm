@@ -60,7 +60,6 @@ export function createMcpHandler({ env = process.env } = {}) {
     return id;
   };
   async function manage(id, args) {
-    if (!['diff', 'export'].includes(args.action)) guard();
     const state = board.getSwarmState(id, { env });
     if (args.action === 'export') return exportArchive(id, env);
     if (args.action === 'close') {
@@ -80,6 +79,7 @@ export function createMcpHandler({ env = process.env } = {}) {
     const member = state.members[args.name];
     if (args.action === 'retry') {
       await board.updateMember(id, { name: args.name, patch: { status: 'waiting', error: null }, env });
+      await board.postMessage(id, { sender: 'coordinator', text: `@${args.name} Retry your assigned task. ${member.brief || ''}`, env });
       return triggerWorkerWakeup({ swarmId: id, memberName: args.name, env });
     }
     if (args.engine) getProvider(args.engine, { repoRoot: state.repoRoot, env });
@@ -134,7 +134,6 @@ export function createMcpHandler({ env = process.env } = {}) {
       return { swarm_id: id, title: state.title, closed: state.closed, summary: `${state.title || id}: ${counts.active} active, ${counts.waiting} waiting, ${counts.error} error`, roster, ...counts,
         ...(args.include_providers === false ? {} : { providers: detectProviders({ repoRoot: state.repoRoot, env }) }) };
     }
-    guard();
     const engine = args.engine || 'antigravity';
     getProvider(engine, { repoRoot: state.repoRoot, env });
     const plans = (args.tasks || [args.brief]).map((brief, index) => ({ name: args.tasks ? `${args.name}-${index + 1}` : args.name, brief }));
@@ -196,6 +195,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const handler = createMcpHandler();
   const input = createInterface({ input: createReadStream(null, { fd: 0, autoClose: false }), crlfDelay: Infinity });
   input.on('line', async line => {
+    if (!line.trim()) return;
     let response;
     try { response = await handler(JSON.parse(line)); }
     catch { response = { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }; }

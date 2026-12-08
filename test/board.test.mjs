@@ -173,6 +173,18 @@ test('board lifecycle persists roster, public briefs, native bindings and metada
   await board.closeSwarm(id, { env });
   await assert.rejects(board.postMessage(id, { text: 'late', env }), /closed/);
 });
+
+test('done posts keep an active external runner working until it clears its PID', async t => {
+  const { id, env } = await swarm(t);
+  await board.addMember(id, { name: 'codex', brief: 'Implement the task', engine: 'codex', env });
+  await board.updateMember(id, { name: 'codex', patch: { pid: process.pid, status: 'working' }, env });
+
+  await board.postMessage(id, { sender: 'codex', text: '[done] Finished', env });
+  assert.equal(board.getSwarmState(id, { env }).members.codex.status, 'working');
+
+  await board.updateMember(id, { name: 'codex', patch: { pid: null, status: 'waiting' }, env });
+  assert.equal(board.getSwarmState(id, { env }).members.codex.status, 'waiting');
+});
 test('channels create, subscribe, route, unsubscribe and archive under locks', async t => {
   const { id, env } = await swarm(t);
   await board.createChannel(id, { name: 'review', env });

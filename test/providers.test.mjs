@@ -275,6 +275,23 @@ test('nonzero permission failures surface on board and recursion guards block al
   assert.equal(board.getSwarmState(f.id, { env: f.env }).closed, false);
 });
 
+test('external workers cannot wait while native workers retain bswarm wait', async t => {
+  const f = await fixture(t);
+  const args = ['wait', '--timeout', '0', '--json'];
+  const native = spawnSync(process.execPath, [cli, ...args], {
+    env: { ...f.env, BSWARM_SWARM_ID: f.id }, cwd: f.repo, encoding: 'utf8',
+  });
+  assert.equal(native.status, 0);
+  assert.equal(JSON.parse(native.stdout).reason, 'timeout');
+
+  const external = spawnSync(process.execPath, [cli, ...args], {
+    env: { ...f.env, BSWARM_SWARM_ID: f.id, BSWARM_WORKER: '1' }, cwd: f.repo, encoding: 'utf8',
+  });
+  assert.equal(external.status, 1);
+  assert.equal(JSON.parse(external.stdout).error,
+    'External CLI workers must not call bswarm wait; exit cleanly and the runner will resume your session on the next @mention.');
+});
+
 test('timeout and stop terminate active child, clear PID and release worker lock', async t => {
   const f = await fixture(t); install(f.bin, 'claude'); await add(f, 'claude');
   f.env.BLOCK_FILE = path.join(f.temp, 'never-release');

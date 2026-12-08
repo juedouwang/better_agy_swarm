@@ -1,10 +1,10 @@
 import { readFileSync, writeSync, createReadStream } from 'node:fs';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import * as board from '../l1-board/board.mjs';
 import { waitForBoardEvent } from '../l1-board/waiter.mjs';
 import { provisionWorkspace, cleanupWorkspace, getWorkspaceDiff } from '../l1-board/worktree.mjs';
-import { getSwarmDir, isSafeMemberName } from '../l0-foundation/paths.mjs';
+import { getSwarmDir, isMainModule, isSafeMemberName } from '../l0-foundation/paths.mjs';
 import { detectProviders, getProvider } from '../l2-providers/registry.mjs';
 import { triggerWorkerWakeup, wakeMentionedWorkers, stopWorkerProcess } from '../l2-providers/runner.mjs';
 import { buildNativeWorkerPrompt } from '../l2-providers/adapters/antigravity.mjs';
@@ -191,7 +191,7 @@ export function createMcpHandler({ env = process.env } = {}) {
     } catch (err) { return error(-32603, err.message); }
   };
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(import.meta.url)) {
   const handler = createMcpHandler();
   const input = createInterface({ input: createReadStream(null, { fd: 0, autoClose: false }), crlfDelay: Infinity });
   input.on('line', async line => {

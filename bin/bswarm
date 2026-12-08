@@ -38,6 +38,7 @@ function number(value, fallback) {
 async function main({ options: o, positional: p }) {
   const command = p.shift();
   if (process.env.BSWARM_WORKER === '1' && ['init', 'add', 'kill', 'close', 'switch'].includes(command)) throw new Error(`Workers cannot run ${command} or create nested swarms`);
+  if (process.env.BSWARM_WORKER === '1' && command === 'wait') throw new Error('External CLI workers must not call bswarm wait; exit cleanly and the runner will resume your session on the next @mention.');
   if (command === 'providers') return detectProviders({ repoRoot: o.repo || process.cwd() });
   const caller = o.as || process.env.BSWARM_AGENT || 'coordinator';
   if (command === 'init') {

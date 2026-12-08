@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "bswarm": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/src/l3-surfaces/mcp-server.mjs"],
+      "env": {
+        "BSWARM_DATA_DIR": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

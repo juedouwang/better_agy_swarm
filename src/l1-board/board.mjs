@@ -62,7 +62,7 @@ function appendPost(state, { sender = 'coordinator', text }, env) {
   appendJsonl(file, message);
   state.lastSeq = seq;
   member.lastPostSeq = seq;
-  member.status = message.done ? 'waiting' : 'working';
+  if (member.engine === 'antigravity' || !member.pid) member.status = message.done ? 'waiting' : 'working';
   return message;
 }
 export async function createSwarm({ swarmId = randomUUID(), title = '', repoRoot = process.cwd(), conversationId, env = process.env } = {}) {

@@ -8,6 +8,9 @@
   "scripts": {
     "build:ui": "node scripts/build-ui.mjs",
     "test": "node --test test/*.test.mjs test/gates/*.test.mjs",
-    "test:gates": "node --test test/gates/*.test.mjs"
+    "test:gates": "node --test test/gates/*.test.mjs",
+    "install:plugin": "node scripts/install.mjs",
+    "status:plugin": "node scripts/install.mjs --status",
+    "uninstall:plugin": "node scripts/install.mjs --uninstall"
   }
 }

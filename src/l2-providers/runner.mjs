@@ -65,7 +65,7 @@ function unread(swarmId, member, env) {
 }
 function external(member) { return member && member.name !== 'coordinator' && member.engine !== 'antigravity' && member.status !== 'killed'; }
 export function buildTurnPrompt({ swarmId, member, unreadMessages = [], directMessage, isFirstTurn, bswarmBin: bin = 'bswarm' }) {
-  const intro = `You are ${member.name} in swarm ${swarmId}. Workspace: ${member.workspace}.\nUse ${bin} --swarm ${swarmId} --as ${member.name} post to report progress and a final [done] reply.`;
+  const intro = `You are ${member.name} in swarm ${swarmId}. Workspace: ${member.workspace}.\nUse ${bin} --swarm ${swarmId} --as ${member.name} post to report progress and a final [done] reply.\nFinish your work and exit cleanly when done — do NOT call bswarm wait (the runner automatically resumes your session on the next @mention).`;
   if (directMessage != null) return `${intro}\nPRIVATE direct follow-up. Reply privately through your final output. Do NOT post publicly to the board unless explicitly asked.\n${directMessage}`;
   return `${intro}\n${isFirstTurn ? `Your brief: ${member.brief}\n` : ''}Unread board messages:\n${unreadMessages.map(message => `#${message.seq} @${message.sender}: ${message.text}`).join('\n')}`;
 }

@@ -1,9 +1,8 @@
 import { execFile } from 'node:child_process';
 import { mkdirSync, watch, writeSync } from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { getDataRoot, getSwarmsRoot, getSwarmDir } from '../../src/l0-foundation/paths.mjs';
+import { getDataRoot, getSwarmsRoot, getSwarmDir, isMainModule } from '../../src/l0-foundation/paths.mjs';
 import { readJsonSafe, writeJsonAtomic } from '../../src/l0-foundation/fs-atomic.mjs';
 import { listSwarms, getSwarmState, readMessages } from '../../src/l1-board/board.mjs';
 
@@ -101,7 +100,7 @@ export function createWakeWatcher({ env = process.env, agentApiBin = 'agentapi',
     },
   };
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(import.meta.url)) {
   const watcher = createWakeWatcher().start();
   for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => { void watcher.stop(); });
 }

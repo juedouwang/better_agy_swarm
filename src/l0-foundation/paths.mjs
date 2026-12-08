@@ -1,6 +1,14 @@
 import { realpathSync, lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+export function isMainModule(url, entry = process.argv[1]) {
+  if (!entry) return false;
+  if (url === pathToFileURL(entry).href) return true;
+  try { return url === pathToFileURL(realpathSync(entry)).href; }
+  catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+}
 
 export function isSafeId(id) {
   return typeof id === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(id) && !id.includes('..') && !/\s/.test(id);

@@ -11,6 +11,8 @@ import { stripHostInternalEnv, redactEnvMap } from '../../src/l0-foundation/reda
 import { createMcpHandler } from '../../src/l3-surfaces/mcp-server.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
+const read = file => readFileSync(path.join(root, file), 'utf8');
+const readJson = file => JSON.parse(read(file));
 function files(dir) {
   return readdirSync(dir, { withFileTypes: true }).flatMap(entry => entry.isDirectory()
     ? files(path.join(dir, entry.name)) : [path.join(dir, entry.name)]);
@@ -104,10 +106,104 @@ test('Gate 4 — IDs, repository boundaries and environment hygiene', () => {
 });
 
 test('Gate 4 — official wake sidecar manifest', () => {
-  const manifest = JSON.parse(readFileSync(path.join(root, 'sidecars/wake/sidecar.json'), 'utf8'));
+  const manifest = readJson('sidecars/wake/sidecar.json');
   assert.deepEqual(manifest, {
     command: 'node', args: ['main.mjs'], restart_policy: 'always', display_name: 'Better Swarm Wake',
     description: 'Event-driven board watcher that wakes the Antigravity coordinator via agentapi when external CLI workers post @coordinator updates or encounter errors.',
   });
   assert.ok(sources.includes(path.join(root, 'sidecars/wake/main.mjs')));
+});
+
+function checkLogo(file) {
+  assert.ok(isPathInside(root, path.resolve(root, file)));
+  assert.equal(path.extname(file), '.svg');
+  const stack = [];
+  let rootCount = 0;
+  // The logo uses only inline SVG shapes with literal, double-quoted attributes.
+  const remaining = read(file).replace(/<(\/?)(svg|g|path|circle)((?:\s+[\w-]+="[^"<>&]*")*)\s*(\/?)>/g,
+    (_, end, name, attributes, selfClosing) => {
+      if (end) {
+        assert.equal(attributes + selfClosing, '');
+        assert.equal(stack.pop(), name);
+      } else {
+        if (stack.length === 0) {
+          assert.equal(name, 'svg');
+          assert.match(attributes, /\bxmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+          assert.match(attributes, /\bviewBox="0 0 128 128"/);
+          rootCount++;
+        } else {
+          assert.notEqual(name, 'svg');
+          assert.doesNotMatch(attributes, /(?:https?:|href\s*=|url\s*\()/i);
+        }
+        const names = [...attributes.matchAll(/\s+([\w-]+)=/g)].map(match => match[1]);
+        assert.equal(names.length, new Set(names).size);
+        if (!selfClosing) stack.push(name);
+      }
+      return '';
+    });
+  assert.equal(remaining.trim(), '', 'Invalid SVG markup');
+  assert.deepEqual(stack, []);
+  assert.equal(rootCount, 1);
+}
+
+test('Gate 4 — Antigravity v1 plugin manifest and offline SVG logo', () => {
+  const manifest = readJson('plugin.json');
+  const pkg = readJson('package.json');
+  const keys = ['\$schema', 'name', 'displayName', 'version', 'description', 'logo',
+    'suggestedPrompts', 'author', 'homepage', 'repository', 'license', 'keywords'];
+  assert.deepEqual(Object.keys(manifest).sort(), keys.sort());
+  assert.equal(manifest.$schema, 'https://antigravity.google/schemas/v1/plugin.json');
+  assert.match(manifest.name, /^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+  assert.equal(manifest.name, pkg.name);
+  assert.match(manifest.displayName, /^\S/);
+  assert.doesNotMatch(manifest.displayName, /^(Antigravity|Gemini|Claude|Cursor)/i);
+  assert.equal(manifest.version, pkg.version);
+  for (const field of ['description', 'logo', 'homepage', 'repository', 'license']) {
+    assert.match(manifest[field], /\S/);
+  }
+  assert.equal(manifest.license, pkg.license);
+  assert.deepEqual(Object.keys(manifest.author).sort(), ['name', 'url']);
+  assert.match(manifest.author.name, /\S/);
+  for (const url of [manifest.author.url, manifest.homepage, manifest.repository]) {
+    assert.equal(new URL(url).protocol, 'https:');
+  }
+  assert.ok(Array.isArray(manifest.suggestedPrompts) && manifest.suggestedPrompts.length <= 3);
+  assert.ok(Array.isArray(manifest.keywords));
+  for (const value of [...manifest.suggestedPrompts, ...manifest.keywords]) assert.match(value, /\S/);
+  checkLogo(manifest.logo);
+});
+
+test('Gate 4 — MCP server uses only the host plugin path variables', () => {
+  const manifest = readJson('mcp_config.json');
+  const server = 'src/l3-surfaces/mcp-server.mjs';
+  assert.deepEqual(manifest, {
+    mcpServers: {
+      bswarm: {
+        command: 'node',
+        args: ['${PLUGIN_ROOT}/' + server],
+        env: { BSWARM_DATA_DIR: '${PLUGIN_DATA}' },
+      },
+    },
+  });
+  assert.ok(sources.includes(path.join(root, server)));
+});
+
+test('Gate 4 — coordinator skill and routing frontmatter', () => {
+  for (const [file, expected] of [
+    ['skills/bswarm/SKILL.md', { name: 'bswarm', license: 'MIT', compatibility: 'Node.js >= 20, git' }],
+    ['rules/bswarm-routing.md', { trigger: 'model_decision' }],
+  ]) {
+    const header = read(file).match(/^---\r?\n([\s\S]+?)\r?\n---\r?\n/)?.[1];
+    assert.ok(header, file);
+    const entries = header.split(/\r?\n/).map(line => {
+      const match = line.match(/^([a-z]+): (\S.*)$/);
+      assert.ok(match, line);
+      return match.slice(1);
+    });
+    const { description, ...fields } = Object.fromEntries(entries);
+    assert.equal(entries.length, Object.keys(expected).length + 1);
+    assert.match(description, /\S/);
+    assert.deepEqual(fields, expected);
+    if (fields.name) assert.equal(fields.name, path.basename(path.dirname(file)));
+  }
 });

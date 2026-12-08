@@ -1,0 +1,93 @@
+#!/usr/bin/env node
+import { writeSync } from 'node:fs';
+import * as board from '../src/l1-board/board.mjs';
+import { waitForBoardEvent } from '../src/l1-board/waiter.mjs';
+import { provisionWorkspace, cleanupWorkspace, getWorkspaceDiff } from '../src/l1-board/worktree.mjs';
+import { getSwarmDir, isSafeMemberName } from '../src/l0-foundation/paths.mjs';
+
+function parse(args) {
+  const options = {};
+  const positional = [];
+  const flags = new Set(['json', 'all']);
+  const values = new Set(['swarm', 'as', 'title', 'repo', 'conversation', 'engine', 'name', 'brief', 'workspace', 'model', 'channel', 'since', 'timeout', 'base', 'max-chars']);
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === '--') { positional.push(...args.slice(index + 1)); break; }
+    if (!arg.startsWith('--')) { positional.push(arg); continue; }
+    const separator = arg.indexOf('=');
+    const key = arg.slice(2, separator < 0 ? undefined : separator);
+    if (flags.has(key) && separator < 0) options[key] = true;
+    else if (values.has(key)) {
+      const value = separator < 0 ? args[++index] : arg.slice(separator + 1);
+      if (value === undefined || value.startsWith('--')) throw new Error(`Missing value for --${key}`);
+      options[key] = value;
+    } else throw new Error(`Unknown option: --${key}`);
+  }
+  return { options, positional };
+}
+function number(value, fallback) {
+  if (value === undefined) return fallback;
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error('Expected a nonnegative integer');
+  return Number(value);
+}
+async function main() {
+  const { options: o, positional: p } = parse(process.argv.slice(2));
+  const command = p.shift();
+  const caller = o.as || process.env.BSWARM_AGENT || 'coordinator';
+  if (command === 'init') {
+    if (process.env.BSWARM_WORKER === '1') throw new Error('Workers cannot create nested swarms');
+    return board.createSwarm({ swarmId: o.swarm, title: o.title || p.join(' '), repoRoot: o.repo || process.cwd(),
+      conversationId: o.conversation || process.env.ANTIGRAVITY_CONVERSATION_ID });
+  }
+  const id = board.resolveSwarmId({ swarmId: o.swarm });
+  switch (command) {
+    case 'title': return board.setTitle(id, { title: o.title || p.join(' ') });
+    case 'status': return board.getSwarmState(id);
+    case 'add': {
+      if (process.env.BSWARM_WORKER === '1') throw new Error('Workers cannot create nested workers');
+      const state = board.getSwarmState(id);
+      const engine = o.engine || 'antigravity';
+      const name = o.name || p[0] || `${engine}-${Object.keys(state.members).length}`;
+      if (!isSafeMemberName(name)) throw new Error('Unsafe or reserved member name');
+      if (state.closed || Object.hasOwn(state.members, name)) throw new Error('Swarm closed or member already exists');
+      if (!o.brief?.trim()) throw new Error('--brief is required');
+      if (o.channel && (!Object.hasOwn(state.channels, o.channel) || state.channels[o.channel].archived)) throw new Error('Unknown or archived channel');
+      const workspace = provisionWorkspace({ mode: o.workspace || 'inherit', repoRoot: state.repoRoot, swarmId: id, memberName: name });
+      try { return await board.addMember(id, { name, engine, brief: o.brief, model: o.model, channel: o.channel, ...workspace }); }
+      catch (error) { cleanupWorkspace({ ...workspace, repoRoot: state.repoRoot }); throw error; }
+    }
+    case 'join': return board.joinMember(id, { name: o.name || p[0] || caller, conversationId: o.conversation || process.env.ANTIGRAVITY_CONVERSATION_ID });
+    case 'post': return board.postMessage(id, { sender: caller, text: p.join(' ') });
+    case 'read': return board.readMessages(id, { sinceSeq: number(o.since, 0), memberName: caller, all: o.all });
+    case 'wait': return waitForBoardEvent({ swarmDir: getSwarmDir(id), agentName: caller, sinceSeq: number(o.since, 0), all: o.all, timeoutMs: number(o.timeout, 30000) });
+    case 'kill': {
+      const state = board.getSwarmState(id);
+      const member = await board.killMember(id, { name: o.name || p[0] });
+      cleanupWorkspace({ ...member, repoRoot: state.repoRoot });
+      return member;
+    }
+    case 'close': return board.closeSwarm(id);
+    case 'channel': {
+      const actions = { create: board.createChannel, join: board.subscribeChannel, leave: board.unsubscribeChannel, archive: board.archiveChannel };
+      const action = actions[p[0]];
+      if (!action) throw new Error('Expected channel create/join/leave/archive');
+      return action(id, { name: o.channel || p[1], memberName: caller });
+    }
+    case 'diff': {
+      const state = board.getSwarmState(id);
+      const member = state.members[o.name || p[0] || caller];
+      if (!Object.hasOwn(state.members, o.name || p[0] || caller)) throw new Error('Unknown member');
+      return getWorkspaceDiff(member.workspace || state.repoRoot, { baseRef: o.base || 'HEAD', maxChars: number(o['max-chars'], 20000) });
+    }
+    default: throw new Error('Expected init/title/add/join/post/read/wait/status/kill/close/channel/diff');
+  }
+}
+try {
+  const result = await main();
+  const json = process.argv.includes('--json');
+  writeSync(1, `${JSON.stringify(result, null, json ? undefined : 2)}\n`);
+} catch (error) {
+  if (process.argv.includes('--json')) writeSync(1, `${JSON.stringify({ error: error.message })}\n`);
+  else writeSync(2, `bswarm: ${error.message}\n`);
+  process.exitCode = 1;
+}

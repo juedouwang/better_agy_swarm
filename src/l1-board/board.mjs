@@ -106,7 +106,7 @@ export function addMember(id, options = {}) {
     if (channel) channelOf(state, channel);
     const member = { name, engine, brief, model: model || null, workspace: workspace || state.repoRoot,
       mode, branch, managed, baseCommit, extraArgs: [...extraArgs], sessionId: null, lastReadSeq: 0,
-      lastStepCount: 0, lastActivity: null, pid: null, turnCount: 0, error: null, status: 'working', conversationId: null, joinedAt: new Date().toISOString() };
+      lastStepCount: 0, lastActivity: null, lastUsage: null, pid: null, turnCount: 0, error: null, status: 'working', conversationId: null, joinedAt: new Date().toISOString() };
     state.members[name] = member;
     if (channel) state.channels[channel].members.push(name);
     const briefPost = appendPost(state, { sender: 'coordinator', text: `@${name} ${brief}` }, env);
@@ -132,7 +132,7 @@ export async function joinMember(id, options = {}) {
 }
 export function updateMember(id, options = {}) {
   const { name, patch = {} } = options;
-  const allowed = new Set(['status', 'engine', 'model', 'extraArgs', 'sessionId', 'lastReadSeq', 'lastStepCount', 'lastActivity', 'pid', 'turnCount', 'error']);
+  const allowed = new Set(['status', 'engine', 'model', 'extraArgs', 'sessionId', 'lastReadSeq', 'lastStepCount', 'lastActivity', 'lastUsage', 'pid', 'turnCount', 'error']);
   for (const key of Object.keys(patch)) if (!allowed.has(key)) throw new Error(`Unsupported member field: ${key}`);
   if (patch.extraArgs !== undefined && (!Array.isArray(patch.extraArgs) || patch.extraArgs.some(arg => typeof arg !== 'string'))) throw new Error('extraArgs must be a string array');
   if (patch.status && !['working', 'waiting', 'killed', 'error'].includes(patch.status)) throw new Error('Invalid member status');

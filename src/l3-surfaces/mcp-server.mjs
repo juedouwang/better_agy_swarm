@@ -1,5 +1,4 @@
-import { readFileSync, writeSync, createReadStream } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { writeSync, createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import * as board from '../l1-board/board.mjs';
 import { waitForBoardEvent } from '../l1-board/waiter.mjs';
@@ -8,21 +7,18 @@ import { getSwarmDir, isMainModule, isSafeMemberName } from '../l0-foundation/pa
 import { detectProviders, getProvider } from '../l2-providers/registry.mjs';
 import { triggerWorkerWakeup, wakeMentionedWorkers, stopWorkerProcess } from '../l2-providers/runner.mjs';
 import { buildNativeWorkerPrompt } from '../l2-providers/adapters/antigravity.mjs';
-import { snapshot, workerDetail, activeSwarmId, exportArchive } from './board-view-model.mjs';
+import { snapshot, activeSwarmId, exportArchive } from './board-view-model.mjs';
 
-const resource = { uri: 'ui://better-agy-swarm/board.html', name: 'Better Swarm Board', mimeType: 'text/html;profile=mcp-app' };
 const str = { type: 'string' };
 const bool = { type: 'boolean' };
 const seq = { type: 'integer', minimum: 0 };
 const choice = values => ({ type: 'string', enum: values });
 const actions = ['switch', 'kill', 'close', 'channel_create', 'channel_join', 'channel_leave', 'channel_archive', 'diff', 'export'];
-function tool(name, description, properties, required = [], app = false) {
-  return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false },
-    ...(app ? { _meta: { ui: { visibility: ['app'] } } } : {}) };
+function tool(name, description, properties, required = []) {
+  return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } };
 }
 const tools = [
-  { ...tool('bswarm_init', 'Open the board or create and title a swarm.', { title: str, repo_root: str, conversation_id: str, swarm_id: str }),
-    _meta: { ui: { resourceUri: resource.uri }, 'com.google.antigravity/ui': { entrypoints: [{ type: 'aux_pane', title: 'Better Swarm' }, { type: 'global', title: 'Better Swarm' }] } } },
+  tool('bswarm_init', 'Open the Sidecar board or create and title a swarm.', { title: str, repo_root: str, conversation_id: str, swarm_id: str }),
   tool('bswarm_add', 'Provision and dispatch native or external workers.', { swarm_id: str, engine: { ...str, default: 'antigravity' }, name: str, brief: str,
     workspace: choice(['inherit', 'share', 'branch']), model: str, channel: str, extra_args: { type: 'array', items: str }, tasks: { type: 'array', items: str, minItems: 1 }, no_spawn: bool }, ['name', 'brief']),
   tool('bswarm_post', 'Post to the board and wake mentioned external workers.', { swarm_id: str, text: str, sender: { ...str, default: 'coordinator' } }, ['text']),
@@ -30,11 +26,6 @@ const tools = [
   tool('bswarm_status', 'Summarize the roster and available providers.', { swarm_id: str, include_providers: { ...bool, default: true } }),
   tool('bswarm_wait', 'Wait reactively for a board event.', { swarm_id: str, since_seq: seq, timeout_ms: { type: 'integer', default: 30000 }, all: bool }),
   tool('bswarm_manage', 'Manage workers, channels, diffs and Markdown archives.', { swarm_id: str, action: choice(actions), name: str, engine: str, model: str, reset_session: bool, channel: str, base_ref: str }, ['action']),
-  tool('ui_snapshot', 'Read the board, roster and weighted mention graph.', { swarm_id: str, since_seq: seq, etag: str }, [], true),
-  tool('ui_worker_detail', 'Read worker logs, diff, takeover command and native transcript.', { swarm_id: str, name: str, log_limit: seq, include_diff: bool }, ['swarm_id', 'name'], true),
-  tool('ui_direct_message', 'Send a private follow-up to an external worker.', { swarm_id: str, name: str, text: str }, ['swarm_id', 'name', 'text'], true),
-  tool('ui_worker_action', 'Manage a worker or close the swarm.', { swarm_id: str, action: choice(['kill', 'retry', 'switch', 'close']), name: str, engine: str, model: str, reset_session: bool }, ['swarm_id', 'action'], true),
-  tool('ui_post_coordinator', 'Post a coordinator message and wake mentioned workers.', { swarm_id: str, text: str }, ['swarm_id', 'text'], true),
 ];
 function validate(schema, value, label = 'arguments') {
   const validType = schema.type === 'object' ? value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -96,7 +87,7 @@ export function createMcpHandler({ env = process.env } = {}) {
     return board.updateMember(id, { name: args.name, patch, env });
   }
   async function call(name, args) {
-    if (['bswarm_init', 'bswarm_add', 'ui_worker_action'].includes(name)
+    if (['bswarm_init', 'bswarm_add'].includes(name)
       || (name === 'bswarm_manage' && !['diff', 'export'].includes(args.action))) guard();
     if (name === 'bswarm_init') {
       if (args.title === undefined && args.repo_root === undefined && args.swarm_id === undefined) return snapshot({}, env);
@@ -112,15 +103,12 @@ export function createMcpHandler({ env = process.env } = {}) {
       const existing = id && board.listSwarms({ env }).find(state => state.swarmId === id);
       const swarm = existing ? (args.title !== undefined ? await board.setTitle(id, { title: args.title, env }) : existing)
         : await board.createSwarm({ swarmId: id, title: args.title, repoRoot: args.repo_root, conversationId, env });
-      return { swarm, providers: detectProviders({ repoRoot: swarm.repoRoot, env }) };
+      return { swarm, open_board: '[Better Swarm](sidecar://better-agy-swarm/board/)', providers: detectProviders({ repoRoot: swarm.repoRoot, env }) };
     }
-    if (name === 'ui_snapshot') return snapshot(args, env);
-    if (name === 'ui_worker_detail') return workerDetail(args, env);
     const id = resolve(args);
-    if (name === 'bswarm_manage' || name === 'ui_worker_action') return manage(id, args);
-    if (name === 'ui_direct_message') return triggerWorkerWakeup({ swarmId: id, memberName: args.name, directMessage: args.text, env });
-    if (name === 'bswarm_post' || name === 'ui_post_coordinator') {
-      const message = await board.postMessage(id, { text: args.text, sender: name === 'ui_post_coordinator' ? 'coordinator' : args.sender || 'coordinator', env });
+    if (name === 'bswarm_manage') return manage(id, args);
+    if (name === 'bswarm_post') {
+      const message = await board.postMessage(id, { text: args.text, sender: args.sender || 'coordinator', env });
       wakeMentionedWorkers(id, [message], env);
       return message;
     }
@@ -131,7 +119,7 @@ export function createMcpHandler({ env = process.env } = {}) {
       const roster = Object.values(state.members);
       const workers = roster.filter(member => member.name !== 'coordinator');
       const counts = { active: workers.filter(member => member.status === 'working').length, waiting: workers.filter(member => member.status === 'waiting').length, error: workers.filter(member => member.status === 'error').length };
-      return { swarm_id: id, title: state.title, closed: state.closed, summary: `${state.title || id}: ${counts.active} active, ${counts.waiting} waiting, ${counts.error} error`, roster, ...counts,
+      return { swarm_id: id, title: state.title, closed: state.closed, open_board: '[Better Swarm](sidecar://better-agy-swarm/board/)', summary: `${state.title || id}: ${counts.active} active, ${counts.waiting} waiting, ${counts.error} error`, roster, ...counts,
         ...(args.include_providers === false ? {} : { providers: detectProviders({ repoRoot: state.repoRoot, env }) }) };
     }
     const engine = args.engine || 'antigravity';
@@ -164,17 +152,9 @@ export function createMcpHandler({ env = process.env } = {}) {
       const params = request.params || {};
       let result;
       switch (request.method) {
-        case 'initialize': result = { protocolVersion: params.protocolVersion || '2025-03-26', serverInfo: { name: 'better-agy-swarm', version: '0.1.0' }, capabilities: { tools: {}, resources: {}, extensions: { 'io.modelcontextprotocol/ui': {} } } }; break;
+        case 'initialize': result = { protocolVersion: params.protocolVersion || '2025-03-26', serverInfo: { name: 'better-agy-swarm', version: '0.3.0' }, capabilities: { tools: {} } }; break;
         case 'ping': result = {}; break;
         case 'tools/list': result = { tools }; break;
-        case 'resources/list': result = { resources: [resource] }; break;
-        case 'resources/read': {
-          if (params.uri !== resource.uri) return error(-32602, 'Unknown resource URI');
-          let html;
-          try { html = readFileSync(env.BSWARM_BOARD_HTML || fileURLToPath(new URL('../../dist/board.html', import.meta.url)), 'utf8'); }
-          catch (err) { if (err.code !== 'ENOENT') throw err; html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Better Swarm Board</title></head><body><main><h1>Better Swarm Board</h1><p>The board UI is being prepared.</p></main></body></html>'; }
-          result = { contents: [{ ...resource, text: html, _meta: { ui: { csp: {} } } }] }; break;
-        }
         case 'tools/call': {
           const definition = tools.find(item => item.name === params.name);
           if (!definition) return error(-32602, 'Unknown tool');

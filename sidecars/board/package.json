@@ -1,0 +1,6 @@
+{
+  "name": "better-agy-swarm-board",
+  "version": "0.3.0",
+  "type": "module",
+  "description": "Better Swarm Sidecar (Web UI Board + Event-driven Coordinator Wake)"
+}

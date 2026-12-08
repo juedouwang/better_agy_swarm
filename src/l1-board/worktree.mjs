@@ -12,6 +12,10 @@ function git(dir, args) {
     encoding: 'utf8', env: gitEnv(), stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024,
   }).trimEnd();
 }
+function normPath(p) {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
 export function isGitRepo(dir) {
   try { return git(dir, ['rev-parse', '--is-inside-work-tree']) === 'true'; } catch { return false; }
 }
@@ -19,7 +23,7 @@ export function getRepoRoot(dir) { return realpathSync(git(dir, ['rev-parse', '-
 export function getHeadCommit(dir) { return git(dir, ['rev-parse', '--verify', 'HEAD^{commit}']); }
 function exactRepo(dir) {
   const root = realpathSync(dir);
-  if (getRepoRoot(root) !== root) throw new Error('Workspace must be a repository root');
+  if (normPath(getRepoRoot(root)) !== normPath(root)) throw new Error('Workspace must be a repository root');
   return root;
 }
 function markerPath(workspace) { return path.join(git(workspace, ['rev-parse', '--absolute-git-dir']), 'bswarm-workspace.json'); }
@@ -38,7 +42,7 @@ export function provisionWorkspace({ mode = 'inherit', repoRoot, swarmId, member
   getHeadCommit(root);
   const worktreesRoot = getWorktreesRoot(env);
   const workspace = path.join(worktreesRoot, swarmId, memberName);
-  if (!isPathInside(worktreesRoot, workspace) || isPathInside(root, worktreesRoot) || worktreesRoot === root
+  if (!isPathInside(worktreesRoot, workspace) || isPathInside(root, worktreesRoot) || normPath(worktreesRoot) === normPath(root)
       || isPathInside(workspace, root)) throw new Error('Unsafe workspace repository boundary');
   mkdirSync(path.dirname(workspace), { recursive: true });
   if (!isPathInside(worktreesRoot, workspace) || existsSync(workspace)) throw new Error('Workspace path already exists or escapes root');
@@ -67,7 +71,7 @@ export function provisionWorkspace({ mode = 'inherit', repoRoot, swarmId, member
     if (shareProvisioned) {
       git(root, ['worktree', 'remove', '--force', '--', workspace]);
       git(root, ['branch', '-D', '--', branch]);
-    } else if (isPathInside(worktreesRoot, workspace)) rmSync(workspace, { recursive: true, force: true });
+    } else if (isPathInside(worktreesRoot, workspace)) rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
     throw error;
   }
 }
@@ -95,18 +99,21 @@ export function cleanupWorkspace({ workspace, mode, repoRoot, branch, managed, e
   if (!existsSync(workspace)) return false;
   const root = exactRepo(workspace);
   const origin = exactRepo(repoRoot);
-  if (root === origin || isPathInside(root, origin)) throw new Error('Refusing cleanup of source repository');
+  if (normPath(root) === normPath(origin) || isPathInside(root, origin)) throw new Error('Refusing cleanup of source repository');
   const marker = readJsonSafe(markerPath(root));
-  if (!marker || marker.workspace !== root || marker.repoRoot !== origin || marker.mode !== mode || marker.branch !== branch
+  if (!marker || normPath(marker.workspace) !== normPath(root) || normPath(marker.repoRoot) !== normPath(origin) || marker.mode !== mode || marker.branch !== branch
       || !/^bswarm\/[a-z0-9._-]{1,8}\/[a-z0-9][a-z0-9_-]{0,31}$/.test(branch)) throw new Error('Workspace ownership could not be verified');
   if (mode === 'share') {
-    const registered = git(origin, ['worktree', 'list', '--porcelain', '-z']).split('\0').includes(`worktree ${root}`);
+    const registered = git(origin, ['worktree', 'list', '--porcelain', '-z'])
+      .split('\0')
+      .filter(entry => entry.startsWith('worktree '))
+      .some(entry => normPath(entry.slice('worktree '.length)) === normPath(root));
     if (!registered) throw new Error('Worktree does not belong to repository');
     git(origin, ['worktree', 'remove', '--force', '--', root]);
     git(origin, ['branch', '-D', '--', branch]);
   } else {
-    if (realpathSync(git(root, ['remote', 'get-url', 'origin'])) !== origin) throw new Error('Clone origin does not match repository');
-    rmSync(root, { recursive: true });
+    if (normPath(realpathSync(git(root, ['remote', 'get-url', 'origin']))) !== normPath(origin)) throw new Error('Clone origin does not match repository');
+    rmSync(root, { recursive: true, maxRetries: 5, retryDelay: 20 });
   }
   return true;
 }

@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "better-agy-swarm",
   "displayName": "Better Swarm",
-  "version": "0.1.0",
-  "description": "Orchestrate native Antigravity subagents alongside Claude Code, Codex CLI, and custom coding CLIs on one shared Swarm board.",
+  "version": "0.3.0",
+  "description": "Orchestrate native Antigravity subagents alongside Claude Code, Codex CLI, OpenCode, DSH, and Pi on one shared Swarm board with an official Sidecar Web UI.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Run /bswarm with Codex and Claude Code workers in isolated git worktrees",
@@ -14,5 +14,5 @@
   "homepage": "https://github.com/juedouwang/better_agy_swarm",
   "repository": "https://github.com/juedouwang/better_agy_swarm",
   "license": "MIT",
-  "keywords": ["swarm", "multi-agent", "codex", "claude-code", "worktree", "mcp-app"]
+  "keywords": ["swarm", "multi-agent", "codex", "claude-code", "worktree", "sidecar"]
 }

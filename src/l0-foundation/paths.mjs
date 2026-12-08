@@ -3,10 +3,14 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+function sameFileUrl(a, b) {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
 export function isMainModule(url, entry = process.argv[1]) {
   if (!entry) return false;
-  if (url === pathToFileURL(entry).href) return true;
-  try { return url === pathToFileURL(realpathSync(entry)).href; }
+  if (sameFileUrl(url, pathToFileURL(entry).href)) return true;
+  try { return sameFileUrl(url, pathToFileURL(realpathSync(entry)).href); }
   catch (error) { if (error.code === 'ENOENT') return false; throw error; }
 }
 
@@ -25,7 +29,7 @@ export function isSafeMemberName(name) {
 }
 
 export function getDataRoot(env = process.env) {
-  return path.resolve(env.BSWARM_DATA_DIR || env.PLUGIN_DATA || path.join(homedir(), '.gemini/antigravity/better_agy_swarm'));
+  return path.resolve(env.BSWARM_DATA_DIR || env.PLUGIN_DATA || path.join(env.HOME || homedir(), '.gemini/antigravity/better_agy_swarm'));
 }
 export function getSwarmsRoot(env = process.env) { return path.join(getDataRoot(env), 'swarms'); }
 export function getSwarmDir(swarmId, env = process.env) { return path.join(getSwarmsRoot(env), assertSafeId(swarmId)); }
@@ -33,7 +37,7 @@ export function getWorktreesRoot(env = process.env) { return path.join(getDataRo
 export function getConvIndexPath(env = process.env) { return path.join(getDataRoot(env), 'conv-index.json'); }
 
 // Resolve existing ancestors so symlinks cannot hide an escape in a missing leaf.
-function canonicalPath(value) {
+export function canonicalPath(value) {
   let current = path.resolve(value);
   const missing = [];
   for (;;) {

@@ -5,6 +5,7 @@ export function interpolate(template, values) {
     .replace(/\{\{(\w+)\}\}/g, (_, key) => values[key] ?? '');
 }
 function fieldAt(object, field) { return field.split('.').reduce((value, key) => value?.[key], object); }
+
 export function createAdapter(provider) {
   return {
     buildTurnCommand(options) {
@@ -14,8 +15,13 @@ export function createAdapter(provider) {
       const args = template.map(arg => interpolate(arg, values)).filter(arg => arg !== '');
       if (options.model && provider.modelArgs) args.push(...provider.modelArgs.map(arg => interpolate(arg, values)).filter(Boolean));
       args.push(...(options.extraArgs || []));
-      return { bin: options.bin || provider.bin || provider.id, args, cwd: options.cwd, prompt: options.prompt,
-        promptMode: provider.promptMode || 'stdin' };
+      return {
+        bin: options.bin || provider.bin || provider.id,
+        args,
+        cwd: options.cwd,
+        prompt: options.prompt,
+        promptMode: provider.promptMode || 'stdin',
+      };
     },
     parseStreamLine(line, state) {
       if (provider.outputFormat === 'text') {
@@ -31,8 +37,8 @@ export function createAdapter(provider) {
       if (!event) return null;
       recordStep(state, event);
       const session = provider.sessionIdField && fieldAt(event, provider.sessionIdField);
-      if (session) state.sessionId = session;
-      const text = event.text ?? event.result ?? event.message?.content;
+      if (typeof session === 'string' && session) state.sessionId = session;
+      const text = event.text ?? event.result ?? event.part?.text ?? event.message?.content;
       if (typeof text === 'string') state.finalText = text;
       if (event.error || event.is_error) recordError(state, event.error || text || 'Provider turn failed');
       return event;

@@ -1,6 +1,5 @@
-import { execFileSync } from 'node:child_process';
 import {
-  constants, copyFileSync, cpSync, lstatSync, mkdtempSync, readFileSync, readlinkSync,
+  constants, copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync,
   realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -13,13 +12,14 @@ import { detectProviders } from '../src/l2-providers/registry.mjs';
 
 const source = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
 const pluginName = 'better-agy-swarm';
-const wakeKey = `${pluginName}/wake`;
+const legacyWakeKey = `${pluginName}/wake`;
+const sidecarKey = `${pluginName}/board`;
 const home = path.resolve(process.env.HOME || homedir());
 const configPath = path.join(home, '.gemini/config/config.json');
-const boardPath = 'dist/board.html';
+const boardAssets = ['index.html', 'styles.css', 'app.js', 'graph.js'];
 const runtimeFiles = [
   'plugin.json', 'mcp_config.json', 'LICENSE', 'README.md', 'assets', 'bin',
-  'dist', 'rules', 'sidecars', 'skills', 'src', 'package.json',
+  'rules', 'sidecars', 'skills', 'src', 'package.json',
 ];
 const excluded = new Set(['.git', '.bswarm-tmp', 'test']);
 
@@ -48,12 +48,15 @@ function updateWake(enabled) {
   return withDirLock(`${configPath}.bswarm.lock`, () => {
     const { config, exists } = readConfig();
     if (enabled) {
-      if (config.sidecars?.[wakeKey]?.enabled === true) return;
+      if (config.sidecars?.[sidecarKey]?.enabled === true && !config.sidecars?.[legacyWakeKey]) return;
       config.sidecars ??= {};
-      config.sidecars[wakeKey] = { enabled: true };
+      delete config.sidecars[legacyWakeKey];
+      config.sidecars[sidecarKey] = { enabled: true };
     } else {
-      if (!config.sidecars || !Object.hasOwn(config.sidecars, wakeKey)) return;
-      delete config.sidecars[wakeKey];
+      const hadKey = config.sidecars && (Object.hasOwn(config.sidecars, sidecarKey) || Object.hasOwn(config.sidecars, legacyWakeKey));
+      if (!hadKey) return;
+      delete config.sidecars[sidecarKey];
+      delete config.sidecars[legacyWakeKey];
     }
     if (exists) {
       try { copyFileSync(configPath, `${configPath}.bak`, constants.COPYFILE_EXCL); }
@@ -64,15 +67,12 @@ function updateWake(enabled) {
 }
 
 function boardBytes(root) {
-  const file = ifPresent(() => statSync(path.join(root, boardPath)));
-  return file?.isFile() ? file.size : 0;
+  const sizes = boardAssets.map(file => ifPresent(() => statSync(path.join(root, 'sidecars/board/ui', file)))?.size || 0);
+  return sizes.every(size => size > 0) ? sizes.reduce((total, size) => total + size, 0) : 0;
 }
 
 function ensureBoard() {
-  if (!boardBytes(source)) {
-    execFileSync(process.execPath, [path.join(source, 'scripts/build-ui.mjs')], { stdio: 'inherit' });
-  }
-  if (!boardBytes(source)) throw new Error(`Missing board bundle at ${path.join(source, boardPath)}`);
+  if (!boardBytes(source)) throw new Error('Missing Sidecar UI assets in sidecars/board/ui');
 }
 
 function installation(pluginPath) {
@@ -97,13 +97,16 @@ function hasManifest(root) {
 
 function status(pluginPath, repoRoot) {
   const { mode, targetPath } = installation(pluginPath);
-  const installed = !!mode && hasManifest(pluginPath);
-  const boardHtmlBytes = installed ? boardBytes(pluginPath) : 0;
+  const installed = Boolean(mode) && hasManifest(pluginPath);
+  const boardUiBytes = installed ? boardBytes(pluginPath) : 0;
+  const cfg = readConfig().config;
+  const sidecarEnabled = cfg.sidecars?.[sidecarKey]?.enabled === true || cfg.sidecars?.[legacyWakeKey]?.enabled === true;
   return {
     installed, mode, pluginPath, targetPath,
-    boardHtmlReady: boardHtmlBytes > 0,
-    boardHtmlBytes,
-    wakeSidecarEnabled: readConfig().config.sidecars?.[wakeKey]?.enabled === true,
+    boardUiReady: boardUiBytes > 0,
+    boardUiBytes,
+    sidecarEnabled,
+    wakeSidecarEnabled: sidecarEnabled,
     dataDir: getDataRoot(),
     detectedProviders: detectProviders({ repoRoot, env: { ...process.env, HOME: home } }),
   };
@@ -141,6 +144,7 @@ function install(pluginPath, copy) {
   if (!copy && entry?.isSymbolicLink() && installation(pluginPath).targetPath === source) return;
 
   const parent = path.dirname(pluginPath);
+  mkdirSync(parent, { recursive: true });
   if (copy && runtimeFiles.some(file => isPathInside(path.join(source, file), parent))) {
     throw new Error('Choose a copy destination outside the runtime directories');
   }
@@ -176,22 +180,23 @@ function uninstall(pluginPath) {
   const entry = ifPresent(() => lstatSync(pluginPath));
   checkReplaceable(pluginPath, entry);
   if (entry?.isSymbolicLink()) unlinkSync(pluginPath);
-  else if (entry) rmSync(pluginPath, { recursive: true });
+  else if (entry) rmSync(pluginPath, { recursive: true, force: true });
 }
 
 async function main() {
   const { values: flags } = parseArgs({
     options: {
-      workspace: { type: 'string' }, copy: { type: 'boolean' },
+      workspace: { type: 'string' }, copy: { type: 'boolean' }, link: { type: 'boolean' },
       'enable-wake': { type: 'boolean' }, status: { type: 'boolean' },
       json: { type: 'boolean' }, uninstall: { type: 'boolean' },
     },
   });
   if (flags.workspace === '') throw new Error('--workspace requires a directory');
-  if (flags.status && (flags.copy || flags.uninstall || flags['enable-wake'])
-    || flags.uninstall && (flags.copy || flags['enable-wake'])
-    || flags.json && !flags.status) {
-    throw new Error('Use --status [--json], --uninstall, or install with [--copy] [--enable-wake]');
+  if ((flags.copy && flags.link)
+    || (flags.status && (flags.copy || flags.link || flags.uninstall || flags['enable-wake']))
+    || (flags.uninstall && (flags.copy || flags.link || flags['enable-wake']))
+    || (flags.json && !flags.status)) {
+    throw new Error('Use --status [--json], --uninstall, or install with [--copy | --link] [--enable-wake]');
   }
   const workspace = flags.workspace && path.resolve(flags.workspace);
   const pluginPath = path.join(workspace || home, workspace ? '.agents/plugins' : '.gemini/config/plugins', pluginName);
@@ -203,8 +208,8 @@ async function main() {
       const lines = [
         `Better Swarm: ${report.installed ? report.mode : 'not installed'} at ${report.pluginPath}`,
         ...(report.targetPath ? [`Target: ${report.targetPath}`] : []),
-        `Board HTML: ${report.boardHtmlReady ? `${report.boardHtmlBytes} bytes` : 'missing'}`,
-        `Wake Sidecar: ${report.wakeSidecarEnabled ? 'enabled' : 'disabled'}`,
+        `Sidecar UI: ${report.boardUiReady ? `${report.boardUiBytes} bytes` : 'missing'}`,
+        `Board & Wake Sidecar: ${report.sidecarEnabled ? 'enabled' : 'disabled'}`,
         `Data directory: ${report.dataDir}`,
         `Providers: ${providers.join(', ')}`,
       ];
@@ -212,16 +217,18 @@ async function main() {
     }
     return;
   }
+  // Antigravity on Windows skips directory junctions during plugin discovery, so default to --copy on win32.
+  const copy = flags.copy ? true : flags.link ? false : process.platform === 'win32';
   await withDirLock(`${pluginPath}.install.lock`, async () => {
     if (flags.uninstall) {
       uninstall(pluginPath);
       if (ifPresent(() => lstatSync(configPath))) await updateWake(false);
     } else {
-      install(pluginPath, flags.copy);
+      install(pluginPath, copy);
       if (flags['enable-wake']) await updateWake(true);
     }
   });
-  writeSync(1, `Better Swarm ${flags.uninstall ? 'removed from' : 'installed at'} ${pluginPath}\n`);
+  writeSync(1, `Better Swarm ${flags.uninstall ? 'removed from' : `installed (${copy ? 'copy' : 'symlink'}) at`} ${pluginPath}\n`);
 }
 
 try { await main(); }

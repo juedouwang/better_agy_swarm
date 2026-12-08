@@ -62,9 +62,9 @@ test('atomic JSON writes, modes, fallback and JSONL partial record handling', t 
   const file = path.join(temp, 'nested', 'state.json');
   writeJsonAtomic(file, { a: 1 });
   assert.deepEqual(readJsonSafe(file), { a: 1 });
-  assert.equal(statSync(file).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
   writeJsonAtomic(file, { a: 2 }, { mode: 0o640 });
-  assert.equal(statSync(file).mode & 0o777, 0o640);
+  if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o640);
   assert.deepEqual(readdirSync(path.dirname(file)), ['state.json']);
   assert.equal(readJsonSafe(`${file}.missing`, 'fallback'), 'fallback');
   writeFileSync(file, '{bad');
@@ -329,7 +329,7 @@ test('workspace provisioning refuses traversal, symlinks, nested repositories an
   assert.throws(() => provisionWorkspace({ mode: 'share', repoRoot: nested, swarmId: 'safe', memberName: 'worker', env }), /repository root/);
   assert.throws(() => provisionWorkspace({ mode: 'share', repoRoot: repo, swarmId: 'safe', memberName: 'worker', env: { BSWARM_DATA_DIR: path.join(repo, 'data') } }), /boundary/);
   mkdirSync(getWorktreesRoot(env), { recursive: true });
-  symlinkSync(temp, path.join(getWorktreesRoot(env), 'escape'));
+  symlinkSync(temp, path.join(getWorktreesRoot(env), 'escape'), process.platform === 'win32' ? 'junction' : undefined);
   assert.throws(() => provisionWorkspace({ mode: 'branch', repoRoot: repo, swarmId: 'escape', memberName: 'worker', env }), /boundary/);
   const workspace = provisionWorkspace({ mode: 'share', repoRoot: repo, swarmId: 'safe', memberName: 'worker', env });
   assert.throws(() => provisionWorkspace({ mode: 'share', repoRoot: repo, swarmId: 'safe', memberName: 'worker', env }), /already exists/);
@@ -367,7 +367,7 @@ test('CLI end-to-end command surface, native resolution, managed kill and JSON e
   await assert.rejects(cliAsync(active, ['post', 'late'], repo), /closed/);
   await assert.rejects(cliAsync({ ...active, BSWARM_WORKER: '1' }, ['init', '--swarm', 'nested'], repo), /nested/);
   await assert.rejects(cliAsync(active, ['read', '--since', '-1'], repo), /integer/);
-  assert.ok(statSync(cli).mode & 0o111);
+  if (process.platform !== 'win32') assert.ok(statSync(cli).mode & 0o111);
 });
 
 test('prototype property names are handled as ordinary roster and channel names', async t => {

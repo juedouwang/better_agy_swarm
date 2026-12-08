@@ -15,9 +15,9 @@ const exec = promisify(execFile);
 const root = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
 const installer = path.join(root, 'scripts/install.mjs');
 const name = 'better-agy-swarm';
-const wakeKey = `${name}/wake`;
+const wakeKey = `${name}/board`;
 const runtime = [
-  'LICENSE', 'README.md', 'assets', 'bin', 'dist', 'mcp_config.json',
+  'LICENSE', 'README.md', 'assets', 'bin', 'mcp_config.json',
   'package.json', 'plugin.json', 'rules', 'sidecars', 'skills', 'src',
 ];
 
@@ -55,30 +55,38 @@ function fixture(t) {
   };
 }
 
-test('global link install reports the real target, board size, and detected providers', async t => {
+test('default install uses copy on Windows and symlink on POSIX, reports target, board size, and providers', async t => {
   const { pluginPath, dataDir, run, status } = fixture(t);
   assert.equal((await status()).installed, false);
   await run([]);
-  assert.ok(lstatSync(pluginPath).isSymbolicLink());
-  assert.equal(realpathSync(pluginPath), root);
-  const { detectedProviders, ...installation } = await status();
-  assert.deepEqual(installation, {
-    installed: true, mode: 'symlink', pluginPath, targetPath: root,
-    boardHtmlReady: true, boardHtmlBytes: readFileSync(path.join(root, 'dist/board.html')).length,
-    wakeSidecarEnabled: false, dataDir,
-  });
-  assert.ok(detectedProviders.some(provider => provider.id === 'antigravity' && provider.available));
+  const report = await status();
+  const expectedMode = process.platform === 'win32' ? 'copy' : 'symlink';
+  assert.equal(report.installed, true);
+  assert.equal(report.mode, expectedMode);
+  assert.equal(report.dataDir, dataDir);
+  assert.equal(report.wakeSidecarEnabled, false);
+  assert.equal(report.sidecarEnabled, false);
+  assert.equal(report.boardUiReady, true);
+  assert.equal(report.boardUiBytes, ['index.html', 'styles.css', 'app.js', 'graph.js'].reduce((bytes, file) => bytes + readFileSync(path.join(root, 'sidecars/board/ui', file)).length, 0));
+  if (expectedMode === 'copy') {
+    assert.ok(lstatSync(pluginPath).isDirectory());
+    assert.deepEqual(readdirSync(pluginPath).sort(), runtime);
+  } else {
+    assert.ok(lstatSync(pluginPath).isSymbolicLink());
+    assert.equal(realpathSync(pluginPath), root);
+  }
+  assert.ok(report.detectedProviders.some(provider => provider.id === 'antigravity' && provider.available));
   await checkMcp(pluginPath);
   await run(['--uninstall']);
   assert.equal((await status()).installed, false);
   assert.ok(existsSync(path.join(root, 'plugin.json')));
 });
 
-test('copy install builds a missing board and copies only the runtime payload', async t => {
+test('copy install validates Sidecar assets and copies only the runtime payload', async t => {
   const { workspace, pluginPath, run, status } = fixture(t);
   const checkout = path.join(workspace, 'source checkout');
   mkdirSync(checkout);
-  for (const entry of [...runtime.filter(file => file !== 'dist'), 'scripts']) {
+  for (const entry of [...runtime, 'scripts']) {
     cpSync(path.join(root, entry), path.join(checkout, entry), { recursive: true });
   }
   for (const excluded of ['.git', 'test', '.bswarm-tmp']) {
@@ -88,11 +96,11 @@ test('copy install builds a missing board and copies only the runtime payload', 
   await run(['--copy'], { script: path.join(checkout, 'scripts/install.mjs') });
   assert.ok(lstatSync(pluginPath).isDirectory());
   assert.deepEqual(readdirSync(pluginPath).sort(), runtime);
-  assert.deepEqual(readFileSync(path.join(pluginPath, 'dist/board.html')), readFileSync(path.join(root, 'dist/board.html')));
-  const { mode, targetPath, boardHtmlReady } = await status();
+  assert.deepEqual(readFileSync(path.join(pluginPath, 'sidecars/board/ui/index.html')), readFileSync(path.join(root, 'sidecars/board/ui/index.html')));
+  const { mode, targetPath, boardUiReady } = await status();
   assert.equal(mode, 'copy');
   assert.equal(targetPath, realpathSync(pluginPath));
-  assert.equal(boardHtmlReady, true);
+  assert.equal(boardUiReady, true);
   await checkMcp(pluginPath);
 });
 
@@ -106,7 +114,7 @@ async function checkMcp(pluginPath) {
   const [code] = await once(server, 'close');
   assert.equal(code, 0, stderr);
   assert.equal(stderr, '');
-  assert.equal(JSON.parse(stdout).result.tools.length, 12);
+  assert.equal(JSON.parse(stdout).result.tools.length, 7);
 }
 
 test('workspace install respects the requested directory and its provider overrides', async t => {
@@ -116,7 +124,8 @@ test('workspace install respects the requested directory and its provider overri
   writeFileSync(path.join(workspace, '.agents/bswarm-providers.json'),
     JSON.stringify({ providers: { 'local-worker': { bin: 'missing-local-worker' } } }));
   await run(['--workspace', workspace]);
-  assert.equal(realpathSync(workPlugin), root);
+  if (process.platform === 'win32') assert.ok(lstatSync(workPlugin).isDirectory());
+  else assert.equal(realpathSync(workPlugin), root);
   assert.equal(existsSync(pluginPath), false);
   const report = await status('--workspace', workspace);
   assert.equal(report.pluginPath, workPlugin);
@@ -138,7 +147,7 @@ for (const mode of ['symlink', 'copy']) {
     writeFileSync(config, originalText);
     const readConfig = () => JSON.parse(readFileSync(config, 'utf8'));
 
-    const install = mode === 'copy' ? ['--copy', '--enable-wake'] : ['--enable-wake'];
+    const install = mode === 'copy' ? ['--copy', '--enable-wake'] : ['--link', '--enable-wake'];
     await run(install);
     const backup = `${config}.bak`;
     assert.equal(readFileSync(backup, 'utf8'), originalText);

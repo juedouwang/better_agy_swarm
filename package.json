@@ -1,12 +1,15 @@
 {
   "name": "better-agy-swarm",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "type": "module",
   "license": "MIT",
-  "engines": { "node": ">=20.0.0" },
-  "bin": { "bswarm": "./bin/bswarm" },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "bswarm": "./bin/bswarm"
+  },
   "scripts": {
-    "build:ui": "node scripts/build-ui.mjs",
     "test": "node --test test/*.test.mjs test/gates/*.test.mjs",
     "test:gates": "node --test test/gates/*.test.mjs",
     "install:plugin": "node scripts/install.mjs",

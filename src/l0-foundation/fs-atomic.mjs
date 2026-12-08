@@ -1,33 +1,68 @@
-import { mkdirSync, writeFileSync, renameSync, unlinkSync, readFileSync, appendFileSync, statSync, rmSync } from 'node:fs';
-import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+
+const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
+function sleepSync(ms) { Atomics.wait(sleepBuffer, 0, 0, ms); }
+
+function isTransientWinError(error) {
+  return process.platform === 'win32' && ['EPERM', 'EBUSY', 'EACCES'].includes(error?.code);
+}
+
+function renameAtomic(source, destination) {
+  for (let attempt = 0; ; attempt++) {
+    try { renameSync(source, destination); return; }
+    catch (error) {
+      if (!isTransientWinError(error) || attempt >= 8) throw error;
+      sleepSync(5 * (attempt + 1));
+    }
+  }
+}
 
 export function writeJsonAtomic(filePath, data, { mode = 0o600 } = {}) {
   mkdirSync(path.dirname(filePath), { recursive: true });
   const temporary = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   try {
     writeFileSync(temporary, `${JSON.stringify(data, null, 2)}\n`, { flag: 'wx', mode });
-    renameSync(temporary, filePath);
+    renameAtomic(temporary, filePath);
   } finally {
     try { unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
 }
+
 export function appendJsonl(filePath, obj) {
   mkdirSync(path.dirname(filePath), { recursive: true });
   appendFileSync(filePath, `${JSON.stringify(obj)}\n`, { mode: 0o600 });
 }
+
 export function readJsonSafe(filePath, fallback = null) {
-  try { return JSON.parse(readFileSync(filePath, 'utf8')); }
-  catch (error) {
-    if (error.code === 'ENOENT' || error instanceof SyntaxError) return fallback;
-    throw error;
+  for (let attempt = 0; ; attempt++) {
+    try { return JSON.parse(readFileSync(filePath, 'utf8')); }
+    catch (error) {
+      if (error.code === 'ENOENT' || error instanceof SyntaxError) return fallback;
+      if (isTransientWinError(error) && attempt < 6) {
+        sleepSync(5 * (attempt + 1));
+        continue;
+      }
+      throw error;
+    }
   }
 }
+
 export function readJsonl(filePath) {
   let text;
-  try { text = readFileSync(filePath, 'utf8'); }
-  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  for (let attempt = 0; ; attempt++) {
+    try { text = readFileSync(filePath, 'utf8'); break; }
+    catch (error) {
+      if (error.code === 'ENOENT') return [];
+      if (isTransientWinError(error) && attempt < 6) {
+        sleepSync(5 * (attempt + 1));
+        continue;
+      }
+      throw error;
+    }
+  }
   const lines = text.trimEnd().split('\n');
   return lines.flatMap((line, index) => {
     if (!line.trim()) return [];
@@ -45,7 +80,22 @@ function canRecover(lockDir, staleMs) {
       return Date.now() - owner.timestamp >= staleMs;
     }
     return Date.now() - statSync(lockDir).mtimeMs >= staleMs;
-  } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    if (isTransientWinError(error)) return false;
+    throw error;
+  }
+}
+
+export function clearStaleRecovery(claimDir, maxAgeMs = 5000) {
+  try {
+    const st = statSync(claimDir);
+    if (Date.now() - st.mtimeMs >= maxAgeMs) {
+      rmSync(claimDir, { recursive: true, force: true });
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT' && !isTransientWinError(error)) throw error;
+  }
 }
 
 export async function withDirLock(lockDir, fn, { timeoutMs = 10000, staleMs = 30000, retryMs = 20 } = {}) {
@@ -67,7 +117,10 @@ export async function withDirLock(lockDir, fn, { timeoutMs = 10000, staleMs = 30
           mkdirSync(claim);
           try { if (canRecover(lockDir, staleMs)) rmSync(lockDir, { recursive: true, force: true }); }
           finally { rmSync(claim, { recursive: true, force: true }); }
-        } catch (claimError) { if (claimError.code !== 'EEXIST') throw claimError; }
+        } catch (claimError) {
+          if (claimError.code !== 'EEXIST') throw claimError;
+          clearStaleRecovery(claim);
+        }
       }
       if (Date.now() - start >= timeoutMs) throw new Error(`Timed out acquiring lock: ${lockDir}`);
       await delay(retryMs);

@@ -24,7 +24,7 @@ const { execFileSync } = require('node:child_process');
 const prompt = fs.readFileSync(0, 'utf8');
 (async () => {
   const name = process.env.BSWARM_AGENT;
-  const engine = path.basename(process.argv[1]);
+  const engine = path.basename(process.argv[1]).replace(/\.(?:cjs|cmd)$/, '');
   fs.appendFileSync(process.env.CAPTURE, JSON.stringify({ name, engine, args: process.argv.slice(2), prompt, eof: true,
     worker: process.env.BSWARM_WORKER, hostInternal: process.env.ANTIGRAVITY_LS_ADDRESS, pid: process.pid }) + '\\n');
   if (process.env.BLOCK_FILE) while (!fs.existsSync(process.env.BLOCK_FILE)) await new Promise(resolve => setTimeout(resolve, 10));
@@ -38,6 +38,10 @@ const prompt = fs.readFileSync(0, 'utf8');
   }
   if (process.env.HANDOFF && engine === 'codex' && !process.argv.includes('resume')) {
     execFileSync(process.execPath, [process.env.BSWARM_BIN, 'post', '@claude-rev [done] ready', '--json'], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+  }
+  if (process.env.CHILD_PID_FILE) {
+    const child = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    fs.writeFileSync(process.env.CHILD_PID_FILE, String(child.pid));
   }
   if (engine === 'claude') {
     emit({ type: 'system', subtype: 'init', session_id: 'claude-session' });
@@ -58,7 +62,14 @@ const prompt = fs.readFileSync(0, 'utf8');
   else emit({ session: { id: 'generic-session' }, text: 'generic reply' });
 })();
 `;
-function install(dir, name) { writeFileSync(path.join(dir, name), mock, { mode: 0o755 }); }
+function install(dir, name) {
+  if (process.platform === 'win32') {
+    writeFileSync(path.join(dir, `${name}.cjs`), mock.replace(/^#![^\n]*\n/, ''));
+    writeFileSync(path.join(dir, `${name}.cmd`), `@echo off\r\n"${process.execPath}" "%~dp0${name}.cjs" %*\r\n`);
+    return;
+  }
+  writeFileSync(path.join(dir, name), mock, { mode: 0o755 });
+}
 async function fixture(t, extraEnv = {}) {
   const temp = mkdtempSync(path.join(tmpdir(), 'bswarm-provider-'));
   const repo = path.join(temp, 'repo');
@@ -135,6 +146,7 @@ test('Claude turn command and parser preserve permissions, model, tool results, 
   assert.equal(state.finalText, 'failed'); assert.ok(state.lastActivity);
   assert.equal(claude.buildTakeoverCommand({ cwd: "/tmp/a'b", sessionId: 's; echo BAD' }), "cd '/tmp/a'\\''b' && 'claude' '--resume' 's; echo BAD'");
   assert.equal(claude.buildTakeoverCommand({ cwd: '/tmp' }), "cd '/tmp' && 'claude'");
+  assert.equal(claude.buildTakeoverCommand({ cwd: "C:\\work\\a'b", sessionId: 'sid' }), "Set-Location -LiteralPath 'C:\\work\\a''b'; & 'claude' '--resume' 'sid'");
 });
 
 test('Claude detached E2E captures session, auto-posts and resumes only incremental messages with no idle process', async t => {
@@ -175,6 +187,7 @@ test('Codex stdin EOF, normalized events and usage, resume command and takeover'
   assert.doesNotMatch(calls(f)[1].prompt, /unique original brief/);
   assert.equal(codex.buildTakeoverCommand({ cwd: '/tmp', sessionId: 'id' }), "cd '/tmp' && 'codex' 'resume' 'id'");
   assert.equal(codex.buildTakeoverCommand({ cwd: '/tmp' }), "cd '/tmp' && 'codex'");
+  assert.equal(codex.buildTakeoverCommand({ cwd: 'C:\\repo', sessionId: 'id' }), "Set-Location -LiteralPath 'C:\\repo'; & 'codex' 'resume' 'id'");
   assert.deepEqual(codex.buildTurnCommand({ cwd: '/tmp', model: 'm', extraArgs: ['--sandbox', 'read-only'] }).args,
     ['exec', '--json', '-C', '/tmp', '-m', 'm', '--sandbox', 'read-only', '-']);
 });

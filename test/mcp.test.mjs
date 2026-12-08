@@ -9,7 +9,7 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createMcpHandler } from '../src/l3-surfaces/mcp-server.mjs';
-import { createWakeWatcher } from '../sidecars/wake/main.mjs';
+import { createBoardApiHandler, createWakeWatcher } from '../sidecars/board/main.mjs';
 import * as board from '../src/l1-board/board.mjs';
 import { readJsonl, readJsonSafe } from '../src/l0-foundation/fs-atomic.mjs';
 import { stopWorkerProcess } from '../src/l2-providers/runner.mjs';
@@ -32,11 +32,20 @@ function fixture(t) {
   for (const key of ['BSWARM_WORKER', 'BSWARM_SWARM_ID', 'BSWARM_AGENT', 'ANTIGRAVITY_CONVERSATION_ID', 'BSWARM_BOARD_HTML', 'ANTIGRAVITY_EXECUTABLE_DATA_DIR']) delete env[key];
   execFileSync('git', ['init', '-q', repo], { stdio: ['ignore', 'pipe', 'pipe'] });
   execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'initial'], { stdio: ['ignore', 'pipe', 'pipe'] });
-  writeFileSync(path.join(bin, 'codex'), `#!${process.execPath}
+  if (process.platform === 'win32') {
+    writeFileSync(path.join(bin, 'codex.cjs'), `
+const fs = require('node:fs');
+fs.appendFileSync(process.env.CAPTURE, JSON.stringify({ args: process.argv.slice(2), worker: process.env.BSWARM_WORKER }) + '\\n');
+for (const event of [{type:'thread.started',thread_id:'mock-thread'}, {type:'item.completed',item:{type:'agent_message',text:'[done] mock reply'}}, {type:'turn.completed'}]) fs.writeSync(1, JSON.stringify(event)+'\\n');
+`);
+    writeFileSync(path.join(bin, 'codex.cmd'), `@echo off\r\n"${process.execPath}" "%~dp0codex.cjs" %*\r\n`);
+  } else {
+    writeFileSync(path.join(bin, 'codex'), `#!${process.execPath}
 const fs = require('node:fs');
 fs.appendFileSync(process.env.CAPTURE, JSON.stringify({ args: process.argv.slice(2), worker: process.env.BSWARM_WORKER }) + '\\n');
 for (const event of [{type:'thread.started',thread_id:'mock-thread'}, {type:'item.completed',item:{type:'agent_message',text:'[done] mock reply'}}, {type:'turn.completed'}]) fs.writeSync(1, JSON.stringify(event)+'\\n');
 `, { mode: 0o755 });
+  }
   t.after(async () => {
     for (const swarm of board.listSwarms({ env })) for (const member of Object.values(swarm.members)) {
       if (member.name !== 'coordinator') await stopWorkerProcess({ swarmId: swarm.swarmId, memberName: member.name, env });
@@ -91,26 +100,19 @@ function programmatic(env) {
   return (method, params) => handle({ jsonrpc: '2.0', id: ++id, method, params });
 }
 
-test('MCP stdio initialization, exact tool visibility, entrypoints and HTML resource', async t => {
+test('MCP stdio initialization exposes seven model tools and the Sidecar link', async t => {
   const f = fixture(t);
   const rpc = stdio(t, f.env);
   const initialized = (await rpc('initialize', { protocolVersion: '2025-11-25' })).result;
   assert.equal(initialized.protocolVersion, '2025-11-25');
-  assert.deepEqual(initialized.serverInfo, { name: 'better-agy-swarm', version: '0.1.0' });
-  assert.deepEqual(initialized.capabilities, { tools: {}, resources: {}, extensions: { 'io.modelcontextprotocol/ui': {} } });
+  assert.deepEqual(initialized.serverInfo, { name: 'better-agy-swarm', version: '0.3.0' });
+  assert.deepEqual(initialized.capabilities, { tools: {} });
   assert.deepEqual((await rpc('ping')).result, {});
   const tools = (await rpc('tools/list')).result.tools;
   assert.deepEqual(tools.filter(tool => !tool._meta?.ui?.visibility).map(tool => tool.name), ['bswarm_init', 'bswarm_add', 'bswarm_post', 'bswarm_read', 'bswarm_status', 'bswarm_wait', 'bswarm_manage']);
-  assert.deepEqual(tools.filter(tool => tool._meta?.ui?.visibility).map(tool => tool.name), ['ui_snapshot', 'ui_worker_detail', 'ui_direct_message', 'ui_worker_action', 'ui_post_coordinator']);
-  for (const tool of tools.slice(7)) assert.deepEqual(tool._meta, { ui: { visibility: ['app'] } });
-  assert.deepEqual(tools[0]._meta['com.google.antigravity/ui'].entrypoints, [{ type: 'aux_pane', title: 'Better Swarm' }, { type: 'global', title: 'Better Swarm' }]);
-  const resource = (await rpc('resources/list')).result.resources[0];
-  assert.equal(resource.uri, tools[0]._meta.ui.resourceUri);
-  assert.equal(resource.mimeType, 'text/html;profile=mcp-app');
-  const content = (await rpc('resources/read', { uri: resource.uri })).result.contents[0];
-  assert.equal(content.mimeType, resource.mimeType);
-  assert.match(content.text, /<!doctype html>/i);
-  assert.deepEqual(content._meta, { ui: { csp: {} } });
+  assert.equal(tools.length, 7);
+  for (const tool of tools) assert.equal(tool._meta, undefined);
+  assert.equal((await rpc('resources/list')).error.code, -32601);
 });
 
 test('MCP stdio ignores blank lines and still reports malformed JSON', { timeout: 5000 }, async t => {
@@ -168,22 +170,23 @@ test('MCP stdio full workflow including shards, external CLI, channels and Markd
   assert.equal((await call('bswarm_manage', { action: 'close' })).closed, true);
 });
 
-test('MCP app tools include weighted graph, ETag, live logs, transcript, diff and direct follow-up', async t => {
+test('Sidecar API includes weighted graph, ETag, live logs, transcript, diff and direct follow-up', async t => {
   const f = fixture(t);
   const call = toolCaller(programmatic(f.env));
+  const api = createBoardApiHandler({ env: f.env });
   await call('bswarm_init', { title: 'App', swarm_id: 'app', repo_root: f.repo });
   await call('bswarm_add', { name: 'worker', engine: 'codex', brief: 'Work' });
   await eventually(() => board.getSwarmState('app', { env: f.env }).members.worker.status === 'waiting');
-  await call('ui_post_coordinator', { swarm_id: 'app', text: '@worker continue' });
+  await api.postCoordinator({ swarm_id: 'app', text: '@worker continue' });
   await eventually(() => board.getSwarmState('app', { env: f.env }).members.worker.turnCount === 2 && board.getSwarmState('app', { env: f.env }).members.worker.status === 'waiting');
   await stopWorkerProcess({ swarmId: 'app', memberName: 'worker', env: f.env });
-  const snap = await call('ui_snapshot', { swarm_id: 'app' });
+  const snap = await api.getSwarm({ swarm_id: 'app' });
   assert.equal(snap.graph.edges.find(edge => edge.from === 'coordinator' && edge.to === 'worker').count, 2);
   assert.equal(snap.graph.edges[0].seqs.length, 2);
-  assert.equal((await call('ui_snapshot', { swarm_id: 'app', etag: snap.etag })).unchanged, true);
-  assert.equal((await call('ui_snapshot', { swarm_id: 'app', since_seq: snap.swarm.lastSeq })).messages.length, 0);
+  assert.equal((await api.getSwarm({ swarm_id: 'app', etag: snap.etag })).unchanged, true);
+  assert.equal((await api.getSwarm({ swarm_id: 'app', since_seq: snap.swarm.lastSeq })).messages.length, 0);
   writeFileSync(path.join(f.repo, 'changed.txt'), 'changed');
-  const detail = await call('ui_worker_detail', { swarm_id: 'app', name: 'worker', log_limit: 3 });
+  const detail = await api.getWorkerDetail({ swarm_id: 'app', name: 'worker', log_limit: 3 });
   assert.equal(detail.logs.length, 3);
   assert.equal(detail.member.sessionId, 'mock-thread');
   assert.ok(detail.summary.steps);
@@ -191,35 +194,34 @@ test('MCP app tools include weighted graph, ETag, live logs, transcript, diff an
   assert.ok(detail.diff.changedFiles.includes('changed.txt'));
   assert.deepEqual(detail.nativeTranscript, []);
   const count = board.getSwarmState('app', { env: f.env }).lastSeq;
-  assert.equal((await call('ui_direct_message', { swarm_id: 'app', name: 'worker', text: 'Private follow-up' })).queued, true);
+  assert.equal((await api.directMessage({ swarm_id: 'app', name: 'worker', text: 'Private follow-up' })).queued, true);
   await eventually(() => readJsonl(path.join(f.env.BSWARM_DATA_DIR, 'swarms/app/logs/worker.direct.jsonl')).length === 1);
   await eventually(() => board.getSwarmState('app', { env: f.env }).members.worker.status === 'waiting');
   assert.equal(board.getSwarmState('app', { env: f.env }).lastSeq, count);
-  assert.equal((await call('ui_worker_detail', { swarm_id: 'app', name: 'worker' })).directMessages[0].request, 'Private follow-up');
+  assert.equal((await api.getWorkerDetail({ swarm_id: 'app', name: 'worker' })).directMessages[0].request, 'Private follow-up');
   await call('bswarm_add', { name: 'native', brief: 'Native work' });
   await board.joinMember('app', { name: 'native', conversationId: 'native-conv', env: f.env });
   const transcriptDir = path.join(f.temp, '.gemini/antigravity/brain/native-conv/.system_generated/logs');
   mkdirSync(transcriptDir, { recursive: true });
   writeFileSync(path.join(transcriptDir, 'transcript.jsonl'), '{"text":"hello"}\n{"text":"last"}\n');
-  assert.deepEqual((await call('ui_worker_detail', { swarm_id: 'app', name: 'native', log_limit: 1, include_diff: false })).nativeTranscript, [{ text: 'last' }]);
-  await call('ui_worker_action', { swarm_id: 'app', action: 'retry', name: 'worker' });
+  assert.deepEqual((await api.getWorkerDetail({ swarm_id: 'app', name: 'native', log_limit: 1, include_diff: false })).nativeTranscript, [{ text: 'last' }]);
+  await api.workerAction({ swarm_id: 'app', action: 'retry', name: 'worker' });
   await eventually(() => board.getSwarmState('app', { env: f.env }).members.worker.turnCount === 4
     && board.getSwarmState('app', { env: f.env }).members.worker.status === 'waiting');
-  await call('ui_direct_message', { swarm_id: 'app', name: 'worker', text: 'Again' });
+  await api.directMessage({ swarm_id: 'app', name: 'worker', text: 'Again' });
   await eventually(() => readJsonl(path.join(f.env.BSWARM_DATA_DIR, 'swarms/app/logs/worker.direct.jsonl')).length === 2);
-  assert.equal((await call('ui_worker_action', { swarm_id: 'app', action: 'switch', name: 'worker', engine: 'antigravity' })).engine, 'antigravity');
-  assert.equal((await call('ui_worker_action', { swarm_id: 'app', action: 'kill', name: 'worker' })).status, 'killed');
-  assert.equal((await call('ui_worker_action', { swarm_id: 'app', action: 'close' })).closed, true);
+  assert.equal((await api.workerAction({ swarm_id: 'app', action: 'switch', name: 'worker', engine: 'antigravity' })).engine, 'antigravity');
+  assert.equal((await api.workerAction({ swarm_id: 'app', action: 'kill', name: 'worker' })).status, 'killed');
+  assert.equal((await api.workerAction({ swarm_id: 'app', action: 'close' })).closed, true);
 });
 
-test('MCP recursion guard covers management and app mutations, with read-only access', async t => {
+test('MCP recursion guard covers management mutations, with read-only access', async t => {
   const f = fixture(t);
   await board.createSwarm({ swarmId: 'guard', repoRoot: f.repo, env: f.env });
   const rpc = programmatic({ ...f.env, BSWARM_WORKER: '1', BSWARM_SWARM_ID: 'guard' });
   for (const [name, args] of [
     ['bswarm_init', {}], ['bswarm_add', { name: 'nested', brief: 'Nested' }],
     ...['switch', 'kill', 'close', 'channel_create', 'channel_join', 'channel_leave', 'channel_archive'].map(action => ['bswarm_manage', { action }]),
-    ['ui_worker_action', { swarm_id: 'guard', action: 'retry', name: 'nested' }],
   ]) {
     const result = (await rpc('tools/call', { name, arguments: args })).result;
     assert.equal(result.isError, true);
@@ -231,15 +233,13 @@ test('MCP recursion guard covers management and app mutations, with read-only ac
   assert.equal((await toolCaller(rpc)('bswarm_status')).roster.length, 1);
 });
 
-test('MCP protocol errors, schema validation, HTML override and reactive wait', async t => {
+test('MCP protocol errors, schema validation and reactive wait', async t => {
   const f = fixture(t);
-  const html = path.join(f.temp, 'board.html');
-  writeFileSync(html, '<!doctype html><title>Custom</title>');
-  const handle = createMcpHandler({ env: { ...f.env, BSWARM_BOARD_HTML: html } });
+  const handle = createMcpHandler({ env: f.env });
   assert.equal((await handle({})).error.code, -32600);
   assert.equal(await handle({ jsonrpc: '2.0', method: 'notifications/initialized' }), undefined);
   assert.equal((await handle({ jsonrpc: '2.0', id: 1, method: 'missing' })).error.code, -32601);
-  assert.match((await handle({ jsonrpc: '2.0', id: 1, method: 'resources/read', params: { uri: 'ui://better-agy-swarm/board.html' } })).result.contents[0].text, /Custom/);
+  assert.equal((await handle({ jsonrpc: '2.0', id: 1, method: 'resources/read' })).error.code, -32601);
   const rpc = programmatic(f.env);
   const call = toolCaller(rpc);
   await call('bswarm_init', { swarm_id: 'wait', repo_root: f.repo });
@@ -252,10 +252,15 @@ test('MCP protocol errors, schema validation, HTML override and reactive wait', 
 });
 
 function installAgentApi(f) {
-  const file = path.join(f.bin, 'agentapi');
+  const file = path.join(f.bin, process.platform === 'win32' ? 'agentapi.cjs' : 'agentapi');
   writeFileSync(file, `#!${process.execPath}
 require('node:fs').appendFileSync(process.env.CAPTURE, JSON.stringify(process.argv.slice(2))+'\\n');
 `, { mode: 0o755 });
+  if (process.platform === 'win32') {
+    const shim = path.join(f.bin, 'agentapi.cmd');
+    writeFileSync(shim, `@echo off\r\n"${process.execPath}" "${file}" %*\r\n`);
+    return shim;
+  }
   return file;
 }
 async function wakeFixture(t) {

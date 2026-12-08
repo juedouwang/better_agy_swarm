@@ -1,0 +1,196 @@
+import { spawnSync } from 'node:child_process';
+import { accessSync, constants, readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
+
+const win32 = process.platform === 'win32';
+const defaultPathext = ['.com', '.exe', '.bat', '.cmd'];
+const unsafeCmdChars = /[\r\n"&|<>^%!]/;
+
+function envValue(env, name) {
+  if (!env) return undefined;
+  if (Object.hasOwn(env, name)) return env[name];
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === lower) return env[key];
+  }
+  return undefined;
+}
+
+export function getPathEnv(env = process.env) {
+  return envValue(env, 'PATH') || '';
+}
+
+export function withPrependedPath(env = process.env, dir) {
+  const base = getPathEnv(env);
+  const result = { ...env };
+  if (win32) {
+    for (const key of Object.keys(result)) {
+      if (key.toLowerCase() === 'path') delete result[key];
+    }
+  }
+  result.PATH = base ? `${dir}${path.delimiter}${base}` : dir;
+  return result;
+}
+
+function getPathext(env) {
+  const raw = envValue(env, 'PATHEXT');
+  if (!raw) return defaultPathext;
+  const parsed = raw.split(';').map(ext => ext.trim().toLowerCase()).filter(ext => ext.startsWith('.'));
+  return parsed.length ? parsed : defaultPathext;
+}
+
+function isFile(file) {
+  try { return statSync(file).isFile(); } catch { return false; }
+}
+
+function isExecutablePosix(file) {
+  try { accessSync(file, constants.X_OK); return isFile(file); } catch { return false; }
+}
+
+export function resolveExecutable(bin, env = process.env) {
+  if (!bin || typeof bin !== 'string') return null;
+  const hasSep = bin.includes('/') || (win32 && bin.includes('\\'));
+  if (!win32) {
+    const candidates = hasSep ? [bin] : getPathEnv(env).split(path.delimiter).filter(Boolean).map(dir => path.join(dir, bin));
+    return candidates.find(isExecutablePosix) || null;
+  }
+  const exts = getPathext(env);
+  const ext = path.extname(bin).toLowerCase();
+  const hasExecExt = ext !== '' && exts.includes(ext);
+  const dirs = hasSep ? [null] : getPathEnv(env).split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    const base = dir === null ? bin : path.join(dir, bin);
+    if (hasExecExt) {
+      if (isFile(base)) return path.resolve(base);
+    } else {
+      for (const suffix of exts) {
+        const candidate = `${base}${suffix}`;
+        if (isFile(candidate)) return path.resolve(candidate);
+      }
+    }
+  }
+  return null;
+}
+
+function tokenizeCommandLine(line) {
+  const tokens = [];
+  let current = '';
+  let inQuotes = false;
+  let hasToken = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') { inQuotes = !inQuotes; hasToken = true; continue; }
+    if (!inQuotes && /\s/.test(ch)) {
+      if (hasToken) { tokens.push(current); current = ''; hasToken = false; }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (inQuotes) return null;
+  if (hasToken) tokens.push(current);
+  return tokens;
+}
+
+function isBoilerplateBatchLine(line) {
+  return line === ''
+    || /^@(?:echo\s+off|setlocal)\b/i.test(line)
+    || /^(?:echo\s+off|setlocal|endlocal|rem\b|::|goto\s+:\S+|goto\s+\S+|:\S+|exit\s+\/b\b|call\s+:\S+)/i.test(line)
+    || /^set\s+dp0=%~dp0$/i.test(line)
+    || /^if\s+exist\s+"%dp0%\\node\.exe"\s*\(/i.test(line)
+    || /^set\s+"_prog=.*node(?:\.exe)?"$/i.test(line)
+    || /^\)(\s*else\s*\()?$/i.test(line)
+    || /^set\s+PATHEXT=%PATHEXT:.*;%$/i.test(line);
+}
+
+function unwrapWindowsShim(file, env, depth = 0) {
+  if (depth > 2) return null;
+  let content;
+  try {
+    const stat = statSync(file);
+    if (stat.size > 16384) return null;
+    content = readFileSync(file, 'utf8');
+  } catch { return null; }
+  const lines = content.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (!lines.length) return null;
+  let execIndex = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (/\s%\*\s*$/.test(lines[i])) { execIndex = i; break; }
+  }
+  if (execIndex < 0) return null;
+  for (let i = 0; i < lines.length; i++) {
+    if (i === execIndex) continue;
+    if (!isBoilerplateBatchLine(lines[i])) return null;
+  }
+  const dir = path.dirname(file) + path.sep;
+  let cmdLine = lines[execIndex].replace(/\s%\*\s*$/, '').trim();
+  if (/[&|<>]/.test(cmdLine)) return null;
+  cmdLine = cmdLine.replace(/%dp0%/gi, dir).replace(/%~dp0/gi, dir).replace(/%_prog%/gi, process.execPath);
+  if (/%[^%]+%/.test(cmdLine)) return null;
+  const tokens = tokenizeCommandLine(cmdLine);
+  if (!tokens || !tokens.length) return null;
+  const [rawTarget, ...prefixArgs] = tokens.map(token => token.includes('\\') || token.includes('/') ? path.normalize(token) : token);
+  const target = resolveExecutable(rawTarget, env) || (isFile(rawTarget) ? path.resolve(rawTarget) : null);
+  if (!target) return null;
+  if (/\.(?:cmd|bat)$/i.test(target)) {
+    const nested = unwrapWindowsShim(target, env, depth + 1);
+    return nested ? { command: nested.command, prefixArgs: [...nested.prefixArgs, ...prefixArgs] } : null;
+  }
+  return { command: target, prefixArgs };
+}
+
+function quoteSafeCmdArg(value) {
+  const str = String(value);
+  if (unsafeCmdChars.test(str)) {
+    throw new Error('Refusing to pass unsafe shell metacharacters to non-unwrappable Windows batch file');
+  }
+  return /[\s\t]/.test(str) || str === '' ? `"${str}"` : str;
+}
+
+export function prepareSpawn(bin, args = [], env = process.env) {
+  if (!win32) return { command: bin, args, options: {} };
+  const resolved = resolveExecutable(bin, env);
+  if (!resolved) return { command: bin, args, options: { windowsHide: true } };
+  if (!/\.(?:cmd|bat)$/i.test(resolved)) return { command: resolved, args, options: { windowsHide: true } };
+  const unwrapped = unwrapWindowsShim(resolved, env);
+  if (unwrapped) {
+    return { command: unwrapped.command, args: [...unwrapped.prefixArgs, ...args], options: { windowsHide: true } };
+  }
+  if (unsafeCmdChars.test(resolved)) {
+    throw new Error('Refusing to execute Windows batch path containing unsafe shell metacharacters');
+  }
+  const cmdLine = `"${resolved}"${args.length ? ' ' + args.map(quoteSafeCmdArg).join(' ') : ''}`;
+  return {
+    command: envValue(env, 'ComSpec') || 'cmd.exe',
+    args: ['/d', '/s', '/c', `"${cmdLine}"`],
+    options: { windowsHide: true, windowsVerbatimArguments: true },
+  };
+}
+
+export function terminateChild(child, signal = 'SIGTERM') {
+  if (!child?.pid) return;
+  if (!win32) {
+    try { process.kill(-child.pid, signal); }
+    catch { try { child.kill(signal); } catch {} }
+    return;
+  }
+  // On Windows, walk and kill the full process tree BEFORE killing the parent PID,
+  // otherwise child.kill('SIGTERM') exits the parent immediately and orphans descendants.
+  spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+    stdio: 'ignore', windowsHide: true, timeout: 5000,
+  });
+  try { child.kill('SIGKILL'); } catch {}
+}
+
+export function terminatePid(pid, signal = 'SIGTERM') {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (!win32) {
+    try { process.kill(-pid, signal); return; } catch {}
+    try { process.kill(pid, signal); } catch {}
+    return;
+  }
+  spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], {
+    stdio: 'ignore', windowsHide: true, timeout: 5000,
+  });
+  try { process.kill(pid, 'SIGKILL'); } catch {}
+}

@@ -1,0 +1,7 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "Better Swarm Wake",
+  "description": "Event-driven board watcher that wakes the Antigravity coordinator via agentapi when external CLI workers post @coordinator updates or encounter errors."
+}

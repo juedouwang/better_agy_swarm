@@ -16,7 +16,7 @@ function imports(file) {
   const source = readFileSync(file, 'utf8');
   return [...source.matchAll(/(?:\b(?:import|export)\s+(?:[^'";]*?\s+from\s*)?|\bimport\s*\(\s*|\brequire\s*\(\s*)['"]([^'"]+)['"]/g)].map(match => match[1]);
 }
-const sources = [...files(path.join(root, 'src')), ...files(path.join(root, 'bin'))];
+const sources = [...files(path.join(root, 'src')), ...files(path.join(root, 'bin')), ...files(path.join(root, 'sidecars'))].filter(file => !file.endsWith('.json'));
 test('Gate 1 — package contract and zero external dependencies', () => {
   const pkg = JSON.parse(readFileSync(path.join(root, 'package.json')));
   assert.equal(pkg.name, 'better-agy-swarm');
@@ -34,7 +34,7 @@ test('Gate 1 — package contract and zero external dependencies', () => {
 });
 test('Gate 2 — strict unidirectional imports allowing same-layer siblings', () => {
   for (const file of sources) {
-    const sourceLevel = file.includes('/bin/') ? 3 : Number(file.match(/\/l([0-3])-/)?.[1]);
+    const sourceLevel = (file.includes('/bin/') || file.includes('/sidecars/')) ? 3 : Number(file.match(/\/l([0-3])-/)?.[1]);
     assert.ok(Number.isInteger(sourceLevel), file);
     for (const specifier of imports(file)) {
       if (specifier.startsWith('node:')) continue;
@@ -72,4 +72,13 @@ test('Gate 4 — IDs, repository boundaries and environment hygiene', () => {
   for (const key of ['ANTiGRAVITY_CSRF_TOKEN', 'AGY_TOKEN', 'GEMINI_API_KEY', 'PASSWORD', 'Authorization', 'PRIVATE_KEY']) assert.equal(redacted[key], '[REDACTED]');
   assert.equal(redacted.PATH, '/bin');
   assert.equal(env.BSWARM_WORKER, '0');
+});
+
+test('Gate 4 — official wake sidecar manifest', () => {
+  const manifest = JSON.parse(readFileSync(path.join(root, 'sidecars/wake/sidecar.json'), 'utf8'));
+  assert.deepEqual(manifest, {
+    command: 'node', args: ['main.mjs'], restart_policy: 'always', display_name: 'Better Swarm Wake',
+    description: 'Event-driven board watcher that wakes the Antigravity coordinator via agentapi when external CLI workers post @coordinator updates or encounter errors.',
+  });
+  assert.ok(sources.includes(path.join(root, 'sidecars/wake/main.mjs')));
 });

@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { syncDirectoryInPlace } from '../scripts/install.mjs';
 
 const exec = promisify(execFile);
 const root = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
@@ -191,4 +192,61 @@ test('uninstall refuses to remove the checkout or a copy containing swarm data',
     failure: /source checkout/,
   });
   assert.ok(existsSync(path.join(pluginPath, 'plugin.json')));
+});
+
+test('in-place copy sync updates files, prunes obsolete entries, and upgrades locked Windows installs', async t => {
+  const { workspace, pluginPath, run, status } = fixture(t);
+  const staged = path.join(workspace, 'staged');
+  const target = path.join(workspace, 'target');
+  mkdirSync(path.join(staged, 'nested'), { recursive: true });
+  writeFileSync(path.join(staged, 'keep.txt'), 'new-content');
+  writeFileSync(path.join(staged, 'nested/fresh.txt'), 'fresh');
+  mkdirSync(path.join(target, 'nested'), { recursive: true });
+  mkdirSync(path.join(target, 'obsolete-dir/deep'), { recursive: true });
+  writeFileSync(path.join(target, 'keep.txt'), 'old-content');
+  writeFileSync(path.join(target, 'stale.txt'), 'remove-me');
+  writeFileSync(path.join(target, 'nested/old.txt'), 'remove-nested');
+  writeFileSync(path.join(target, 'obsolete-dir/deep/file.txt'), 'remove-dir');
+
+  syncDirectoryInPlace(staged, target);
+  assert.equal(readFileSync(path.join(target, 'keep.txt'), 'utf8'), 'new-content');
+  assert.equal(readFileSync(path.join(target, 'nested/fresh.txt'), 'utf8'), 'fresh');
+  assert.equal(existsSync(path.join(target, 'stale.txt')), false);
+  assert.equal(existsSync(path.join(target, 'nested/old.txt')), false);
+  assert.equal(existsSync(path.join(target, 'obsolete-dir')), false);
+
+  if (process.platform === 'win32') {
+    await run(['--copy']);
+    const uiIndex = path.join(pluginPath, 'sidecars/board/ui/index.html');
+    const staleFile = path.join(pluginPath, 'sidecars/board/ui/obsolete.js');
+    const staleDir = path.join(pluginPath, 'sidecars/wake');
+    writeFileSync(uiIndex, '<!-- stale -->');
+    writeFileSync(staleFile, '// stale');
+    mkdirSync(staleDir, { recursive: true });
+    writeFileSync(path.join(staleDir, 'legacy.mjs'), '// legacy');
+
+    const holder = spawn(process.execPath, ['-e', 'process.stdout.write("ready\\n"); setInterval(() => {}, 1000);'], {
+      cwd: pluginPath,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    t.after(() => { try { holder.kill(); } catch {} });
+    await once(holder.stdout, 'data');
+
+    try {
+      await run(['--copy']);
+    } finally {
+      holder.kill();
+      await once(holder, 'exit');
+    }
+
+    assert.deepEqual(readFileSync(uiIndex), readFileSync(path.join(root, 'sidecars/board/ui/index.html')));
+    assert.equal(existsSync(staleFile), false);
+    assert.equal(existsSync(staleDir), false);
+    assert.deepEqual(readdirSync(pluginPath).sort(), runtime);
+    assert.equal(readdirSync(path.dirname(pluginPath)).some(entry => entry.startsWith('.bswarm-install-')), false);
+    const report = await status();
+    assert.equal(report.installed, true);
+    assert.equal(report.mode, 'copy');
+    assert.equal(report.boardUiReady, true);
+  }
 });

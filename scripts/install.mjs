@@ -1,5 +1,5 @@
 import {
-  constants, copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync,
+  constants, copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync,
   realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -22,6 +22,33 @@ const runtimeFiles = [
   'rules', 'sidecars', 'skills', 'src', 'package.json',
 ];
 const excluded = new Set(['.git', '.bswarm-tmp', 'test']);
+const windowsLockCodes = new Set(['EBUSY', 'EPERM', 'EACCES']);
+
+export function syncDirectoryInPlace(sourceDir, targetDir) {
+  mkdirSync(targetDir, { recursive: true });
+  const sourceEntries = readdirSync(sourceDir, { withFileTypes: true });
+  const keep = new Set(sourceEntries.map(entry => entry.name));
+  for (const entry of sourceEntries) {
+    const srcPath = path.join(sourceDir, entry.name);
+    const dstPath = path.join(targetDir, entry.name);
+    const existing = ifPresent(() => lstatSync(dstPath));
+    if (entry.isDirectory()) {
+      if (existing && !existing.isDirectory()) rmSync(dstPath, { recursive: true, force: true });
+      syncDirectoryInPlace(srcPath, dstPath);
+    } else {
+      if (existing?.isDirectory() || existing?.isSymbolicLink()) rmSync(dstPath, { recursive: true, force: true });
+      cpSync(srcPath, dstPath, { recursive: true, force: true });
+    }
+  }
+  for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
+    if (keep.has(entry.name)) continue;
+    const stalePath = path.join(targetDir, entry.name);
+    try { rmSync(stalePath, { recursive: true, force: true }); }
+    catch (error) {
+      if (!windowsLockCodes.has(error.code)) throw error;
+    }
+  }
+}
 
 function ifPresent(read) {
   try { return read(); }
@@ -162,11 +189,21 @@ function install(pluginPath, copy) {
     } else {
       createLink(staged);
     }
-    if (entry) renameSync(pluginPath, previous);
-    try { renameSync(staged, pluginPath); }
-    catch (error) {
-      if (entry) renameSync(previous, pluginPath);
-      throw error;
+    let syncedInPlace = false;
+    if (entry) {
+      try { renameSync(pluginPath, previous); }
+      catch (error) {
+        if (!(copy && process.platform === 'win32' && entry.isDirectory() && windowsLockCodes.has(error.code))) throw error;
+        syncDirectoryInPlace(staged, pluginPath);
+        syncedInPlace = true;
+      }
+    }
+    if (!syncedInPlace) {
+      try { renameSync(staged, pluginPath); }
+      catch (error) {
+        if (entry) renameSync(previous, pluginPath);
+        throw error;
+      }
     }
   } finally {
     // Keep the old install available if restoring it also failed.
@@ -231,8 +268,13 @@ async function main() {
   writeSync(1, `Better Swarm ${flags.uninstall ? 'removed from' : `installed (${copy ? 'copy' : 'symlink'}) at`} ${pluginPath}\n`);
 }
 
-try { await main(); }
-catch (error) {
-  writeSync(2, `Better Swarm: ${error.message}\n`);
-  process.exitCode = 1;
+const isMain = Boolean(process.argv[1])
+  && ifPresent(() => realpathSync(path.resolve(process.argv[1]))) === realpathSync(fileURLToPath(import.meta.url));
+
+if (isMain) {
+  try { await main(); }
+  catch (error) {
+    writeSync(2, `Better Swarm: ${error.message}\n`);
+    process.exitCode = 1;
+  }
 }

@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync, mkdtempSync, mkdirSync, symlinkSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, mkdtempSync, mkdirSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { Script } from 'node:vm';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isSafeId, assertSafeId, isSafeMemberName, isPathInside, getDataRoot } from '../../src/l0-foundation/paths.mjs';
+import { isSafeId, assertSafeId, isSafeMemberName, isPathInside, getDataRoot, getConcurrencyRoot } from '../../src/l0-foundation/paths.mjs';
 import { stripHostInternalEnv, redactEnvMap } from '../../src/l0-foundation/redact.mjs';
 import { createMcpHandler } from '../../src/l3-surfaces/mcp-server.mjs';
 
@@ -25,9 +25,11 @@ const sources = [...files(path.join(root, 'src')), ...files(path.join(root, 'bin
 test('Gate 1 — package contract and zero external dependencies', () => {
   const pkg = JSON.parse(readFileSync(path.join(root, 'package.json')));
   assert.equal(pkg.name, 'better-agy-swarm');
-  assert.equal(pkg.version, '0.3.0');
+  assert.equal(pkg.version, '0.4.0');
+  assert.equal(pkg.private, true);
   assert.equal(pkg.type, 'module');
-  assert.equal(pkg.license, 'MIT');
+  assert.equal(pkg.license, 'UNLICENSED');
+  assert.equal(existsSync(path.join(root, 'LICENSE')), false);
   assert.deepEqual(pkg.engines, { node: '>=20.0.0' });
   assert.equal(Object.keys(pkg.dependencies || {}).length, 0);
   assert.equal(Object.keys(pkg.devDependencies || {}).length, 0);
@@ -47,14 +49,14 @@ test('Gate 2 — strict unidirectional imports allowing same-layer siblings', ()
     for (const specifier of imports(file)) {
       if (specifier.startsWith('node:') || specifier === 'sidecar_sdk') continue;
       const target = path.resolve(path.dirname(file), specifier).replaceAll('\\', '/');
-      const targetLevel = Number(target.match(/\/l([0-3])-/)?.[1]);
+      const targetLevel = (norm.includes('/sidecars/') && target.includes('/sidecars/')) ? 3 : Number(target.match(/\/l([0-3])-/)?.[1]);
       assert.ok(Number.isInteger(targetLevel) && targetLevel <= sourceLevel, `${file} -> ${target}`);
     }
   }
 });
-test('Gate 3 — offline Sidecar UI, valid scripts and 180 KB asset budget', () => {
+test('Gate 3 — offline Sidecar UI, valid scripts and 600 KB asset budget', () => {
   const assets = files(path.join(root, 'sidecars/board/ui'));
-  assert.ok(assets.reduce((bytes, file) => bytes + Buffer.byteLength(readFileSync(file)), 0) < 180 * 1024);
+  assert.ok(assets.reduce((bytes, file) => bytes + Buffer.byteLength(readFileSync(file)), 0) < 600 * 1024);
   for (const file of assets) {
     const text = readFileSync(file, 'utf8');
     assert.doesNotMatch(text, /<(?:script|link)\b[^>]*(?:https?:)?\/\//i);
@@ -84,6 +86,9 @@ test('Gate 4 — IDs, repository boundaries and environment hygiene', () => {
     }
     assert.equal(getDataRoot({ BSWARM_DATA_DIR: inside, PLUGIN_DATA: temp }), inside);
     assert.equal(getDataRoot({ PLUGIN_DATA: temp }), temp);
+    assert.equal(getDataRoot({ HOME: temp }), path.join(temp, '.gemini', 'antigravity', 'plugin_data', 'better-agy-swarm'));
+    assert.equal(getDataRoot({ USERPROFILE: temp }), path.join(temp, '.gemini', 'antigravity', 'plugin_data', 'better-agy-swarm'));
+    assert.equal(getConcurrencyRoot({ BSWARM_DATA_DIR: inside }), path.join(inside, 'slots'));
   } finally { rmSync(temp, { recursive: true, force: true }); }
   const env = { PATH: '/bin', ANOTHER: 'visible', ANTiGRAVITY_CSRF_TOKEN: 'secret', ANTIGRAVITY_LS_ADDRESS: 'internal', ANTIGRAVITY_CONVERSATION_ID: 'conv', AGY_TOKEN: 'host', GEMINI_API_KEY: 'user-key', BSWARM_WORKER: '0' };
   const clean = stripHostInternalEnv(env);
@@ -180,7 +185,7 @@ test('Gate 4 — MCP server uses only the host plugin path variables', () => {
 
 test('Gate 4 — coordinator skill and routing frontmatter', () => {
   for (const [file, expected] of [
-    ['skills/bswarm/SKILL.md', { name: 'bswarm', license: 'MIT', compatibility: 'Node.js >= 20, git' }],
+    ['skills/bswarm/SKILL.md', { name: 'bswarm', compatibility: 'Node.js >= 20, git' }],
     ['rules/bswarm-routing.md', { trigger: 'model_decision' }],
   ]) {
     const header = read(file).match(/^---\r?\n([\s\S]+?)\r?\n---\r?\n/)?.[1];

@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "better-agy-swarm",
   "displayName": "Better Swarm",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Orchestrate native Antigravity subagents alongside Claude Code, Codex CLI, OpenCode, DSH, and Pi on one shared Swarm board with an official Sidecar Web UI.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

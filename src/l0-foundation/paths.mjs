@@ -29,12 +29,13 @@ export function isSafeMemberName(name) {
 }
 
 export function getDataRoot(env = process.env) {
-  return path.resolve(env.BSWARM_DATA_DIR || env.PLUGIN_DATA || path.join(env.HOME || homedir(), '.gemini/antigravity/better_agy_swarm'));
+  return path.resolve(env.BSWARM_DATA_DIR || env.PLUGIN_DATA || path.join(env.HOME || env.USERPROFILE || homedir(), '.gemini/antigravity/plugin_data/better-agy-swarm'));
 }
 export function getSwarmsRoot(env = process.env) { return path.join(getDataRoot(env), 'swarms'); }
 export function getSwarmDir(swarmId, env = process.env) { return path.join(getSwarmsRoot(env), assertSafeId(swarmId)); }
 export function getWorktreesRoot(env = process.env) { return path.join(getDataRoot(env), 'worktrees'); }
 export function getConvIndexPath(env = process.env) { return path.join(getDataRoot(env), 'conv-index.json'); }
+export function getConcurrencyRoot(env = process.env) { return path.join(getDataRoot(env), 'slots'); }
 
 // Resolve existing ancestors so symlinks cannot hide an escape in a missing leaf.
 export function canonicalPath(value) {

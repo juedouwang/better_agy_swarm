@@ -18,8 +18,13 @@ const installer = path.join(root, 'scripts/install.mjs');
 const name = 'better-agy-swarm';
 const wakeKey = `${name}/board`;
 const runtime = [
-  'LICENSE', 'README.md', 'assets', 'bin', 'mcp_config.json',
+  'README.md', 'assets', 'bin', 'mcp_config.json',
   'package.json', 'plugin.json', 'rules', 'sidecars', 'skills', 'src',
+];
+const boardUiFiles = [
+  'index.html', 'styles.css', 'hive.css', 'bswarm-ext.css',
+  'hive.js', 'app.js', 'gif.js', 'narrator_bootstrap.js',
+  'agents.js', 'inspector.js',
 ];
 
 function fixture(t) {
@@ -68,7 +73,7 @@ test('default install uses copy on Windows and symlink on POSIX, reports target,
   assert.equal(report.wakeSidecarEnabled, false);
   assert.equal(report.sidecarEnabled, false);
   assert.equal(report.boardUiReady, true);
-  assert.equal(report.boardUiBytes, ['index.html', 'styles.css', 'app.js', 'graph.js', 'creatures.js', 'agents.js', 'inspector.js'].reduce((bytes, file) => bytes + readFileSync(path.join(root, 'sidecars/board/ui', file)).length, 0));
+  assert.equal(report.boardUiBytes, boardUiFiles.reduce((bytes, file) => bytes + readFileSync(path.join(root, 'sidecars/board/ui', file)).length, 0));
   if (expectedMode === 'copy') {
     assert.ok(lstatSync(pluginPath).isDirectory());
     assert.deepEqual(readdirSync(pluginPath).sort(), runtime);
@@ -122,7 +127,7 @@ async function checkMcp(pluginPath) {
   const [code] = await once(server, 'close');
   assert.equal(code, 0, stderr);
   assert.equal(stderr, '');
-  assert.equal(JSON.parse(stdout).result.tools.length, 7);
+  assert.equal(JSON.parse(stdout).result.tools.length, 8);
 }
 
 test('workspace install respects the requested directory and its provider overrides', async t => {
@@ -219,9 +224,15 @@ test('in-place copy sync updates files, prunes obsolete entries, and upgrades lo
     await run(['--copy']);
     const uiIndex = path.join(pluginPath, 'sidecars/board/ui/index.html');
     const staleFile = path.join(pluginPath, 'sidecars/board/ui/obsolete.js');
+    const staleCreatures = path.join(pluginPath, 'sidecars/board/ui/creatures.js');
+    const staleGraph = path.join(pluginPath, 'sidecars/board/ui/graph.js');
+    const staleLicense = path.join(pluginPath, 'LICENSE');
     const staleDir = path.join(pluginPath, 'sidecars/wake');
     writeFileSync(uiIndex, '<!-- stale -->');
     writeFileSync(staleFile, '// stale');
+    writeFileSync(staleCreatures, '// legacy creatures');
+    writeFileSync(staleGraph, '// legacy graph');
+    writeFileSync(staleLicense, 'MIT');
     mkdirSync(staleDir, { recursive: true });
     writeFileSync(path.join(staleDir, 'legacy.mjs'), '// legacy');
 
@@ -241,6 +252,9 @@ test('in-place copy sync updates files, prunes obsolete entries, and upgrades lo
 
     assert.deepEqual(readFileSync(uiIndex), readFileSync(path.join(root, 'sidecars/board/ui/index.html')));
     assert.equal(existsSync(staleFile), false);
+    assert.equal(existsSync(staleCreatures), false);
+    assert.equal(existsSync(staleGraph), false);
+    assert.equal(existsSync(staleLicense), false);
     assert.equal(existsSync(staleDir), false);
     assert.deepEqual(readdirSync(pluginPath).sort(), runtime);
     assert.equal(readdirSync(path.dirname(pluginPath)).some(entry => entry.startsWith('.bswarm-install-')), false);

@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { assertSafeId, isSafeMemberName, getWorktreesRoot, isPathInside } from '../l0-foundation/paths.mjs';
 import { writeJsonAtomic, readJsonSafe } from '../l0-foundation/fs-atomic.mjs';
@@ -121,6 +121,12 @@ export function cleanupWorkspace({ workspace, mode, repoRoot, branch, managed, e
   } else {
     if (normPath(realpathSync(git(root, ['remote', 'get-url', 'origin']))) !== normPath(origin)) throw new Error('Clone origin does not match repository');
     rmSync(root, { recursive: true, maxRetries: 5, retryDelay: 20 });
+  }
+  const parentDir = path.dirname(root);
+  if (isPathInside(getWorktreesRoot(env), parentDir)) {
+    try {
+      if (readdirSync(parentDir).length === 0) rmSync(parentDir, { recursive: true, force: true });
+    } catch {}
   }
   return true;
 }

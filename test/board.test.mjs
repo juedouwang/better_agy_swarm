@@ -7,13 +7,17 @@ import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { writeJsonAtomic, appendJsonl, readJsonSafe, readJsonl, withDirLock } from '../src/l0-foundation/fs-atomic.mjs';
-import { getSwarmDir, getWorktreesRoot, getConvIndexPath } from '../src/l0-foundation/paths.mjs';
-import { extractMentions, resolveRecipients, isDone, extractRefs, isMessageVisibleTo, unreadMessagesFor } from '../src/l1-board/channels.mjs';
+import { getSwarmDir, getSwarmsRoot, getWorktreesRoot, getConvIndexPath, getDataRoot, getConcurrencyRoot } from '../src/l0-foundation/paths.mjs';
+import { summarizeError } from '../src/l0-foundation/error-summary.mjs';
+import { extractMentions, resolveRecipients, isDone, stripDonePrefix, extractRefs, isMessageVisibleTo, unreadMessagesFor } from '../src/l1-board/channels.mjs';
+import { parsePostTaskSignal, inferPostTaskState, resolveEffectiveTaskState } from '../src/l0-foundation/board-routing.mjs';
 import * as board from '../src/l1-board/board.mjs';
 import { waitForBoardEvent } from '../src/l1-board/waiter.mjs';
 import { isGitRepo, getRepoRoot, getHeadCommit, provisionWorkspace, getWorkspaceDiff, cleanupWorkspace } from '../src/l1-board/worktree.mjs';
+import { createWorkerMcpHandler, parseWorkerMcpArgs } from '../src/l3-surfaces/worker-mcp.mjs';
 
 const cli = fileURLToPath(new URL('../bin/bswarm', import.meta.url));
+const workerMcpScript = fileURLToPath(new URL('../src/l3-surfaces/worker-mcp.mjs', import.meta.url));
 function fixture(t, { git = false } = {}) {
   const temp = mkdtempSync(path.join(tmpdir(), 'bswarm-test-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
@@ -125,7 +129,31 @@ test('backticks, code fences and unfinished code never introduce doorbell mentio
   }
   assert.deepEqual(extractMentions('`@foo` @bar\n```\n@foo\n```\n@#team'), { names: ['bar'], channels: ['team'] });
   assert.equal(isDone(' [done] finished #12'), true);
+  assert.equal(isDone('@coordinator [done] finished'), true);
+  assert.equal(isDone('@all @verifier [done] all green'), true);
+  assert.equal(isDone('@coordinator, [done]: ready'), true);
+  assert.equal(isDone('**[done]** finished'), true);
+  assert.equal(isDone('*[done]* finished'), true);
+  assert.equal(isDone('_[done]_ finished'), true);
+  assert.equal(isDone('@coordinator **[done]** finished'), true);
+  assert.equal(isDone('**@coordinator** [done] finished'), true);
+  assert.equal(isDone('@#review [done] approved'), true);
   assert.equal(isDone('text [done]'), false);
+  assert.equal(isDone('`[done]`'), false);
+  assert.equal(isDone('`[done]` finished'), false);
+  assert.equal(isDone('@coordinator `[done]`'), false);
+  assert.equal(isDone('```\n[done]\n```'), false);
+  assert.equal(isDone('~~~\n[done]\n~~~'), false);
+  assert.equal(isDone('@coordinator\n```\n[done]\n```'), false);
+  assert.equal(isDone('[done]foo'), false);
+  assert.equal(isDone('Review findings complete.\n\n@coordinator [done]'), true);
+  assert.equal(isDone('Negotiation agreed.\n\n@agy-fe [done]'), true);
+  assert.equal(isDone('Note:\n\n@coordinator `[done]`'), false);
+  assert.equal(stripDonePrefix('[done] finished tests'), 'finished tests');
+  assert.equal(stripDonePrefix('**[done]** finished tests'), 'finished tests');
+  assert.equal(stripDonePrefix('@coordinator [done] finished tests'), '@coordinator finished tests');
+  assert.equal(stripDonePrefix('@all @verifier [done]: ready'), '@all @verifier ready');
+  assert.equal(stripDonePrefix('plain message [done] later'), 'plain message [done] later');
   assert.deepEqual(extractRefs('see #12 #2 #12 `#3` @#review'), [12, 2]);
 });
 test('visibility and unread filtering include public posts while respecting addresses', () => {
@@ -378,4 +406,336 @@ test('prototype property names are handled as ordinary roster and channel names'
   await board.addMember(id, { name: 'constructor', brief: 'work', channel: 'constructor', env });
   const post = await board.postMessage(id, { text: '@#constructor inspect', env });
   assert.deepEqual(post.recipients, ['constructor']);
+});
+
+test('paths default data root and concurrency slots root are unified', t => {
+  const { temp } = fixture(t);
+  assert.equal(getDataRoot({ HOME: temp }), path.join(temp, '.gemini', 'antigravity', 'plugin_data', 'better-agy-swarm'));
+  assert.equal(getDataRoot({ USERPROFILE: temp }), path.join(temp, '.gemini', 'antigravity', 'plugin_data', 'better-agy-swarm'));
+  assert.equal(getConcurrencyRoot({ BSWARM_DATA_DIR: path.join(temp, 'd') }), path.join(temp, 'd', 'slots'));
+});
+
+test('error-summary parses structured API errors, Claude permission denials, and redacts secrets', () => {
+  assert.deepEqual(summarizeError(null), { stopReason: 'completed', errorSummary: null });
+
+  const api403 = summarizeError(JSON.stringify({ name: 'APIError', data: { message: 'Forbidden model access', statusCode: 403 } }), { permissionDenied: true });
+  assert.deepEqual(api403, { stopReason: 'api_error', errorSummary: 'HTTP 403: Forbidden model access' });
+
+  const subEnded = summarizeError(JSON.stringify({ name: 'APIError', data: { message: 'Your subscription for this plan has ended', statusCode: 403 } }), { permissionDenied: true });
+  assert.deepEqual(subEnded, { stopReason: 'quota_exhausted', errorSummary: 'HTTP 403: Your subscription for this plan has ended' });
+
+  const claude402 = summarizeError('API Error: 402 Insufficient Balance', { code: 1 });
+  assert.deepEqual(claude402, { stopReason: 'quota_exhausted', errorSummary: 'API Error: 402 Insufficient Balance' });
+
+  const api429 = summarizeError(JSON.stringify({ name: 'APIError', data: { message: 'Rate limit exceeded', statusCode: 429 } }));
+  assert.deepEqual(api429, { stopReason: 'quota_exhausted', errorSummary: 'HTTP 429: Rate limit exceeded' });
+
+  const denialsPayload = [
+    { tool_name: 'PowerShell', tool_use_id: 'u1' },
+    { tool_name: 'PowerShell', tool_use_id: 'u2' },
+    { tool_name: 'Bash', tool_use_id: 'u3' },
+  ];
+  assert.deepEqual(summarizeError(JSON.stringify(denialsPayload), { permissionDenied: true }), {
+    stopReason: 'permission_blocked',
+    errorSummary: 'Permission denied: PowerShell (×2), Bash (×1)',
+  });
+  assert.deepEqual(summarizeError(denialsPayload, { permissionDenied: true, abortedLoop: true }), {
+    stopReason: 'aborted_loop',
+    errorSummary: 'Permission denied: PowerShell (×2), Bash (×1)',
+  });
+
+  assert.equal(summarizeError('Turn timed out after 1000ms', { timedOut: true }).stopReason, 'timeout');
+  assert.equal(summarizeError('RESOURCE_EXHAUSTED: quota exceeded').stopReason, 'quota_exhausted');
+  assert.equal(summarizeError('command failed', { code: 2 }).stopReason, 'exited_nonzero');
+  assert.equal(summarizeError('', { exitSignal: 'SIGTERM' }).stopReason, 'killed');
+
+  const noisy = `Error line 1\nAuthorization: Bearer supersecretvalue1234567890\n${'x'.repeat(240)}`;
+  const redacted = summarizeError(noisy);
+  assert.ok(!redacted.errorSummary.includes('\n'));
+  assert.ok(!redacted.errorSummary.includes('supersecretvalue1234567890'));
+  assert.ok(redacted.errorSummary.includes('[REDACTED]'));
+  assert.ok(redacted.errorSummary.length <= 180);
+});
+
+test('board ghost-dir guard, member v0.4 fields, plan.json, and post channel/control', async t => {
+  const { id, env } = await swarm(t);
+  await assert.rejects(board.setTitle('nonexistent-swarm', { title: 'Oops', env }), /Unknown or corrupt swarm/);
+  await assert.rejects(board.postMessage('nonexistent-swarm', { text: 'hello', env }), /Unknown or corrupt swarm/);
+  await assert.rejects(board.writePlan('nonexistent-swarm', { plan: { goal: { title: 'X' } }, env }), /Unknown or corrupt swarm/);
+  assert.equal(existsSync(path.join(getSwarmsRoot(env), 'nonexistent-swarm')), false);
+
+  const initial = board.getSwarmState(id, { env });
+  assert.equal(initial.members.coordinator.role, 'coordinator');
+
+  const added = await board.addMember(id, { name: 'agy-1', engine: 'antigravity', capability: 'readonly', brief: 'Inspect code', env });
+  assert.equal(added.member.capability, 'readonly');
+  assert.equal(added.member.role, 'worker');
+  assert.equal(added.member.stopReason, null);
+  assert.equal(added.member.errorSummary, null);
+  assert.throws(() => board.addMember(id, { name: 'bad-cap', capability: 'sudo', brief: 'bad', env }), /Invalid capability/);
+
+  const donePost = await board.postMessage(id, { sender: 'agy-1', text: '@coordinator [done] Audited all files', env });
+  assert.equal(donePost.done, true);
+  assert.equal(donePost.channel, 'main');
+  assert.equal(board.getSwarmState(id, { env }).members['agy-1'].status, 'waiting');
+
+  await board.updateMember(id, { name: 'agy-1', patch: { capability: 'full', stopReason: 'api_error', errorSummary: 'HTTP 403: Denied' }, env });
+  const updated = board.getSwarmState(id, { env }).members['agy-1'];
+  assert.equal(updated.capability, 'full');
+  assert.equal(updated.stopReason, 'api_error');
+  assert.equal(updated.errorSummary, 'HTTP 403: Denied');
+  assert.throws(() => board.updateMember(id, { name: 'agy-1', patch: { stopReason: 'bogus' }, env }), /Invalid stopReason/);
+
+  assert.equal(board.readPlan(id, { env }), null);
+  const samplePlan = {
+    goal: { title: 'v0.4.0 Refactor', line: 'Unify board and runner' },
+    tasks: { 'agy-1': 'Audit core' },
+    threads: [{ id: 'core', title: 'Core', goal: 'Foundation', tasks: ['agy-1'] }],
+  };
+  await board.writePlan(id, { plan: samplePlan, env });
+  assert.deepEqual(board.readPlan(id, { env }), samplePlan);
+  assert.throws(() => board.writePlan(id, { plan: ['not-object'], env }), /JSON object/);
+  assert.throws(() => board.writePlan(id, { plan: { tasks: { a: 'x'.repeat(70000) } }, env }), /64KB/);
+
+  await board.createChannel(id, { name: 'review', env });
+  const chMsg = await board.postMessage(id, { sender: 'coordinator', text: 'Review notes', channel: 'review', control: { op: 'note' }, env });
+  assert.equal(chMsg.channel, 'review');
+  assert.deepEqual(chMsg.control, { op: 'note' });
+  assert.equal(board.readMessages(id, { channel: 'review', all: true, env }).length, 1);
+  assert.equal(board.readMessages(id, { channel: 'main', all: true, env }).every(m => (m.channel || 'main') === 'main'), true);
+});
+
+test('CLI supports --data-dir, --capability, and plan command', async t => {
+  const { temp, repo, env } = fixture(t, { git: true });
+  const overrideData = path.join(temp, 'override-data');
+  const decoyEnv = { ...env, BSWARM_DATA_DIR: path.join(temp, 'decoy-data') };
+
+  const created = cliRun(decoyEnv, ['init', '--data-dir', overrideData, '--swarm', 'cli-v4', '--title', 'V4 CLI'], repo);
+  assert.equal(created.swarmId, 'cli-v4');
+  assert.equal(existsSync(path.join(temp, 'decoy-data', 'swarms', 'cli-v4')), false);
+  assert.equal(existsSync(path.join(overrideData, 'swarms', 'cli-v4', 'members.json')), true);
+
+  const added = cliRun(decoyEnv, ['add', '--data-dir', overrideData, '--swarm', 'cli-v4', '--engine', 'codex', '--no-spawn', '--name', 'rev', '--capability', 'readonly', '--brief', 'Review changes'], repo);
+  assert.equal(added.member.capability, 'readonly');
+
+  const switched = cliRun(decoyEnv, ['switch', '--data-dir', overrideData, '--swarm', 'cli-v4', '--name', 'rev', '--capability', 'full'], repo);
+  assert.equal(switched.capability, 'full');
+
+  const planObj = { goal: { title: 'Goal', line: 'Line' }, tasks: { rev: 'Review' }, threads: [{ id: 't1', title: 'T1', tasks: ['rev'] }] };
+  cliRun(decoyEnv, ['plan', '--data-dir', overrideData, '--swarm', 'cli-v4', JSON.stringify(planObj)], repo);
+  assert.deepEqual(board.readPlan('cli-v4', { env: { ...decoyEnv, BSWARM_DATA_DIR: overrideData } }), planObj);
+
+  const planFile = path.join(temp, 'plan.json');
+  const planObj2 = { goal: { title: 'Goal 2', line: 'From file' }, tasks: { rev: 'Verify' }, threads: [] };
+  writeFileSync(planFile, JSON.stringify(planObj2));
+  cliRun(decoyEnv, ['plan', '--data-dir', overrideData, '--swarm', 'cli-v4', '--file', planFile], repo);
+  assert.deepEqual(board.readPlan('cli-v4', { env: { ...decoyEnv, BSWARM_DATA_DIR: overrideData } }), planObj2);
+});
+
+test('worker-mcp exposes only 3 scoped tools and ignores env BSWARM_DATA_DIR', async t => {
+  const { temp, id, env } = await swarm(t);
+  const realData = env.BSWARM_DATA_DIR;
+  const decoyData = path.join(temp, 'decoy-mcp-data');
+  await board.createChannel(id, { name: 'backend', env });
+  await board.addMember(id, { name: 'worker-1', engine: 'codex', brief: 'Build module', channel: 'backend', env });
+
+  assert.throws(() => parseWorkerMcpArgs(['--swarm', id, '--as', 'worker-1']), /--data-dir/);
+  assert.throws(() => parseWorkerMcpArgs(['--data-dir', realData, '--as', 'worker-1']), /--swarm/);
+  assert.throws(() => parseWorkerMcpArgs(['--data-dir', realData, '--swarm', id]), /--as/);
+
+  const decoyEnv = { ...env, BSWARM_DATA_DIR: decoyData, BSWARM_SWARM_ID: 'wrong', BSWARM_AGENT: 'coordinator' };
+  const handler = createWorkerMcpHandler({ dataDir: realData, swarmId: id, memberName: 'worker-1', env: decoyEnv });
+
+  const listRes = await handler({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  assert.deepEqual(listRes.result.tools.map(item => item.name), ['read_board', 'post_message', 'swarm_status']);
+
+  for (const forbidden of ['bswarm_init', 'bswarm_add', 'bswarm_kill', 'bswarm_close', 'bswarm_switch', 'bswarm_wait', 'add', 'kill']) {
+    const blocked = await handler({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: forbidden, arguments: {} } });
+    assert.equal(blocked.error.code, -32602);
+  }
+
+  const postRes = await handler({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'post_message', arguments: { text: '@coordinator [done] Built via MCP', channel: 'backend' } } });
+  assert.equal(postRes.result.structuredContent.sender, 'worker-1');
+  assert.equal(postRes.result.structuredContent.done, true);
+  assert.equal(postRes.result.structuredContent.channel, 'backend');
+  assert.equal(existsSync(decoyData), false);
+
+  const readRes = await handler({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'read_board', arguments: { channel: 'backend' } } });
+  assert.equal(readRes.result.structuredContent.messages.length, 1);
+  assert.equal(readRes.result.structuredContent.messages[0].sender, 'worker-1');
+
+  const statusRes = await handler({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'swarm_status', arguments: {} } });
+  const w1 = statusRes.result.structuredContent.members.find(m => m.name === 'worker-1');
+  assert.equal(w1.engine, 'codex');
+  assert.deepEqual(w1.channels, ['backend']);
+
+  // Real stdio process check ensuring --data-dir overrides env.BSWARM_DATA_DIR.
+  const child = spawn(process.execPath, [workerMcpScript, '--data-dir', realData, '--swarm', id, '--as', 'worker-1'], {
+    env: decoyEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+  child.stdin.end([
+    JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'initialize', params: {} }),
+    JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/list' }),
+    JSON.stringify({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'post_message', arguments: { text: 'stdio checkpoint' } } }),
+  ].join('\n') + '\n');
+  const [exitCode] = await new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', (...args) => resolve(args));
+  });
+  assert.equal(exitCode, 0, stderr);
+  assert.equal(stderr, '');
+  const responses = stdout.trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(responses.length, 3);
+  assert.equal(responses[0].result.serverInfo.version, '0.4.0');
+  assert.deepEqual(responses[1].result.tools.map(item => item.name), ['read_board', 'post_message', 'swarm_status']);
+  assert.equal(responses[2].result.structuredContent.text, 'stdio checkpoint');
+  assert.equal(existsSync(decoyData), false);
+});
+
+test('tri-state lifecycle separates review from done, reopens after done, protects cancelled, and guards turnId', async t => {
+  const { id, env } = await swarm(t);
+  const w1Add = await board.addMember(id, { name: 'w1', engine: 'codex', brief: 'Deliver API', env });
+  const w2Add = await board.addMember(id, { name: 'w2', engine: 'antigravity', brief: 'Deliver UI', env });
+  assert.equal(w1Add.member.taskState, 'queued');
+  assert.equal(w2Add.member.taskState, 'queued');
+  assert.equal(board.getSwarmState(id, { env }).members.coordinator.taskState, null);
+  assert.equal(board.readTaskEvents(id, { env }).filter(ev => ev.reason === 'add_member').length, 2);
+
+  // parsePostTaskSignal ignores code fences/inline backticks while parsing trailing/leading signals.
+  assert.equal(parsePostTaskSignal('```\n[done]\n```'), null);
+  assert.equal(parsePostTaskSignal('`@coordinator` `[blocked]`'), null);
+  assert.equal(parsePostTaskSignal('@coordinator [checkpoint] half way\n[done] finished'), 'review');
+  assert.equal(parsePostTaskSignal('@coordinator [blocked] need schema'), 'blocked');
+  assert.equal(inferPostTaskState({ sender: 'w1', text: '@coordinator [done]', taskState: 'blocked', done: false }), 'blocked');
+
+  // Worker post claiming done is normalized to review; coordinator explicit acceptance moves to done.
+  const workerSelfDone = await board.postMessage(id, { sender: 'w1', text: 'Shipped', taskState: 'done', env });
+  assert.equal(workerSelfDone.taskState, 'review');
+  assert.equal(workerSelfDone.done, true);
+  assert.equal(board.getSwarmState(id, { env }).members.w1.taskState, 'review');
+  await assert.rejects(board.postMessage(id, { sender: 'w1', text: 'Self accept', taskUpdates: { w1: 'done' }, env }), /Only coordinator/);
+  await assert.rejects(board.postMessage(id, { sender: 'w1', text: 'Self cancel', taskState: 'cancelled', env }), /Only coordinator/);
+
+  await board.updateTaskState(id, { name: 'w1', taskState: 'done', note: 'LGTM', env });
+  assert.equal(board.getSwarmState(id, { env }).members.w1.taskState, 'done');
+
+  // Native worker-mcp structured task_state + blocked_on + rework after done on both mention and non-terminal reply.
+  const handler = createWorkerMcpHandler({ dataDir: env.BSWARM_DATA_DIR, swarmId: id, memberName: 'w2', env });
+  const blkRes = await handler({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'post_message', arguments: { text: 'Need API spec', task_state: 'blocked', blocked_on: 'w1' } } });
+  assert.equal(blkRes.result.structuredContent.taskState, 'blocked');
+  assert.equal(blkRes.result.structuredContent.done, false);
+  assert.equal(board.getSwarmState(id, { env }).members.w2.taskState, 'blocked');
+  assert.equal(board.getSwarmState(id, { env }).members.w2.blockedOn, 'w1');
+  assert.equal(board.getSwarmState(id, { env }).members.w2.status, 'waiting');
+
+  const reopenMention = await board.postMessage(id, { sender: 'coordinator', text: '@w1 @w2 Rework edge cases', env });
+  assert.equal(reopenMention.taskUpdates.w1, 'active');
+  assert.equal(reopenMention.taskUpdates.w2, 'active');
+  assert.equal(board.getSwarmState(id, { env }).members.w1.taskState, 'active');
+  assert.equal(board.getSwarmState(id, { env }).members.w2.taskState, 'active');
+  assert.equal(board.getSwarmState(id, { env }).members.w2.blockedOn, null);
+
+  await board.updateTaskState(id, { name: 'w2', taskState: 'done', env });
+  await handler({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'post_message', arguments: { text: 'Follow-up patch started', task_state: 'active' } } });
+  assert.equal(board.getSwarmState(id, { env }).members.w2.taskState, 'active');
+
+  // Cancelling blocks implicit @mention and worker post reactivation (including explicit review/done/active).
+  const w3Add = await board.addMember(id, { name: 'w3', engine: 'codex', brief: 'Track 3', env });
+  assert.equal(w3Add.member.taskState, 'queued');
+  await board.updateMember(id, { name: 'w3', patch: { activeTurnId: 'turn-live' }, env });
+  await board.updateTaskState(id, { name: 'w3', taskState: 'cancelled', env });
+  assert.equal(board.getSwarmState(id, { env }).members.w3.activeTurnId, null);
+
+  const ignoredMention = await board.postMessage(id, { sender: 'coordinator', text: '@w3 hello again', env });
+  assert.equal(ignoredMention.taskUpdates?.w3, undefined);
+  assert.equal(board.getSwarmState(id, { env }).members.w3.taskState, 'cancelled');
+
+  for (const ts of ['review', 'done', 'active']) {
+    const latePost = await board.postMessage(id, { sender: 'w3', text: `@coordinator [done] late ${ts}`, taskState: ts, env });
+    assert.equal(latePost.done, false);
+    assert.equal(board.getSwarmState(id, { env }).members.w3.taskState, 'cancelled');
+  }
+
+  // expectedTurnId rejects stale writes; turn_start never overwrites cancelled.
+  await board.updateMember(id, { name: 'w3', patch: { status: 'error', taskState: 'failed' }, expectedTurnId: 'turn-live', env });
+  assert.equal(board.getSwarmState(id, { env }).members.w3.taskState, 'cancelled');
+  await board.updateMember(id, { name: 'w3', patch: { status: 'working', taskState: 'active', activeTurnId: 'stale-2' }, eventReason: 'turn_start', env });
+  assert.equal(board.getSwarmState(id, { env }).members.w3.taskState, 'cancelled');
+  assert.equal(board.getSwarmState(id, { env }).members.w3.status, 'waiting');
+
+  // kill preserves done/failed, sets cancelled on active/review; close preserves every member's taskState untouched.
+  await board.updateTaskState(id, { name: 'w1', taskState: 'done', env });
+  await board.killMember(id, { name: 'w1', env });
+  assert.equal(board.getSwarmState(id, { env }).members.w1.taskState, 'done');
+  assert.equal(board.getSwarmState(id, { env }).members.w1.status, 'killed');
+  assert.equal(resolveEffectiveTaskState(board.getSwarmState(id, { env }).members.w1), 'done');
+
+  await board.postMessage(id, { sender: 'w2', text: '@coordinator [done] ready for review', env });
+  await board.closeSwarm(id, { env });
+  assert.equal(board.getSwarmState(id, { env }).closed, true);
+  assert.equal(board.getSwarmState(id, { env }).members.w2.taskState, 'review');
+  assert.equal(board.getSwarmState(id, { env }).members.w3.taskState, 'cancelled');
+});
+
+test('#17 enforces L1 turnId lock, worker-mcp turnId passthrough, metadata taskUpdates, and resolveEffectiveTaskState isolation', async t => {
+  const { id, env } = await swarm(t);
+  await board.addMember(id, { name: 'w1', engine: 'codex', brief: 'API', env });
+  await board.addMember(id, { name: 'w2', engine: 'antigravity', brief: 'UI', env });
+
+  // Cancel then immediately reopen with a new activeTurnId: stale old-turn posts are rejected in lock.
+  await board.updateMember(id, { name: 'w1', patch: { taskState: 'active', activeTurnId: 'old-turn' }, env });
+  await board.updateTaskState(id, { name: 'w1', taskState: 'cancelled', env });
+  await board.updateMember(id, { name: 'w1', patch: { taskState: 'active', activeTurnId: 'new-turn' }, env });
+
+  const beforeStale = board.readMessages(id, { env }).length;
+  await assert.rejects(
+    board.postMessage(id, { sender: 'w1', text: '@coordinator [done] stale', turnId: 'old-turn', env }),
+    /Stale turnId/,
+  );
+  assert.equal(board.readMessages(id, { env }).length, beforeStale);
+  assert.equal(board.getSwarmState(id, { env }).members.w1.taskState, 'active');
+
+  assert.equal(
+    parseWorkerMcpArgs(['--data-dir', env.BSWARM_DATA_DIR, '--swarm', id, '--as', 'w1', '--turn-id', 'new-turn']).turnId,
+    'new-turn',
+  );
+  const staleMcp = createWorkerMcpHandler({ dataDir: env.BSWARM_DATA_DIR, swarmId: id, memberName: 'w1', turnId: 'old-turn', env });
+  const staleMcpRes = await staleMcp({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'post_message', arguments: { text: 'late mcp', task_state: 'review' } } });
+  assert.equal(staleMcpRes.result.isError, true);
+  assert.match(staleMcpRes.result.content[0].text, /Stale turnId/);
+
+  const staleEnvMcp = createWorkerMcpHandler({ dataDir: env.BSWARM_DATA_DIR, swarmId: id, memberName: 'w1', env: { ...env, BSWARM_TURN_ID: 'old-turn' } });
+  const staleEnvRes = await staleEnvMcp({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'post_message', arguments: { text: 'late env mcp', task_state: 'review' } } });
+  assert.equal(staleEnvRes.result.isError, true);
+
+  const liveMcp = createWorkerMcpHandler({ dataDir: env.BSWARM_DATA_DIR, swarmId: id, memberName: 'w1', turnId: 'new-turn', env });
+  const liveMcpRes = await liveMcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'post_message', arguments: { text: 'fresh review', task_state: 'review' } } });
+  assert.equal(liveMcpRes.result.isError, undefined);
+  assert.equal(liveMcpRes.result.structuredContent.turnId, 'new-turn');
+  assert.equal(board.getSwarmState(id, { env }).members.w1.taskState, 'review');
+
+  // resolveEffectiveTaskState preserves valid stored taskState even when process rawStatus is error.
+  for (const stored of ['review', 'blocked', 'active']) {
+    assert.equal(resolveEffectiveTaskState({ name: 'w1', role: 'worker', status: 'error', taskState: stored }, { rawStatus: 'error' }), stored);
+  }
+  assert.equal(resolveEffectiveTaskState({ name: 'legacy', role: 'worker', status: 'error' }, { rawStatus: 'error' }), 'failed');
+
+  // Object-form taskUpdates preserves blockedOn/note, and same-state metadata update records task-events.jsonl.
+  const depPost = await board.postMessage(id, {
+    sender: 'coordinator',
+    text: '@w1 track dependency',
+    taskUpdates: { w1: { state: 'blocked', blockedOn: 'w2', note: 'need api' } },
+    env,
+  });
+  assert.deepEqual(depPost.taskUpdates.w1, { state: 'blocked', blockedOn: 'w2', note: 'need api' });
+
+  await board.updateTaskState(id, { name: 'w1', taskState: 'blocked', blockedOn: 'coordinator', note: 'need coord', env });
+  const events = board.readTaskEvents(id, { env }).filter(ev => ev.member === 'w1' && ev.reason === 'task_update');
+  assert.ok(events.some(ev => ev.from === 'blocked' && ev.to === 'blocked' && ev.blockedOn === 'coordinator' && ev.note === 'need coord'));
 });

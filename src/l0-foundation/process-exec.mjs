@@ -5,6 +5,7 @@ import path from 'node:path';
 const win32 = process.platform === 'win32';
 const defaultPathext = ['.com', '.exe', '.bat', '.cmd'];
 const unsafeCmdChars = /[\r\n"&|<>^%!]/;
+const unsafeBatchArgChars = /[\r\n"&|<>^%!();=]/;
 
 function envValue(env, name) {
   if (!env) return undefined;
@@ -141,7 +142,7 @@ function unwrapWindowsShim(file, env, depth = 0) {
 
 function quoteSafeCmdArg(value) {
   const str = String(value);
-  if (unsafeCmdChars.test(str)) {
+  if (unsafeBatchArgChars.test(str) || /\\+$/.test(str)) {
     throw new Error('Refusing to pass unsafe shell metacharacters to non-unwrappable Windows batch file');
   }
   return /[\s\t]/.test(str) || str === '' ? `"${str}"` : str;

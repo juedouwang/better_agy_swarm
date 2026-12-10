@@ -1,1 +1,2 @@
-export { extractMentions, isDone, extractRefs, resolveRecipients, isMessageVisibleTo, unreadMessagesFor } from '../l0-foundation/board-routing.mjs';
+export { extractMentions, isDone, stripDonePrefix, extractRefs, resolveRecipients, isMessageVisibleTo, unreadMessagesFor } from '../l0-foundation/board-routing.mjs';
+

@@ -1,13 +1,99 @@
-import { shellQuote } from './common.mjs';
+import { takeover, recordStep, recordError, recordPermissionDenial, resetPermissionStreak, jsonEvent } from './common.mjs';
 
-function psQuote(value) { return `'${String(value).replaceAll("'", "''")}'`; }
-function isWindowsPath(value) { return typeof value === 'string' && (/^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\')); }
+export const NATIVE_ANTIGRAVITY_MODELS = new Set(['inherit', 'pro', 'flash', 'flash_lite']);
+const AGY_EFFORTS = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
 
-export function buildNativeWorkerPrompt({ swarmId, name, brief, briefSeq, workspace, mode, branch, channels = [], bswarmBin = 'bswarm' }) {
-  const usePs = isWindowsPath(workspace) || isWindowsPath(bswarmBin);
-  const cli = usePs
-    ? `node ${psQuote(bswarmBin)} --swarm ${psQuote(swarmId)} --as ${psQuote(name)}`
-    : `${shellQuote(bswarmBin)} --swarm ${shellQuote(swarmId)} --as ${shellQuote(name)}`;
-  const quoteArg = usePs ? psQuote : shellQuote;
-  return `You are ${name} in swarm ${swarmId}. Work in ${workspace} (${mode || 'inherit'}${branch ? `, branch ${branch}` : ''}).\nBrief #${briefSeq}: ${brief}\nChannels: ${channels.join(', ') || 'none'}.\nRun ${cli} join --name ${quoteArg(name)} --conversation <your-conversation-id>.\nRun ${cli} read --since 0.\nPost progress and your final [done] reply using ${cli} post <message>.\nAfter replying, run ${cli} wait --since <last-read-seq> in the background and read new messages when it completes.`;
+function hasFlag(args, ...flags) {
+  return args.some(arg => flags.some(flag => arg === flag || arg.startsWith(flag + '=')));
+}
+
+export function isNativeAntigravityMember(member) {
+  if (!member || member.name === 'coordinator' || member.role === 'coordinator') return true;
+  if ((member.engine || 'antigravity') !== 'antigravity') return false;
+  return !member.model || NATIVE_ANTIGRAVITY_MODELS.has(member.model);
+}
+
+export function buildNativeWorkerPrompt({ swarmId, name, brief, briefSeq, workspace, mode, branch, channels = [], capability = 'workspace' }) {
+  return [
+    `You are ${name} in swarm ${swarmId}. Work in ${workspace} (${mode || 'inherit'}${branch ? `, branch ${branch}` : ''}; capability: ${capability}).`,
+    `Brief #${briefSeq}: ${brief}`,
+    `Channels: ${channels.join(', ') || 'none'}.`,
+    `Coordinate strictly through the better-agy-swarm_bswarm MCP tools — do NOT run \`node bswarm\` or \`bswarm\` in the shell:`,
+    `1. Call \`bswarm_join\` with \`{ swarm_id: "${swarmId}", name: "${name}", conversation_id: "<your-conversation-id>" }\`.`,
+    `2. Call \`bswarm_read\` with \`{ swarm_id: "${swarmId}", since_seq: 0 }\` to review board context.`,
+    `3. Call \`bswarm_post\` with \`{ swarm_id: "${swarmId}", sender: "${name}", text: "..." }\` for checkpoints, blockers (\`task_state: "blocked"\`), or handoffs (\`task_state: "review"\`).`,
+    `4. Start your final completion post with \`@coordinator [done] <summary>\` (or the requested @recipient).`,
+  ].join('\n');
+}
+
+export function buildTurnCommand({
+  prompt,
+  cwd,
+  sessionId,
+  model,
+  reasoningEffort,
+  capability = 'workspace',
+  extraArgs = [],
+  bin = 'agy',
+} = {}) {
+  const args = ['--output-format', 'stream-json'];
+  if (sessionId) args.push('--conversation', sessionId);
+  if (model && !NATIVE_ANTIGRAVITY_MODELS.has(model) && !hasFlag(extraArgs, '--model')) {
+    args.push('--model', model);
+  }
+  if (reasoningEffort && AGY_EFFORTS.has(reasoningEffort) && !hasFlag(extraArgs, '--effort')) {
+    args.push('--effort', reasoningEffort);
+  }
+  if (!hasFlag(extraArgs, '--mode', '--sandbox', '--dangerously-skip-permissions')) {
+    if (capability === 'readonly') args.push('--sandbox');
+    else if (capability === 'full') args.push('--dangerously-skip-permissions');
+    else args.push('--mode', 'accept-edits');
+  }
+  args.push(...extraArgs, '-p', prompt);
+  return { bin: bin || 'agy', args, cwd, prompt, promptMode: 'arg' };
+}
+
+export function parseStreamLine(line, state) {
+  const event = jsonEvent(line);
+  if (!event) return null;
+  const convId = event.conversation_id || event.step_update?.conversation_id || event.result?.conversation_id;
+  if (typeof convId === 'string' && convId) state.sessionId = convId;
+  if (event.event === 'step_update' && event.step_update && typeof event.step_update === 'object') {
+    const step = event.step_update;
+    recordStep(state, step);
+    if (step.step_type === 'agent_response' && typeof step.text_delta === 'string') {
+      state._textBuf = (state._textBuf || '') + step.text_delta;
+      state.finalText = state._textBuf.trim();
+    }
+    if (step.usage && typeof step.usage === 'object') state.usage = step.usage;
+    if (step.error) {
+      const msg = typeof step.error === 'string' ? step.error : JSON.stringify(step.error);
+      recordError(state, msg);
+      if (/permission|denied|approval|not allowed/i.test(msg)) recordPermissionDenial(state, step.error);
+    } else if (step.state === 'DONE' && step.step_type && step.step_type !== 'user_input' && step.step_type !== 'system_message') {
+      resetPermissionStreak(state);
+    }
+  }
+  if (event.event === 'result' && event.result && typeof event.result === 'object') {
+    const res = event.result;
+    if (res.usage && typeof res.usage === 'object') state.usage = res.usage;
+    const status = String(res.status || '').toUpperCase();
+    if (!status || status === 'SUCCESS' || status === 'OK') {
+      state.error = null;
+      if (typeof res.response === 'string' && res.response.trim()) state.finalText = res.response.trim();
+    } else {
+      state.turnFailed = true;
+      recordError(state, res.error || res.message || res.response || `Antigravity CLI turn failed (${res.status})`);
+    }
+  }
+  if (event.event === 'error') {
+    state.turnFailed = true;
+    recordError(state, event.error || event.message || 'Antigravity CLI error');
+  }
+  state.lastActivity = new Date().toISOString();
+  return event;
+}
+
+export function buildTakeoverCommand({ cwd, sessionId, bin = 'agy' }) {
+  return takeover(cwd, bin || 'agy', sessionId ? ['--conversation', sessionId] : []);
 }

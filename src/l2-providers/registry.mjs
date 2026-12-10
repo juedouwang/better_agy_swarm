@@ -4,14 +4,16 @@ import { readFileSync } from 'node:fs';
 import { readJsonSafe, writeJsonAtomic, withDirLock } from '../l0-foundation/fs-atomic.mjs';
 import { isSafeId } from '../l0-foundation/paths.mjs';
 import { resolveExecutable } from '../l0-foundation/process-exec.mjs';
-import { discoverVariants } from './discover.mjs';
+import { discoverVariants, discoverModelCatalog } from './discover.mjs';
 import * as claude from './adapters/claude.mjs';
 import * as codex from './adapters/codex.mjs';
 import * as antigravity from './adapters/antigravity.mjs';
 import { createAdapter } from './adapters/generic.mjs';
 
+const CAPABILITIES = ['readonly', 'workspace', 'full'];
+
 const defaults = {
-  antigravity: { id: 'antigravity', native: true },
+  antigravity: { id: 'antigravity', native: true, bin: 'agy' },
   claude: { id: 'claude', bin: 'claude', adapter: 'claude' },
   codex: { id: 'codex', bin: 'codex', adapter: 'codex' },
   dsh: {
@@ -32,7 +34,6 @@ const defaults = {
   },
 };
 
-
 const visuals = {
   codex: { creature: 'bee', color: '#f4f1e8', highlight: '#bfcce1', badge: 'CX' },
   claude: { creature: 'bee', color: '#d58363', highlight: '#ffc88f', badge: 'CL' },
@@ -42,7 +43,7 @@ const visuals = {
   pi: { creature: 'bee', color: '#b2cf86', highlight: '#e0f4bf', badge: 'PI' },
 };
 const providerFields = ['id', 'bin', 'adapter', 'enabled', 'model', 'args', 'resumeArgs', 'turnTemplate', 'modelArgs', 'promptMode', 'outputFormat', 'sessionIdField', 'sessionIdRegex', 'takeoverTemplate', 'visual', 'variants'];
-const variantFields = ['id', 'label', 'model', 'profile', 'reasoningEffort', 'extraArgs', 'accent', 'enabled'];
+const variantFields = ['id', 'label', 'model', 'profile', 'reasoningEffort', 'capability', 'extraArgs', 'accent', 'enabled'];
 const pick = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 const safeId = value => isSafeId(value) && !['constructor', 'prototype', '__proto__'].includes(value);
 const accents = ['#9bb9ed', '#f4ba8d', '#b5a0ef', '#7acbd1', '#ddb4d8'];
@@ -73,6 +74,7 @@ function validateVariant(value) {
   if (!safeId(value.id)) throw new Error('Invalid variant ID');
   for (const key of ['label', 'model', 'profile']) if (value[key] != null && (typeof value[key] !== 'string' || value[key].length > 160 || /[\0\r\n]/.test(value[key]))) throw new Error('Invalid ' + key);
   if (value.reasoningEffort != null && !['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(value.reasoningEffort)) throw new Error('Invalid reasoning effort');
+  if (value.capability != null && !CAPABILITIES.includes(value.capability)) throw new Error('Invalid capability');
   if (value.accent !== undefined && !/^#[a-fA-F0-9]{6}$/.test(value.accent)) throw new Error('Invalid accent color');
   if (value.enabled !== undefined && typeof value.enabled !== 'boolean') throw new Error('Invalid enabled flag');
   if (value.extraArgs !== undefined) validateArgs(value.extraArgs, 'extraArgs');
@@ -147,6 +149,19 @@ export async function deleteVariant(engine, id, options = {}) {
   });
 }
 
+export async function setProviderEnabled(engine, enabled, options = {}) {
+  if (!safeId(engine)) throw new Error('Invalid engine ID');
+  if (typeof enabled !== 'boolean') throw new Error('Invalid enabled flag');
+  return withDirLock(providerConfigPath(options) + '.lock', () => {
+    getProvider(engine, { ...options, includeDisabled: true });
+    const config = readConfig(options);
+    const entry = config.providers[engine] || {};
+    config.providers[engine] = { ...entry, enabled };
+    saveProviderConfig(config, options);
+    return { engine, enabled };
+  });
+}
+
 export async function upsertCustomProvider(provider, options = {}) {
   validateProvider(provider?.id, provider);
   if (Object.hasOwn(defaults, provider.id)) throw new Error('Use variants to configure a built-in engine');
@@ -198,6 +213,56 @@ export function providerSummary(options = {}) {
     enabled: provider.enabled !== false, visual: provider.visual, variants: provider.variants }));
 }
 
+export function providerModelCatalog({ repoRoot, env = process.env, refresh = false, engine } = {}) {
+  const providers = detectProviders({ repoRoot, env, includeUnavailable: true })
+    .filter(provider => !engine || provider.id === engine);
+  const discovered = discoverModelCatalog({ env, refresh, engine });
+  const result = {};
+  for (const provider of providers) {
+    const base = discovered[provider.id] || { models: [], profiles: [], capabilities: [...CAPABILITIES] };
+    const models = [...(base.models || [])];
+    const seenModels = new Set(models.map(item => item.id));
+    const profiles = [...(base.profiles || [])];
+    const seenProfiles = new Set(profiles.map(item => item.id));
+    const addModel = (id, description, effort = null) => {
+      if (!id || typeof id !== 'string' || seenModels.has(id)) return;
+      seenModels.add(id);
+      models.push({
+        id,
+        label: id,
+        description,
+        defaultEffort: effort,
+        supportedEfforts: effort ? [effort] : [],
+        group: 'Custom',
+      });
+    };
+    if (provider.model) addModel(provider.model, 'Configured provider default model');
+    for (const variant of provider.variants || []) {
+      if (variant.model) addModel(variant.model, `From variant ${variant.label || variant.id}`, variant.reasoningEffort || null);
+      if (variant.profile && !seenProfiles.has(variant.profile)) {
+        seenProfiles.add(variant.profile);
+        profiles.push({
+          id: variant.profile,
+          label: variant.profile,
+          model: variant.model || null,
+          reasoningEffort: variant.reasoningEffort || null,
+        });
+      }
+    }
+    result[provider.id] = {
+      id: provider.id,
+      native: !!provider.native,
+      available: provider.available,
+      enabled: provider.enabled !== false,
+      visual: provider.visual,
+      models,
+      profiles,
+      capabilities: [...(base.capabilities || CAPABILITIES)],
+    };
+  }
+  return result;
+}
+
 export function getProvider(id, options = {}) {
   const providers = catalog(options);
   if (!Object.hasOwn(providers, id) || (!options.includeDisabled && providers[id].enabled === false)) throw new Error('Unknown or disabled provider: ' + id);
@@ -205,7 +270,9 @@ export function getProvider(id, options = {}) {
 }
 
 export function resolveEngineAndVariant(spec, options = {}) {
-  const request = typeof spec === 'string' ? { engine: spec, ...pick(options, ['variant', 'model', 'profile', 'extraArgs']) } : spec;
+  const request = typeof spec === 'string'
+    ? { engine: spec, ...pick(options, ['variant', 'model', 'profile', 'reasoningEffort', 'capability', 'extraArgs']) }
+    : spec;
   const providers = catalog(options);
   const requestedEngine = request.engine || Object.values(providers).find(item => item.variants.some(variant => variant.id === request.variant))?.id || 'antigravity';
   let provider = Object.hasOwn(providers, requestedEngine) ? providers[requestedEngine] : Object.values(providers).find(item => item.variants.some(variant => variant.id === requestedEngine));
@@ -213,10 +280,19 @@ export function resolveEngineAndVariant(spec, options = {}) {
   const id = request.variant || (provider.id === requestedEngine ? provider.variants[0].id : requestedEngine);
   const variant = provider.variants.find(item => item.id === id);
   if (!variant || !variant.enabled) throw new Error('Unknown or disabled variant: ' + id);
+  if (request.capability != null && !CAPABILITIES.includes(request.capability)) throw new Error('Invalid capability');
   if (request.extraArgs !== undefined) validateArgs(request.extraArgs, 'extraArgs');
-  return { engine: provider.id, variant: variant.id, model: request.model !== undefined ? request.model || null : variant.model || null,
-    profile: request.profile !== undefined ? request.profile || null : variant.profile || null, reasoningEffort: variant.reasoningEffort || null,
-    extraArgs: [...variant.extraArgs, ...(request.extraArgs || [])], variantAccent: variant.accent, visual: { ...provider.visual, accent: variant.accent } };
+  return {
+    engine: provider.id,
+    variant: variant.id,
+    model: request.model !== undefined ? request.model || null : variant.model || null,
+    profile: request.profile !== undefined ? request.profile || null : variant.profile || null,
+    reasoningEffort: request.reasoningEffort !== undefined ? request.reasoningEffort || null : variant.reasoningEffort || null,
+    capability: request.capability || variant.capability || 'workspace',
+    extraArgs: [...variant.extraArgs, ...(request.extraArgs || [])],
+    variantAccent: variant.accent,
+    visual: { ...provider.visual, accent: variant.accent },
+  };
 }
 
 export function resolveAdapter(engine, options = {}) {

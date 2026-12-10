@@ -33,7 +33,140 @@ export function extractMentions(text) {
   }
   return { names: [...names], channels: [...channels] };
 }
-export function isDone(text) { return /^\s*\[done\](?:\s|$)/i.test(text); }
+export const PROCESS_STATUSES = Object.freeze(['working', 'waiting', 'error', 'killed']);
+export const TASK_STATES = Object.freeze(['queued', 'active', 'review', 'done', 'blocked', 'failed', 'cancelled']);
+export const WORKER_POST_TASK_STATES = Object.freeze(['active', 'review', 'blocked', 'failed']);
+export const TERMINAL_TURN_STATES = Object.freeze(['review', 'done', 'blocked', 'failed', 'cancelled']);
+
+const TASK_STATE_SET = new Set(TASK_STATES);
+const DONE_TAG_RE = /^\[(done)\]/i;
+const TASK_SIGNAL_RE = /^\[(done|review|blocked|failed|checkpoint)\]/i;
+const TASK_SIGNAL_MAP = Object.freeze({
+  done: 'review',
+  review: 'review',
+  blocked: 'blocked',
+  failed: 'failed',
+  checkpoint: 'active',
+});
+
+function matchWrapper(text, index) {
+  for (const token of ['**', '__', '*', '_']) {
+    if (text.startsWith(token, index)) return token;
+  }
+  return '';
+}
+
+function parseLeadingTagged(text, tagRe) {
+  const source = String(text ?? '');
+  let i = 0;
+  const len = source.length;
+  while (i < len && /\s/.test(source[i])) i++;
+  if (i >= len || source.startsWith('```', i) || source.startsWith('~~~', i) || source[i] === '`') return null;
+
+  let mentionsEnd = i;
+  while (i < len) {
+    const start = i;
+    const open = matchWrapper(source, i);
+    const afterOpen = i + open.length;
+    const mentionMatch = source.slice(afterOpen).match(/^@#?[a-z0-9][a-z0-9_-]{0,31}(?![\w-])/i);
+    if (!mentionMatch) break;
+    i = afterOpen + mentionMatch[0].length;
+    if (open && source.startsWith(open, i)) i += open.length;
+    mentionsEnd = i;
+    while (i < len && /[\s,:;–—-]/.test(source[i])) i++;
+    if (i === start) break;
+  }
+
+  if (i >= len || source.startsWith('```', i) || source.startsWith('~~~', i) || source[i] === '`') return null;
+  const openTag = matchWrapper(source, i);
+  const afterOpenTag = i + openTag.length;
+  const tagMatch = source.slice(afterOpenTag).match(tagRe);
+  if (!tagMatch) return null;
+  let tagEnd = afterOpenTag + tagMatch[0].length;
+  if (openTag && source.startsWith(openTag, tagEnd)) tagEnd += openTag.length;
+  if (tagEnd < len && /[\w\[]/.test(source[tagEnd])) return null;
+
+  let restStart = tagEnd;
+  while (restStart < len && /[\s,:;.–—\-：]/.test(source[restStart])) restStart++;
+  return {
+    tag: tagMatch[1].toLowerCase(),
+    prefix: source.slice(0, mentionsEnd).trim(),
+    rest: source.slice(restStart),
+  };
+}
+
+function parseLeadingDone(text) {
+  return parseLeadingTagged(text, DONE_TAG_RE);
+}
+
+function lastUnfencedNonEmptyLine(text) {
+  let fence = null;
+  let last = '';
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    const marker = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (fence) {
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length
+          && line.slice(marker[0].length).trim() === '') fence = null;
+      continue;
+    }
+    if (marker) { fence = marker[1]; continue; }
+    if (line.trim()) last = line;
+  }
+  return last;
+}
+
+export function isDone(text) {
+  if (parseLeadingDone(text) !== null) return true;
+  const lines = String(text ?? '').split(/\r?\n/);
+  if (lines.length < 2) return false;
+  const tail = lastUnfencedNonEmptyLine(text);
+  return Boolean(tail) && parseLeadingDone(tail) !== null;
+}
+
+export function parsePostTaskSignal(text) {
+  const leading = parseLeadingTagged(text, TASK_SIGNAL_RE);
+  const lines = String(text ?? '').split(/\r?\n/);
+  const tail = lines.length >= 2 ? lastUnfencedNonEmptyLine(text) : '';
+  const trailing = tail ? parseLeadingTagged(tail, TASK_SIGNAL_RE) : null;
+  const trailingState = trailing ? (TASK_SIGNAL_MAP[trailing.tag] || null) : null;
+  if (leading) {
+    const leadingState = TASK_SIGNAL_MAP[leading.tag] || null;
+    if (leadingState === 'active' && trailingState && trailingState !== 'active') return trailingState;
+    return leadingState;
+  }
+  return trailingState;
+}
+
+export function inferPostTaskState(message) {
+  if (!message || (message.control && typeof message.control === 'object')) return null;
+  if (typeof message.taskState === 'string' && TASK_STATE_SET.has(message.taskState)) return message.taskState;
+  const fromText = parsePostTaskSignal(message.text || '');
+  if (fromText) return fromText;
+  return message.done === true ? 'review' : null;
+}
+
+export function resolveEffectiveTaskState(member, { rawStatus, postedDoneAfterWake = false, hasPost = false } = {}) {
+  if (!member || member.name === 'coordinator' || (member.role && member.role !== 'worker')) return null;
+  const effStatus = rawStatus || member.status || 'waiting';
+  const stored = typeof member.taskState === 'string' && TASK_STATE_SET.has(member.taskState) ? member.taskState : null;
+  if (stored) {
+    if (stored === 'done' || stored === 'cancelled') return stored;
+    if (effStatus === 'killed') return stored === 'failed' ? 'failed' : 'cancelled';
+    if (member.status === 'working' && effStatus === 'waiting' && postedDoneAfterWake && stored === 'active') return 'review';
+    return stored;
+  }
+  if (effStatus === 'killed') return 'cancelled';
+  if (effStatus === 'error') return 'failed';
+  if (effStatus === 'working') return 'active';
+  if (postedDoneAfterWake) return 'review';
+  return hasPost ? 'active' : 'queued';
+}
+export function stripDonePrefix(text) {
+  const parsed = parseLeadingDone(text);
+  if (!parsed) return String(text ?? '');
+  if (parsed.prefix && parsed.rest) return `${parsed.prefix} ${parsed.rest}`;
+  return parsed.prefix || parsed.rest;
+}
 export function extractRefs(text) {
   return [...new Set([...prose(text).matchAll(/(?:^|[^\w@])#([1-9][0-9]*)\b/g)].map(match => Number(match[1])))];
 }

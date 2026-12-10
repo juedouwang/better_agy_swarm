@@ -1,183 +1,781 @@
-/* SPDX-License-Identifier: MIT — Better Swarm Worker Inspector panel. */
+/* Better Swarm — External Worker Inspector Drawer (native-matched, offline). */
 (() => {
-'use strict';
-const LBL = { command_execution: 'Run', file_change: 'Edit', mcp_tool_call: 'MCP', tool_result: 'Result', agent_message: 'Reply', text: 'Reply', reasoning: 'Think' };
-const clk = new Intl.DateTimeFormat(void 0, { hour: 'numeric', minute: '2-digit' });
-const hex = (v, fb = '') => (/^#[0-9a-f]{6}$/i.test(v || '') ? v : fb), pl = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
-const fTime = v => { const d = v && new Date(v); return d && !Number.isNaN(d.getTime()) ? clk.format(d) : ''; };
-const fDur = ms => (typeof ms === 'number' && ms >= 0 ? (ms < 1e3 ? `${Math.round(ms)}ms` : `${(ms / 1e3).toFixed(ms < 1e4 ? 1 : 0)}s`) : '');
-const fTok = n => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
-const norm = v => String(v || '').trim().replace(/^"(.*)"$/, '$1').replace(/^[ab]\//, '').replace(/\\/g, '/');
-const txt = v => (typeof v === 'string' ? v : Array.isArray(v) && v.some(p => typeof p?.text === 'string') ? v.map(p => p?.text || '').filter(Boolean).join('\n') : JSON.stringify(v, null, 2));
-const bodyOf = (i, t) => {
-  const j = a => a.filter(x => x != null && x !== '').map(txt).join('\n') || txt(i);
-  if (t === 'command_execution') return j([i.command || i.cmd, i.aggregated_output ?? i.output]);
-  if (t === 'file_change') return j([i.file || i.path, ...(i.changes || []).map(x => `${x.kind || 'edit'} ${x.path || ''}`)]);
-  if (t === 'mcp_tool_call') return j([i.tool || i.name, i.arguments ?? i.input]);
-  const u = t === 'tool_use' && typeof i.input === 'object' && i.input;
-  return txt((u && Object.keys(u).length <= 2 && (u.command || u.file_path || u.path || u.pattern)) || u || i.command || i.file || i.path || i.text || i.content || i.input || i.name || i);
-};
+  'use strict';
 
-function createInspector(c) {
-  const { $, esc, sprite, status, request: req, scoped, toast, getMember } = c;
-  const doc = document, nar = matchMedia('(max-width:899px)'), red = matchMedia('(prefers-reduced-motion:reduce)');
-  const [el, bg, clBtn, eSel, vSel, kSel, sForm, erEl, dEl, sEl, hEl, dForm, dTxt] = 'inspector inspector-backdrop inspector-close switch-engine switch-variant stream-kind switch-form inspector-error diff-content stream-content direct-history direct-form direct-text'.split(' ').map($);
-  const swBtn = sForm.querySelector('[type="submit"]'), cache = new WeakMap(), exp = new Set();
-  const put = c.setHTML || ((n, h) => { if (n && cache.get(n) !== h) { cache.set(n, h); n.innerHTML = h; } });
-  const on = (t, ev, fn) => (typeof t === 'string' ? $(t) : t).addEventListener(ev, fn);
-  const qa = (n, s) => [...n.querySelectorAll(s)], pM = t => `<p class="muted">${t}</p>`;
-  const cl = h => `<div class="cluster">${h}</div>`, ol = h => `<ol class="steps">${h}</ol>`;
-  const tag = (t, cls = '') => (t ? `<span class="tag${cls}">${esc(t)}</span>` : '');
-  const mm = (t, r, tg = 'span') => (t ? `<${tg} class="muted mono"${r ? ' style="margin-left:auto"' : ''}>${esc(t)}</${tg}>` : '');
-  const dot = col => (col ? `<span class="accent-dot" style="background:${col}"></span>` : '');
-  const tile = (visual, size, st) => `<span class="sprite-tile">${sprite(st ? { visual, status: st, size } : { visual, size })}</span>`;
-  const prev = doc.createElement('div'); prev.className = 'cluster'; prev.setAttribute('aria-live', 'polite');
-  const swAnchor = swBtn?.closest('.form-foot') || (swBtn?.parentNode === sForm ? swBtn : null);
-  swAnchor && swAnchor.parentNode === sForm ? sForm.insertBefore(prev, swAnchor) : sForm.append(prev);
+  const STEP_LABEL = {
+    command_execution: '命令',
+    file_change: '文件编辑',
+    mcp_tool_call: 'MCP',
+    tool_use: '工具',
+    tool_result: '结果',
+    agent_message: '回复',
+    text: '回复',
+    reasoning: '思考',
+  };
+  const STOP_REASON_META = {
+    permission_blocked: ['权限受阻', 'warn'],
+    quota_exhausted: ['额度耗尽', 'bad'],
+    aborted_loop: ['循环中止', 'bad'],
+    timeout: ['执行超时', 'warn'],
+    api_error: ['API 错误', 'bad'],
+    exited_nonzero: ['非零退出', 'bad'],
+    empty_reply: ['无输出退出', 'bad'],
+    killed: ['已终止', 'muted'],
+    error: ['运行错误', 'bad'],
+  };
+  const CAP_LABEL = { readonly: '只读', workspace: '工作区读写', full: '完全放行' };
+  const STATUS_META = {
+    working: ['工作中', 'info'],
+    active: ['工作中', 'info'],
+    waiting: ['等待中', 'ok'],
+    error: ['运行异常', 'bad'],
+    killed: ['已停用', 'muted'],
+  };
+  const TASK_META = {
+    queued: ['排队中', 'muted'],
+    active: ['进行中', 'info'],
+    review: ['待审查', 'warn'],
+    done: ['已完成', 'ok'],
+    blocked: ['已阻塞', 'warn'],
+    failed: ['已失败', 'bad'],
+    cancelled: ['已取消', 'muted'],
+  };
 
-  let name = '', tab = 'stream', detail = null, logged = false, opener, gen = 0, busy = false, dirty = false, provs = [], loadP = false;
-  const listP = () => { const s = window.BetterSwarmAgents?.getCachedProviders?.(); return s?.length ? s : provs; };
-  const provOf = id => listP().find(p => p.id === id);
-  const visOf = (eng, vId, ex) => { const p = provOf(eng), sp = p?.variants?.find(v => v.id === vId); return { ...(eng === 'dsh' ? { creature: 'whale' } : {}), ...p?.visual, ...ex, accent: hex(ex?.accent || sp?.accent, '#9bb9ed') }; };
-  const cur = () => { const s = getMember(name), r = detail?.member; return !s ? (r || null) : r ? { ...r, ...s, sessionId: r.sessionId ?? s.sessionId } : s; };
-  const ensureP = () => { if (!listP().length && !loadP) { loadP = true; void req('/api/providers').then(d => { provs = d.providers || []; if (name) render(); }).catch(() => {}).finally(() => { loadP = false; }); } };
-  const navFn = () => window.sidecar?.ui?.toggleConversation;
+  const clk = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+  const safeHex = (v, fb = '') => (/^#[0-9a-f]{6}$/i.test(String(v || '').trim()) ? String(v).trim() : fb);
+  const fmtTime = (v) => { const d = v && new Date(v); return d && !Number.isNaN(d.getTime()) ? clk.format(d) : ''; };
+  const fmtDur = (ms) => (typeof ms === 'number' && ms >= 0 ? (ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)}s`) : '');
+  const fmtTok = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
+  const normPath = (v) => String(v || '').trim().replace(/^"(.*)"$/, '$1').replace(/^[ab]\//, '').replace(/\\/g, '/');
 
-  function layout() {
-    const mod = Boolean(name) && nar.matches;
-    $('workspace').classList.toggle('inspecting', Boolean(name));
-    bg.hidden = !mod; $('main').inert = mod;
-    const hd = doc.querySelector('.shell-head'); if (hd) hd.inert = mod;
-    doc.body.classList.toggle('drawer-open', mod);
-    el.setAttribute('role', mod ? 'dialog' : 'complementary');
-    mod ? el.setAttribute('aria-modal', 'true') : el.removeAttribute('aria-modal');
-    if (mod && !el.contains(doc.activeElement)) clBtn.focus();
+  function textOf(v) {
+    if (v == null) return '';
+    if (typeof v === 'string') return v;
+    if (Array.isArray(v) && v.some((p) => typeof p?.text === 'string')) {
+      return v.map((p) => p?.text || '').filter(Boolean).join('\n');
+    }
+    try { return JSON.stringify(v, null, 2); } catch { return String(v); }
   }
 
-  function stepCard(badge, cls, meta, body, key, err) {
-    const s = String(body || ''), lg = s.length > 400, f = exp.has(key);
-    return `<li class="step-item${err ? ' error' : ''}"><div class="step-head">${tag(badge, cls)}${meta}</div><pre class="step-body">${esc(lg && !f ? `${s.slice(0, 380).trimEnd()}…` : s)}</pre>${lg ? `<button type="button" class="text-button" data-step-toggle="${esc(key)}">${f ? 'Show less' : `Show full (${s.length.toLocaleString()} chars)`}</button>` : ''}</li>`;
+  function stepPreview(info, type) {
+    if (type === 'command_execution') return String(info.command || info.cmd || '').split('\n')[0].slice(0, 80);
+    if (type === 'file_change') {
+      const f = info.file || info.path || info.changes?.[0]?.path || '';
+      return f ? `${f}${info.changes?.length > 1 ? ` (+${info.changes.length - 1})` : ''}` : '文件变更';
+    }
+    if (type === 'mcp_tool_call') return String(info.tool || info.name || 'MCP 工具');
+    if (type === 'tool_use') {
+      const inp = info.input && typeof info.input === 'object' ? info.input : null;
+      const hint = inp?.command || inp?.file_path || inp?.path || inp?.pattern || inp?.query || inp?.url || '';
+      return String(hint || info.name || '').split('\n')[0].slice(0, 80);
+    }
+    const raw = textOf(info.text ?? info.content ?? info.output ?? info.message ?? '');
+    return raw.replace(/\s+/g, ' ').trim().slice(0, 80);
   }
-  function rStream() {
-    if (!detail) return;
-    const k = kSel.value;
-    if (k !== 'steps' && !logged) return put(sEl, pM('Loading…'));
-    if (k === 'jsonl') { const l = detail.logs || []; return put(sEl, l.length ? `<pre class="code-block">${esc(l.map(x => JSON.stringify(x)).join('\n'))}</pre>` : pM('No logs yet.')); }
-    if (k === 'native') { const rows = detail.nativeTranscript || []; return put(sEl, rows.length ? ol(rows.map((r, i) => stepCard(r.role || r.type || 'Transcript', '', mm(fTime(r.timestamp || r.time), 1), txt(r.content ?? r.text ?? r.message ?? r), `n-${i}`)).join('')) : pM('No transcript yet.')); }
-    const steps = (detail.summary?.steps || []).slice(-80);
-    put(sEl, steps.length ? ol(steps.map((s, i) => {
-      const info = s?.item && typeof s.item === 'object' ? s.item : (s || {}), t = info.type || s?.type || 'step';
-      const code = info.exit_code ?? info.exitCode ?? s?.exit_code ?? s?.exitCode, dur = fDur(info.duration_ms ?? info.durationMs ?? s?.duration_ms ?? s?.durationMs);
-      const err = Boolean(info.is_error || /failed|error/.test(info.status || '') || (typeof code === 'number' && code > 0));
-      const ok = !err && (info.status === 'completed' || s?.event === 'item.completed' || code === 0), st = info.status || (s?.event === 'item.started' ? 'running' : '');
-      return stepCard(t === 'tool_use' ? (info.name || 'Tool') : (LBL[t] || t), err ? ' negative' : ok ? ' positive' : '', mm(st) + tag(typeof code === 'number' && `exit ${code}`, ` mono${code > 0 ? ' negative' : ''}`) + mm(dur, 1), bodyOf(info, t), `step-${i}`, err);
-    }).join('')) : pM('No tool steps yet.'));
+
+  function stepInputBody(info, type) {
+    if (type === 'command_execution') return textOf(info.command || info.cmd || '');
+    if (type === 'file_change') {
+      const lines = [info.file || info.path, ...(info.changes || []).map((x) => `${x.kind || 'edit'} ${x.path || ''}`)].filter(Boolean);
+      return lines.join('\n') || textOf(info);
+    }
+    if (type === 'mcp_tool_call') return textOf(info.arguments ?? info.input ?? info.tool ?? '');
+    if (type === 'tool_use') return textOf(info.input ?? info.arguments ?? '');
+    return textOf(info.text ?? info.content ?? info.message ?? info);
   }
-  function rDiff(diff) {
-    if (!diff || diff.error) return `<p class="notice error">${esc(diff?.error || 'Diff unavailable.')}</p>`;
-    const files = diff.changedFiles || []; if (!files.length && !diff.diff) return pM('Working tree clean.');
-    let adds = 0, dels = 0; const seen = new Set();
-    const lines = diff.diff ? diff.diff.split('\n').map(l => {
-      const gm = l.match(/^diff --git .+? "?b\/(.+?)"?$/), p3 = l.startsWith('+++ ');
-      const k = gm || p3 || /^(?:--- |index |new |del)/.test(l) ? 'file' : l.startsWith('@@') ? 'hunk' : l[0] === '+' ? 'add' : l[0] === '-' ? 'del' : '';
-      if (k === 'add') adds++; else if (k === 'del') dels++;
-      let anc = '';
-      if (gm || p3) { const p = norm(gm ? gm[1] : l.slice(4)); if (p && p !== '/dev/null' && !seen.has(p)) { seen.add(p); anc = p; } }
-      return `<div class="diff-line${k ? ` ${k}` : ''}"${anc ? ` data-diff-anchor="${esc(anc)}"` : ''}>${esc(l)}</div>`;
-    }).join('') : '';
-    return cl(`<span class="eyebrow">${pl(files.length, 'changed file')}</span>${tag(adds && `+${adds}`, ' positive mono')}${tag(dels && `-${dels}`, ' negative mono')}${tag(diff.truncated && 'Truncated')}`)
-      + (files.length ? `<ul class="changed-files">${files.map(f => `<li><button type="button" class="ghost-btn mono" data-diff-file="${esc(norm(f))}">${esc(f)}</button></li>`).join('')}</ul>` : '')
-      + (diff.truncated ? pM('Truncated — open worktree for full diff.') : '') + (lines ? `<div class="diff-view">${lines}</div>` : pM('No text diff.'));
+
+  function stepOutputBody(info, type) {
+    if (type === 'command_execution') return textOf(info.aggregated_output ?? info.output ?? '');
+    if (type === 'mcp_tool_call') return textOf(info.result ?? info.output ?? info.error ?? '');
+    if (type === 'tool_result') return textOf(info.content ?? info.output ?? info.text ?? info.result ?? '');
+    return '';
   }
-  function rDirect(m) {
-    const items = detail?.directMessages || [], agy = m.engine === 'antigravity';
-    if (!logged || !items.length) return put(hEl, agy ? '' : pM(logged ? 'Off-board private chat. Ctrl+Enter sends.' : 'Loading…'));
-    put(hEl, items.map(it => `<article class="direct-entry">${cl(`<strong>You → ${esc(name)}</strong>${mm(fTime(it.timestamp || it.time), 1)}`)}<p>${esc(it.request || '')}</p><strong>${esc(name)} → You</strong><p${it.error ? ' style="color:var(--sw-error)"' : ''}>${esc(it.reply || it.error || 'Waiting…')}</p></article>`).join(''));
+
+  // Pair matching tool_use + tool_result entries cleanly into unified collapsible cards.
+  function pairSteps(rawSteps) {
+    const cards = [];
+    const byUseId = new Map();
+    for (let i = 0; i < rawSteps.length; i++) {
+      const raw = rawSteps[i];
+      const info = raw?.item && typeof raw.item === 'object' ? raw.item : (raw || {});
+      const type = info.type || raw?.type || 'step';
+      const code = info.exit_code ?? info.exitCode ?? raw?.exit_code ?? raw?.exitCode;
+      const dur = info.duration_ms ?? info.durationMs ?? raw?.duration_ms ?? raw?.durationMs;
+      const isErr = Boolean(info.is_error || /failed|error/i.test(info.status || '') || (typeof code === 'number' && code > 0));
+      const isOk = !isErr && (info.status === 'completed' || raw?.event === 'item.completed' || code === 0);
+
+      if (type === 'tool_result') {
+        const useId = info.tool_use_id || raw?.tool_use_id || info.id || '';
+        const target = (useId && byUseId.get(useId)) ||
+          (cards.length && cards[cards.length - 1].type === 'tool_use' && !cards[cards.length - 1].hasResult ? cards[cards.length - 1] : null);
+        if (target) {
+          target.output = stepOutputBody(info, type);
+          target.hasResult = true;
+          if (isErr) { target.isErr = true; target.isOk = false; }
+          else if (!target.isErr) target.isOk = true;
+          if (target.dur == null && dur != null) target.dur = dur;
+          continue;
+        }
+      }
+
+      const card = {
+        key: `s-${info.id || raw?.id || i}-${type}`,
+        type,
+        badge: type === 'tool_use' ? (info.name || 'Tool') : (STEP_LABEL[type] || type),
+        preview: stepPreview(info, type),
+        input: stepInputBody(info, type),
+        output: stepOutputBody(info, type),
+        hasResult: type !== 'tool_use',
+        status: info.status || (raw?.event === 'item.started' ? 'running' : ''),
+        code: typeof code === 'number' ? code : null,
+        dur: typeof dur === 'number' ? dur : null,
+        isErr,
+        isOk,
+        isTool: type === 'tool_use' || type === 'command_execution' || type === 'file_change' || type === 'mcp_tool_call',
+      };
+      cards.push(card);
+      const id = info.id || info.tool_use_id || raw?.id;
+      if (type === 'tool_use' && id) byUseId.set(id, card);
+    }
+    return cards;
   }
-  function rPrev() {
-    const eng = eSel.value, vId = vSel.value; if (!eng) return put(prev, '');
-    const m = cur(), sp = provOf(eng)?.variants?.find(v => v.id === vId), vis = visOf(eng, vId);
-    const same = Boolean(m && m.engine === eng && (!vId || m.variant === vId));
-    const meta = [sp?.model && `model: ${sp.model}`, sp?.profile && `profile: ${sp.profile}`, sp?.reasoningEffort && `effort: ${sp.reasoningEffort}`].filter(Boolean).join(' · ') || (sp ? 'CLI default' : c.engineLabel(eng));
-    put(prev, `${tile(vis, 'sm')}<div>${cl(`${dot(hex(vis.accent, '#9bb9ed'))}<strong class="mono">${esc(vId || c.engineLabel(eng))}</strong>${tag(same && 'Current')}`)}${mm(meta, 0, 'small')}</div>`);
+
+  function beeTileHtml(name, engine, colorHex, size = 'md') {
+    const hive = window.SwarmHive;
+    const src = hive?.beeSrc && name ? hive.beeSrc(name) : (hive?.beeSrcForEngine ? hive.beeSrcForEngine(engine, colorHex) : '');
+    const bg = hive?.tileBgForEngine ? hive.tileBgForEngine(engine || name, colorHex) : 'background:var(--sw-fill)';
+    const [w, h] = size === 'sm' ? [22, 18] : [33, 27];
+    return `<span class="bs-bee-tile sz-${size}" style="${bg}" aria-hidden="true">${src ? `<img src="${src}" width="${w}" height="${h}" alt="">` : ''}</span>`;
   }
-  function updateChoices() {
-    const m = cur(); if (!m) return;
-    c.fillEngines(eSel, dirty ? eSel.value : m.engine, true); c.fillVariants(vSel, eSel.value, dirty ? vSel.value : m.variant);
-    if (swBtn) swBtn.disabled = !vSel.value; rPrev();
+
+  function createInspector(host) {
+    const { $, esc, request, query, scoped, toast, ask, copy, getMember, getSnap, engineLabel } = host;
+    const narrowMq = matchMedia('(max-width: 899px)');
+    const reduceMq = matchMedia('(prefers-reduced-motion: reduce)');
+
+    const el = $('bs-inspector');
+    const bg = $('bs-inspector-backdrop');
+    const closeBtn = $('bs-inspector-close');
+    const refreshBtn = $('bs-worker-refresh');
+    const titleEl = $('bs-inspector-title');
+    const memberEl = $('bs-inspector-member');
+    const errEl = $('bs-inspector-error');
+    const kindSel = $('bs-stream-kind');
+    const streamEl = $('bs-stream-content');
+    const diffEl = $('bs-diff-content');
+    const directForm = $('bs-direct-form');
+    const directTxt = $('bs-direct-text');
+    const directHist = $('bs-direct-history');
+    const switchForm = $('bs-switch-form');
+    const engSel = $('bs-switch-engine');
+    const varSel = $('bs-switch-variant');
+    const capSel = $('bs-switch-cap');
+    const resetChk = $('bs-reset-session');
+    const switchPrev = $('bs-switch-preview');
+    const switchBtn = switchForm?.querySelector('[type="submit"]');
+    const controlsWrap = $('bs-worker-controls');
+    const acceptBtn = $('bs-worker-accept');
+    const retryBtn = $('bs-worker-retry');
+    const nativeBtn = $('bs-worker-native');
+    const killBtn = $('bs-worker-kill');
+    const takeoverWrap = $('bs-takeover');
+    const takeoverShell = $('bs-takeover-shell');
+    const takeoverCmd = $('bs-takeover-command');
+    const takeoverCopy = $('bs-takeover-copy');
+
+    if (!el) return { open() {}, close() {}, refresh() {}, render() {}, updateChoices() {} };
+
+    const openCards = new Set();
+    const expandedBodies = new Set();
+    let workerName = '';
+    let activeTab = 'stream';
+    let detail = null;
+    let logsLoaded = false;
+    let opener = null;
+    let gen = 0;
+    let inFlight = false;
+    let dirtySwitch = false;
+
+    const providers = () => host.getProviders() || [];
+    const providerOf = (id) => providers().find((p) => p.id === id);
+    const currentMember = () => {
+      const snapM = getMember(workerName);
+      const detM = detail?.member;
+      if (!snapM) return detM || null;
+      return detM ? { ...detM, ...snapM, sessionId: detM.sessionId ?? snapM.sessionId, capability: snapM.capability || detM.capability } : snapM;
+    };
+
+    function syncLayout() {
+      const isOpen = Boolean(workerName);
+      const isModal = isOpen && narrowMq.matches;
+      $('bs-shell')?.classList.toggle('bs-inspecting', isOpen);
+      bg.classList.toggle('hidden', !isModal);
+      el.classList.toggle('hidden', !isOpen);
+      document.body.classList.toggle('bs-drawer-open', isModal);
+      const boardEl = $('board');
+      if (boardEl) boardEl.inert = isModal;
+      el.setAttribute('role', isModal ? 'dialog' : 'complementary');
+      if (isModal) el.setAttribute('aria-modal', 'true');
+      else el.removeAttribute('aria-modal');
+      if (isModal && !el.contains(document.activeElement)) closeBtn.focus();
+    }
+
+    function setTab(next) {
+      activeTab = next;
+      el.querySelectorAll('[data-inspect-tab]').forEach((btn) => {
+        const on = btn.dataset.inspectTab === next;
+        btn.classList.toggle('active', on);
+        btn.setAttribute('aria-selected', String(on));
+        btn.tabIndex = on ? 0 : -1;
+      });
+      el.querySelectorAll('[data-inspect-panel]').forEach((panel) => {
+        panel.classList.toggle('hidden', panel.dataset.inspectPanel !== next);
+      });
+      if (next === 'diff' && !detail?.diff) diffEl.innerHTML = '<p class="bs-muted">正在加载代码变更…</p>';
+      else if (detail) renderTabBody();
+      if (workerName) void refresh({ force: true });
+    }
+
+    function effectiveStatus(m) {
+      if (!m) return 'waiting';
+      if (m.rawStatus === 'error' || Boolean(m.failure) || detail?.member?.status === 'error') return 'error';
+      if (m.killed || m.rawStatus === 'killed' || m.status === 'killed') return 'killed';
+      return m.rawStatus || m.status || 'waiting';
+    }
+
+    function renderErrorNotice(m) {
+      const effSt = effectiveStatus(m);
+      const stopReason = m.stopReason && m.stopReason !== 'completed' && m.stopReason !== 'killed'
+        ? m.stopReason
+        : (effSt === 'error' ? 'error' : '');
+      const summary = m.errorSummary || m.failure?.text || (typeof m.error === 'string' && m.error.trim() ? m.error.split('\n')[0].slice(0, 180) : '');
+      const rawErrVal = detail?.summary?.rawError;
+      const rawErrStr = typeof rawErrVal === 'string' ? rawErrVal : (rawErrVal != null ? textOf(rawErrVal) : '');
+      const rawDetail = (rawErrStr || m.failure?.detail || (typeof m.error === 'string' ? m.error : '') || (typeof detail?.summary?.error === 'string' ? detail.summary.error : '') || '').trim();
+      const hasError = effSt === 'error' || Boolean(m.failure) || Boolean(summary) || Boolean(stopReason);
+
+      if (!hasError) {
+        errEl.classList.add('hidden');
+        errEl.innerHTML = '';
+        return;
+      }
+      const [badgeText, badgeCls] = STOP_REASON_META[stopReason] || ['运行异常', 'bad'];
+      const hasExtra = Boolean(rawDetail && rawDetail !== summary && rawDetail.length > 20);
+      errEl.classList.remove('hidden');
+      errEl.innerHTML = `<div class="bs-err-top">
+        <span class="bs-tag ${badgeCls}">${esc(badgeText)}</span>
+        <span class="bs-err-msg">${esc(summary || 'Worker 执行失败，请检查详情或尝试重试。')}</span>
+      </div>${hasExtra ? `<details class="bs-err-raw"><summary>查看原始错误详情</summary><pre class="bs-code-pre">${esc(rawDetail)}</pre></details>` : ''}`;
+    }
+
+    function bodyBlockHtml(label, content, key) {
+      const s = String(content || '').trim();
+      if (!s) return '';
+      const long = s.length > 480;
+      const full = expandedBodies.has(key);
+      const shown = long && !full ? `${s.slice(0, 440).trimEnd()}…` : s;
+      return `<div class="bs-step-sec">
+        ${label ? `<div class="bs-step-lbl">${esc(label)}</div>` : ''}
+        <pre class="bs-step-pre">${esc(shown)}</pre>
+        ${long ? `<button type="button" class="link-btn bs-step-more" data-body-toggle="${esc(key)}">${full ? '收起' : `展开全文 (${s.length.toLocaleString()} 字符)`}</button>` : ''}
+      </div>`;
+    }
+
+    function renderStream() {
+      if (!detail) return;
+      const kind = kindSel.value;
+      if (kind !== 'steps' && !logsLoaded) {
+        streamEl.innerHTML = '<p class="bs-muted">正在加载日志…</p>';
+        return;
+      }
+      if (kind === 'jsonl') {
+        const logs = detail.logs || [];
+        streamEl.innerHTML = logs.length
+          ? `<pre class="bs-code-pre">${esc(logs.map((x) => JSON.stringify(x)).join('\n'))}</pre>`
+          : '<p class="bs-muted">暂无原始 JSONL 日志。</p>';
+        return;
+      }
+      if (kind === 'native') {
+        const rows = detail.nativeTranscript || [];
+        streamEl.innerHTML = rows.length
+          ? `<div class="bs-steps">${rows.map((r, i) => {
+            const key = `nat-${i}`;
+            const body = textOf(r.content ?? r.text ?? r.message ?? r);
+            return `<article class="bs-step-card is-plain"><div class="bs-step-head"><span class="bs-tag">${esc(r.role || r.type || 'Transcript')}</span><span class="bs-muted mono">${esc(fmtTime(r.timestamp || r.time))}</span></div>${bodyBlockHtml('', body, key)}</article>`;
+          }).join('')}</div>`
+          : '<p class="bs-muted">暂无原生对话记录。</p>';
+        return;
+      }
+
+      const rawSteps = (detail.summary?.steps || []).slice(-100);
+      const cards = pairSteps(rawSteps);
+      if (!cards.length) {
+        streamEl.innerHTML = '<p class="bs-muted">尚无工具调用或执行步骤。</p>';
+        return;
+      }
+      streamEl.innerHTML = `<div class="bs-steps">${cards.map((card, idx) => {
+        const cls = card.isErr ? 'bad' : card.isOk ? 'ok' : (card.status === 'running' ? 'info' : '');
+        const exitPill = card.code !== null ? `<span class="bs-tag mono ${card.code > 0 ? 'bad' : 'ok'}">exit ${card.code}</span>` : '';
+        const durPill = card.dur !== null ? `<span class="bs-muted mono">${esc(fmtDur(card.dur))}</span>` : '';
+        const isOpen = openCards.has(card.key) || (idx === cards.length - 1 && card.isErr);
+        const bodyHtml = card.isTool
+          ? (bodyBlockHtml(card.type === 'command_execution' ? '命令' : '调用参数', card.input, `${card.key}-in`) +
+             bodyBlockHtml('执行结果', card.output, `${card.key}-out`))
+          : bodyBlockHtml('', card.input || card.output, `${card.key}-body`);
+        return `<details class="bs-step-card${card.isErr ? ' is-err' : ''}" data-card-key="${esc(card.key)}"${isOpen ? ' open' : ''}>
+          <summary class="bs-step-sum">
+            <span class="bs-tag ${cls}">${esc(card.badge)}</span>
+            <span class="bs-step-prev mono">${esc(card.preview || card.status || '…')}</span>
+            <span class="bs-step-meta">${exitPill}${durPill}</span>
+          </summary>
+          <div class="bs-step-body">${bodyHtml || '<p class="bs-muted">无详细内容</p>'}</div>
+        </details>`;
+      }).join('')}</div>`;
+    }
+
+    function renderDiff(diff) {
+      if (!diff || diff.error) {
+        return `<div class="bs-err-box">${esc(diff?.error || '无法读取代码变更（可能不在 Git 仓库内）。')}</div>`;
+      }
+      const files = diff.changedFiles || [];
+      if (!files.length && !diff.diff) return '<p class="bs-muted">当前工作区干净，暂无代码变更。</p>';
+
+      let adds = 0;
+      let dels = 0;
+      const seen = new Set();
+      const linesHtml = diff.diff ? diff.diff.split('\n').map((line) => {
+        const gm = line.match(/^diff --git .+? "?b\/(.+?)"?$/);
+        const p3 = line.startsWith('+++ ');
+        const kind = gm || p3 || /^(?:--- |index |new |del)/.test(line) ? 'file'
+          : line.startsWith('@@') ? 'hunk'
+            : line[0] === '+' ? 'add'
+              : line[0] === '-' ? 'del' : '';
+        if (kind === 'add') adds++;
+        else if (kind === 'del') dels++;
+        let anchor = '';
+        if (gm || p3) {
+          const p = normPath(gm ? gm[1] : line.slice(4));
+          if (p && p !== '/dev/null' && !seen.has(p)) { seen.add(p); anchor = p; }
+        }
+        return `<div class="bs-diff-line${kind ? ` ${kind}` : ''}"${anchor ? ` data-diff-anchor="${esc(anchor)}"` : ''}>${esc(line)}</div>`;
+      }).join('') : '';
+
+      return `<div class="bs-diff-head">
+        <span class="bs-muted">${files.length} 个变更文件</span>
+        ${adds ? `<span class="bs-tag ok mono">+${adds}</span>` : ''}
+        ${dels ? `<span class="bs-tag bad mono">-${dels}</span>` : ''}
+        ${diff.truncated ? '<span class="bs-tag warn">已截断</span>' : ''}
+      </div>
+      ${files.length ? `<div class="bs-file-chips">${files.map((f) => `<button type="button" class="bs-file-chip mono" data-diff-file="${esc(normPath(f))}">${esc(f)}</button>`).join('')}</div>` : ''}
+      ${diff.truncated ? '<p class="bs-muted">Diff 过长已截断，可在对应 Worktree 中查看完整变更。</p>' : ''}
+      ${linesHtml ? `<div class="bs-diff-view mono">${linesHtml}</div>` : '<p class="bs-muted">无文本 Diff（可能为二进制文件或仅状态变更）。</p>'}`;
+    }
+
+    function renderDirect(m) {
+      const items = detail?.directMessages || [];
+      if (!m.external) {
+        directHist.innerHTML = '<p class="bs-muted">原生 Antigravity 成员请直接打开其原生对话进行沟通。</p>';
+        return;
+      }
+      if (!logsLoaded) {
+        directHist.innerHTML = '<p class="bs-muted">正在加载私聊记录…</p>';
+        return;
+      }
+      if (!items.length) {
+        directHist.innerHTML = '<p class="bs-muted">暂无私聊记录。上方输入追问内容按 Ctrl+Enter 即可私聊该 Worker（不上公共 Board）。</p>';
+        return;
+      }
+      directHist.innerHTML = items.map((it) => `<article class="bs-direct-item">
+        <div class="bs-direct-meta"><strong>你 → @${esc(workerName)}</strong><span class="bs-muted mono">${esc(fmtTime(it.timestamp || it.time))}</span></div>
+        <p class="bs-direct-txt">${esc(it.request || '')}</p>
+        <div class="bs-direct-meta"><strong>@${esc(workerName)} → 你</strong></div>
+        <p class="bs-direct-txt${it.error ? ' is-err' : ''}">${esc(it.reply || it.error || '等待回复中…')}</p>
+      </article>`).join('');
+    }
+
+    function renderSwitchPreview() {
+      const eng = engSel.value;
+      const vid = varSel.value;
+      if (!eng) { switchPrev.innerHTML = ''; return; }
+      const m = currentMember();
+      const prov = providerOf(eng);
+      const vObj = prov?.variants?.find((v) => v.id === vid);
+      const same = Boolean(m && m.engine === eng && (!vid || m.variant === vid));
+      const meta = [
+        vObj?.model && `Model: ${vObj.model}`,
+        vObj?.profile && `Profile: ${vObj.profile}`,
+        vObj?.reasoningEffort && `Effort: ${vObj.reasoningEffort}`,
+        vObj?.capability && `权限: ${CAP_LABEL[vObj.capability] || vObj.capability}`,
+      ].filter(Boolean).join(' · ') || (vObj ? 'CLI 默认' : engineLabel(eng));
+      const ac = safeHex(vObj?.accent, '#6ba3f7');
+      switchPrev.innerHTML = `${beeTileHtml('', eng, prov?.visual?.color, 'sm')}
+        <div class="bs-swprev-info">
+          <div class="bs-swprev-top"><span class="bs-vdot" style="background:${ac}"></span><strong class="mono">${esc(vid || engineLabel(eng))}</strong>${same ? '<span class="bs-tag">当前</span>' : ''}</div>
+          <small class="bs-muted mono">${esc(meta)}</small>
+        </div>`;
+    }
+
+    function updateChoices() {
+      const m = currentMember();
+      if (!m) return;
+      const list = providers();
+      const selEng = dirtySwitch ? engSel.value : (m.engine || 'codex');
+      const health = host.getEngineHealth?.() || {};
+      const engOpts = list
+        .filter((p) => p.enabled || p.id === selEng)
+        .map((p) => {
+          const h = health[p.id];
+          const warn = h ? ` · ${h.label}` : '';
+          return {
+            value: p.id,
+            label: `${engineLabel(p.id)}${p.native ? ' (原生)' : p.available ? '' : ' (未安装 CLI)'}${warn}`,
+            disabled: !p.available || !p.enabled,
+          };
+        });
+      engSel.innerHTML = engOpts.length
+        ? engOpts.map((o) => `<option value="${esc(o.value)}"${o.disabled ? ' disabled' : ''}>${esc(o.label)}</option>`).join('')
+        : '<option value="">无可用引擎</option>';
+      engSel.value = engOpts.find((o) => o.value === selEng)?.value || engOpts.find((o) => !o.disabled)?.value || '';
+
+      const prov = providerOf(engSel.value);
+      const vs = (prov?.variants || []).filter((v) => v.enabled);
+      const selVar = dirtySwitch ? varSel.value : m.variant;
+      varSel.innerHTML = vs.length
+        ? vs.map((v) => `<option value="${esc(v.id)}">${esc(v.label ? `${v.id} · ${v.label}` : v.id)}</option>`).join('')
+        : '<option value="">无已启用品系</option>';
+      varSel.value = vs.find((v) => v.id === selVar)?.id || vs[0]?.id || '';
+
+      if (!dirtySwitch && capSel) capSel.value = '';
+      if (switchBtn) switchBtn.disabled = !prov || !prov.enabled || !prov.available || !varSel.value;
+      renderSwitchPreview();
+    }
+
+    function renderTabBody() {
+      const m = currentMember();
+      if (!m || !detail) return;
+      if (activeTab === 'stream') renderStream();
+      else if (activeTab === 'diff') diffEl.innerHTML = renderDiff(detail.diff);
+      else renderDirect(m);
+    }
+
+    function render() {
+      const m = currentMember();
+      if (!m) return;
+      titleEl.textContent = `@${m.name}`;
+      const rawSt = effectiveStatus(m);
+      const [stText, stCls] = STATUS_META[rawSt] || [rawSt, ''];
+      const taskSt = m.taskState || '';
+      const taskMeta = taskSt ? TASK_META[taskSt] : null;
+      const ac = safeHex(m.variantAccent || m.visual?.accent, '');
+      const cap = m.capability || 'workspace';
+      const steps = m.steps || m.stepCount || detail?.summary?.steps?.length || 0;
+      const turns = m.turnCount || detail?.member?.turnCount || 0;
+      const u = m.usage || detail?.summary?.usage;
+      const tok = Number(u?.input_tokens || 0) + Number(u?.output_tokens || 0);
+      const stats = [
+        m.branch || m.workspace_mode || m.mode || 'inherit',
+        turns ? `${turns} 轮` : '',
+        steps ? `${steps} 步` : '',
+        tok > 0 ? `${fmtTok(tok)} tok` : '',
+      ].filter(Boolean).join(' · ');
+
+      memberEl.innerHTML = `${beeTileHtml(m.name, m.engine, m.visual?.color, 'md')}
+        <div class="bs-ins-meta">
+          <div class="bs-ins-badges">
+            <span class="bs-tag ${stCls}">${esc(stText)}</span>
+            ${taskMeta ? `<span class="bs-tag ${taskMeta[1]}">${esc(taskMeta[0])}</span>` : ''}
+            <span class="bs-pill mono">${ac ? `<span class="bs-vdot" style="background:${ac}"></span>` : ''}${esc(m.variant || engineLabel(m.engine))}</span>
+            <span class="bs-pill bs-cap-${esc(cap)}">权限: ${esc(CAP_LABEL[cap] || cap)}</span>
+          </div>
+          <small class="bs-muted mono">${esc(stats)}</small>
+        </div>`;
+
+      renderErrorNotice(m);
+      updateChoices();
+
+      const snap = getSnap();
+      const alive = rawSt !== 'killed' && !m.killed && !snap?.closed;
+      const canAccept = alive && (taskSt === 'review' || taskSt === 'blocked');
+      const canNative = Boolean((m.conversation_id || m.conversationId) && host.canOpenConversation());
+      controlsWrap.classList.toggle('hidden', !alive && !canNative);
+      directForm.classList.toggle('hidden', !m.external || !alive);
+      switchForm.classList.toggle('hidden', !alive);
+      acceptBtn?.classList.toggle('hidden', !canAccept);
+      retryBtn.classList.toggle('hidden', !alive);
+      killBtn.classList.toggle('hidden', !alive);
+      nativeBtn.classList.toggle('hidden', !canNative);
+
+      if (!detail) return;
+      const cmd = detail.takeoverCommand || '';
+      takeoverWrap.classList.toggle('hidden', !cmd);
+      if (cmd) {
+        const shellKind = cmd.startsWith('Set-Location ') ? 'PowerShell' : 'POSIX Shell';
+        takeoverShell.textContent = `${shellKind} · ${m.workspace || ''}`;
+        takeoverCmd.textContent = cmd;
+      }
+      renderTabBody();
+    }
+
+    async function refresh({ force = false, changed = true } = {}) {
+      if (!workerName || document.hidden || (inFlight && !force)) return;
+      const m = currentMember();
+      const wantDiff = activeTab === 'diff';
+      if (!force && !changed) {
+        if (wantDiff && detail?.diff) return;
+        if (m && effectiveStatus(m) !== 'working' && detail) return;
+      }
+      const token = ++gen;
+      inFlight = true;
+      try {
+        const res = await request(query('/api/worker', scoped({
+          name: workerName,
+          include_diff: wantDiff ? '1' : '0',
+          log_limit: wantDiff ? '0' : '120',
+        })));
+        if (token !== gen) return;
+        if (wantDiff && logsLoaded && detail) {
+          res.logs = detail.logs;
+          res.directMessages = detail.directMessages;
+          res.nativeTranscript = detail.nativeTranscript;
+        } else if (!wantDiff) {
+          logsLoaded = true;
+          if (detail?.diff) res.diff = detail.diff;
+        }
+        const hadLoadErr = !errEl.classList.contains('hidden') && errEl.textContent.includes('加载失败');
+        if (JSON.stringify(detail) !== JSON.stringify(res) || hadLoadErr) {
+          detail = res;
+          render();
+        }
+      } catch (err) {
+        if (token === gen) {
+          errEl.classList.remove('hidden');
+          errEl.innerHTML = `<div class="bs-err-top"><span class="bs-tag bad">加载失败</span><span class="bs-err-msg">${esc(err.message)}</span></div>`;
+        }
+      } finally {
+        if (token === gen) inFlight = false;
+      }
+    }
+
+    function open(name, view = 'stream') {
+      if (!name || name === 'coordinator' || !getMember(name)) return;
+      if (!workerName || !el.contains(document.activeElement)) opener = document.activeElement;
+      if (workerName !== name) {
+        directForm.reset();
+        switchForm.reset();
+        openCards.clear();
+        expandedBodies.clear();
+        detail = null;
+        logsLoaded = false;
+        dirtySwitch = false;
+        diffEl.innerHTML = '';
+        streamEl.innerHTML = '<p class="bs-muted">正在加载执行流…</p>';
+        directHist.innerHTML = '';
+        takeoverWrap.classList.add('hidden');
+        const m = getMember(name);
+        kindSel.value = m && !m.external ? 'native' : 'steps';
+      }
+      workerName = name;
+      syncLayout();
+      setTab(view);
+      render();
+      closeBtn.focus({ preventScroll: true });
+    }
+
+    function close({ restoreFocus = true } = {}) {
+      if (!workerName) return;
+      gen++;
+      inFlight = false;
+      workerName = '';
+      detail = null;
+      logsLoaded = false;
+      syncLayout();
+      if (restoreFocus && opener?.isConnected) opener.focus({ preventScroll: true });
+    }
+
+    async function doAction(action, payload = {}) {
+      if (!workerName) return;
+      const res = await request('/api/worker/action', 'POST', scoped({ name: workerName, action, ...payload }));
+      await host.forcePoll();
+      await refresh({ force: true });
+      return res;
+    }
+
+    // Events
+    narrowMq.addEventListener('change', syncLayout);
+    bg.addEventListener('click', () => close());
+    closeBtn.addEventListener('click', () => close());
+    refreshBtn.addEventListener('click', () => void refresh({ force: true }));
+    kindSel.addEventListener('change', renderStream);
+    takeoverCopy.addEventListener('click', () => void copy(detail?.takeoverCommand || ''));
+
+    el.querySelectorAll('[data-inspect-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => setTab(btn.dataset.inspectTab));
+    });
+
+    streamEl.addEventListener('toggle', (ev) => {
+      const det = ev.target;
+      if (det?.matches?.('[data-card-key]')) {
+        const k = det.dataset.cardKey;
+        if (det.open) openCards.add(k); else openCards.delete(k);
+      }
+    }, true);
+
+    streamEl.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-body-toggle]');
+      if (!btn) return;
+      const k = btn.dataset.bodyToggle;
+      if (expandedBodies.has(k)) expandedBodies.delete(k); else expandedBodies.add(k);
+      renderStream();
+    });
+
+    diffEl.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-diff-file]');
+      if (!btn) return;
+      const target = btn.dataset.diffFile;
+      const anchors = [...diffEl.querySelectorAll('[data-diff-anchor]')];
+      const match = anchors.find((a) => a.dataset.diffAnchor === target) ||
+        anchors.find((a) => a.dataset.diffAnchor.endsWith(`/${target}`) || target.endsWith(`/${a.dataset.diffAnchor}`));
+      if (!match) return toast(`未找到 ${target} 的文本 Diff 片段`);
+      match.scrollIntoView({ block: 'start', behavior: reduceMq.matches ? 'auto' : 'smooth' });
+      match.classList.add('bs-diff-flash');
+      setTimeout(() => match.classList.remove('bs-diff-flash'), 900);
+    });
+
+    engSel.addEventListener('change', () => { dirtySwitch = true; updateChoices(); });
+    varSel.addEventListener('change', () => { dirtySwitch = true; renderSwitchPreview(); });
+    capSel?.addEventListener('change', () => { dirtySwitch = true; });
+
+    directTxt.addEventListener('keydown', (ev) => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+        ev.preventDefault();
+        directForm.requestSubmit();
+      }
+    });
+
+    directForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const text = directTxt.value.trim();
+      if (!text || !workerName) return;
+      const btn = directForm.querySelector('[type="submit"]');
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try {
+        const res = await request('/api/direct', 'POST', scoped({ name: workerName, text }));
+        if (!res.queued) throw new Error(`私聊暂不可用：${res.reason || 'Worker 未激活'}`);
+        directTxt.value = '';
+        toast(`已发送私聊追问给 @${workerName}`);
+        await refresh({ force: true });
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    switchForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      if (!varSel.value || !workerName) return;
+      if (switchBtn.disabled) return;
+      switchBtn.disabled = true;
+      try {
+        const payload = {
+          engine: engSel.value,
+          variant: varSel.value,
+          resetSession: resetChk.checked,
+        };
+        if (capSel?.value) payload.capability = capSel.value;
+        await doAction('switch', payload);
+        dirtySwitch = false;
+        resetChk.checked = false;
+        toast(`已切换 @${workerName} 的模型与配置`);
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        switchBtn.disabled = false;
+      }
+    });
+
+    acceptBtn?.addEventListener('click', async () => {
+      if (acceptBtn.disabled || !workerName) return;
+      acceptBtn.disabled = true;
+      try {
+        await doAction('task', { task_state: 'done' });
+        toast(`已验收完成 @${workerName}`);
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        acceptBtn.disabled = false;
+      }
+    });
+
+    retryBtn.addEventListener('click', async () => {
+      if (retryBtn.disabled) return;
+      retryBtn.disabled = true;
+      try {
+        await doAction('retry');
+        toast(`已重新触发 @${workerName}`);
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        retryBtn.disabled = false;
+      }
+    });
+
+    nativeBtn.addEventListener('click', () => {
+      const m = currentMember();
+      const cid = m?.conversation_id || m?.conversationId;
+      if (cid) host.openConversation(cid);
+    });
+
+    killBtn.addEventListener('click', async () => {
+      const target = workerName;
+      if (!target) return;
+      const ok = await ask(`终止 @${target}？`, '将停止该 Worker 进程并清理其临时 Worktree（已提交的 Board 消息会保留）。', '确认终止');
+      if (!ok || target !== workerName) return;
+      try {
+        await doAction('kill');
+        toast(`已终止 @${target}`);
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+
+    el.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && !$('confirm')?.open) {
+        ev.preventDefault();
+        close();
+        return;
+      }
+      if (ev.key !== 'Tab' || !narrowMq.matches) return;
+      const focusables = [...el.querySelectorAll('button, select, textarea, input, summary')].filter(
+        (x) => !x.disabled && x.tabIndex >= 0 && x.getClientRects().length
+      );
+      if (!focusables.length) return;
+      const edge = ev.shiftKey ? focusables[0] : focusables[focusables.length - 1];
+      if (document.activeElement === edge) {
+        ev.preventDefault();
+        (ev.shiftKey ? focusables[focusables.length - 1] : focusables[0]).focus();
+      }
+    });
+
+    const api = {
+      open,
+      close,
+      refresh,
+      render,
+      updateChoices,
+      get activeWorker() { return workerName; },
+    };
+    Object.assign(window.BetterSwarmInspector, api);
+    return api;
   }
-  const setVis = (id, v) => { $(id).hidden = !v; };
-  function render() {
-    const m = cur(); if (!m) return;
-    $('inspector-title').textContent = m.name;
-    const vis = visOf(m.engine, m.variant, m.visual), st = m.stepCount || detail?.summary?.steps?.length || 0, u = m.usage || detail?.summary?.usage, tok = Number(u?.input_tokens || 0) + Number(u?.output_tokens || 0);
-    const stats = [m.branch || m.mode || 'Workspace', pl(m.turnCount || 0, 'turn'), st && pl(st, 'step'), tok > 0 && `${fTok(tok)} tok`].filter(Boolean).join(' · ');
-    put($('inspector-member'), `${tile(vis, 'md', m.status)}<div>${cl(`${status(m.status)}<span class="tag mono">${dot(hex(vis.accent))}${esc(m.variant || c.engineLabel(m.engine))}</span>`)}${mm(stats, 0, 'small')}</div>`);
-    erEl.hidden = !m.error; erEl.textContent = m.error || ''; updateChoices();
-    const on_ = m.status !== 'killed' && !c.getSwarm()?.closed, nat = Boolean(m.conversationId && navFn());
-    setVis('worker-controls', on_ || nat); dForm.hidden = m.engine === 'antigravity' || !on_;
-    sForm.hidden = $('worker-retry').hidden = $('worker-kill').hidden = !on_; setVis('worker-native', nat);
-    if (!detail) return;
-    const cmd = detail.takeoverCommand; setVis('takeover', cmd);
-    $('takeover-shell').textContent = `${cmd?.startsWith('Set-Location ') ? 'PowerShell' : 'POSIX shell'} · ${m.workspace || ''}`;
-    $('takeover-command').textContent = cmd || '';
-    if (tab === 'stream') rStream(); else if (tab === 'diff') put(dEl, rDiff(detail.diff)); else rDirect(m);
-  }
-  async function refresh({ force = false } = {}) {
-    if (!name || doc.hidden || (busy && !force)) return;
-    const tok = ++gen, diff = tab === 'diff'; busy = true;
-    try {
-      const d = await req(c.query('/api/worker', scoped({ name, include_diff: diff ? '1' : '0', log_limit: diff ? '0' : '100' })));
-      if (tok !== gen) return;
-      if (diff && logged && detail) for (const k of ['logs', 'directMessages', 'nativeTranscript']) d[k] = detail[k];
-      else if (!diff) { logged = true; if (detail?.diff) d.diff = detail.diff; }
-      if (JSON.stringify(detail) !== JSON.stringify(d)) { detail = d; render(); }
-    } catch (e) { if (tok === gen) { erEl.textContent = e.message; erEl.hidden = false; } }
-    finally { if (tok === gen) busy = false; }
-  }
-  const resetState = () => { exp.clear(); detail = null; logged = false; };
-  const selectTab = next => { tab = next; setTab(next); if (next === 'diff' && !detail?.diff) put(dEl, pM('Loading…')); else if (detail) render(); if (name) void refresh({ force: true }); };
-  function open(worker, view = 'stream') {
-    if (!worker || worker === 'coordinator' || !getMember(worker)) return;
-    if (!name || !el.contains(doc.activeElement)) opener = doc.activeElement;
-    if (name !== worker) { dForm.reset(); sForm.reset(); resetState(); dirty = false; put(dEl, ''); put(sEl, pM('Loading…')); put(hEl, ''); $('takeover').hidden = true; kSel.value = getMember(worker).engine === 'antigravity' ? 'native' : 'steps'; }
-    name = worker; el.hidden = false; ensureP(); layout(); selectTab(view); render(); clBtn.focus({ preventScroll: true });
-  }
-  function close({ restoreFocus = true } = {}) {
-    if (!name) return;
-    gen++; busy = false; name = ''; resetState(); el.hidden = true; layout();
-    if (restoreFocus && opener?.isConnected) opener.focus({ preventScroll: true });
-  }
-  async function act(a, worker = name, payload = {}) { if (!worker) return; const res = await req('/api/worker/action', 'POST', scoped({ name: worker, action: a, ...payload })); await c.onChange(); await refresh({ force: true }); return res; }
-  const setTab = c.bindTabs('[data-inspect]', 'inspect', 'inspect-', selectTab);
-  bg.tabIndex = -1;
-  on(nar, 'change', layout); on(bg, 'click', close); on(clBtn, 'click', close);
-  on('worker-refresh', 'click', () => void refresh({ force: true })); on(kSel, 'change', rStream);
-  on('takeover-copy', 'click', () => void c.copy(detail?.takeoverCommand));
-  on(sEl, 'click', ev => { const b = ev.target.closest('[data-step-toggle]'); if (!b) return; const k = b.dataset.stepToggle; exp.has(k) ? exp.delete(k) : exp.add(k); rStream(); });
-  on(dEl, 'click', ev => {
-    const b = ev.target.closest('[data-diff-file]'); if (!b) return;
-    const t = b.dataset.diffFile, a = qa(dEl, '[data-diff-anchor]'), da = x => x.dataset.diffAnchor;
-    const m = a.find(x => da(x) === t) || a.find(x => da(x).endsWith(`/${t}`) || t.endsWith(`/${da(x)}`));
-    if (!m) return toast(`No hunk for ${t}`);
-    m.scrollIntoView({ block: 'start', behavior: red.matches ? 'auto' : 'smooth' });
-    m.style.background = 'color-mix(in srgb,var(--sw-primary) 22%,transparent)'; setTimeout(() => { m.style.background = ''; }, 900);
-  });
-  on(eSel, 'change', () => { dirty = true; updateChoices(); }); on(vSel, 'change', () => { dirty = true; rPrev(); });
-  on(dTxt, 'keydown', ev => { if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') { ev.preventDefault(); dForm.requestSubmit(); } });
-  on(el, 'keydown', ev => {
-    if (ev.key === 'Escape' && !$('confirm').open) { ev.preventDefault(); close(); }
-    if (ev.key !== 'Tab' || !nar.matches) return;
-    const ks = qa(el, 'button,select,textarea,input').filter(x => !x.disabled && x.tabIndex >= 0 && x.getClientRects().length);
-    const edge = ev.shiftKey ? ks[0] : ks.at(-1);
-    if (doc.activeElement === edge) { ev.preventDefault(); (ev.shiftKey ? ks.at(-1) : ks[0])?.focus(); }
-  });
-  on(dForm, 'submit', ev => c.submit(ev, async () => { const text = dTxt.value.trim(); if (!text) return; const res = await req('/api/direct', 'POST', scoped({ name, text })); if (!res.queued) throw new Error(`Direct unavailable: ${res.reason || 'inactive'}`); dTxt.value = ''; toast('Direct queued.'); await refresh({ force: true }); }));
-  on(sForm, 'submit', ev => c.submit(ev, async () => { if (!vSel.value) return; dirty = false; await act('switch', name, { engine: eSel.value, variant: vSel.value, resetSession: $('reset-session').checked }); $('reset-session').checked = false; toast('Variant updated.'); }));
-  on('worker-retry', 'click', async ev => { const b = ev.currentTarget; b.disabled = true; try { await act('retry'); toast('Retry sent.'); } catch (e) { toast(e.message); } finally { b.disabled = false; } });
-  on('worker-native', 'click', () => { const id = cur()?.conversationId; if (id) navFn()?.(id); });
-  on('worker-kill', 'click', async () => { const w = name; if (!await c.ask(`Kill ${w}?`, 'Stop worker and remove worktree?', 'Kill') || w !== name) return; try { await act('kill', w); toast(`Stopped ${w}.`); } catch (e) { toast(e.message); } });
-  return { open, close, refresh, render, updateChoices };
-}
-window.BetterSwarmInspector = { createInspector };
+
+  window.BetterSwarmInspector = {
+    createInspector,
+    open() {},
+    close() {},
+    refresh() {},
+    render() {},
+    updateChoices() {},
+  };
 })();

@@ -47,9 +47,7 @@
     idea:      { label: '点子蜂', short: '点子', cls: 'idea' },
     builder:   { label: '力工蜂', short: '力工', cls: 'builder' },
     inspector: { label: '督察蜂', short: '督察', cls: 'inspector' },
-    listener:  { label: '监听蜂', short: '监听', cls: 'listener' },
   };
-  const isListenerMember = m => Boolean(m && (m.role === 'listener' || m.department === 'listener'));
 
   const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
@@ -861,8 +859,7 @@
     }
 
     const coordMember = members.find(m => m.name === 'coordinator' || m.role === 'coordinator');
-    const listenerMember = members.find(isListenerMember);
-    const workerMembers = members.filter(m => m !== coordMember && m !== listenerMember);
+    const workerMembers = members.filter(m => m !== coordMember);
     const msgs = (snap.messages || []).filter(m => !m.control);
     const latestMsg = msgs.length ? msgs[msgs.length - 1] : null;
     const queenSummary = latestMsg
@@ -872,18 +869,7 @@
     const queenTileBg = rootGlobal.SwarmHive?.tileBgForEngine
       ? rootGlobal.SwarmHive.tileBgForEngine(coordMember?.engine || 'antigravity', '#f5bd38')
       : '';
-    const listenerTileBg = listenerMember && rootGlobal.SwarmHive?.tileBgForEngine
-      ? rootGlobal.SwarmHive.tileBgForEngine(listenerMember.engine, listenerMember.variantAccent || listenerMember.visual?.color || '#5fb88a')
-      : '';
-    const listenerTopCard = listenerMember ? `<button type="button" class="ov-queen-card ov-listener-banner" data-select-member="${esc(listenerMember.name)}" title="点击打开监工群聊">
-      <span class="bs-bee-tile sz-md"${listenerTileBg ? ` style="${esc(listenerTileBg)}"` : ''}>${spriteHtml(listenerMember, listenerMember.status === 'working' ? 'working' : 'landed', 'md')}</span>
-      <div class="ov-queen-info">
-        <div class="ov-queen-top"><strong>🎧 监听蜂</strong><span class="bs-tag ok">同声传译 · ${listenerMember.listenerChatCount || 0} 条</span></div>
-        <div class="ov-queen-sub">点击打开人话群聊监工窗口（${esc(ENGINE_LABEL[listenerMember.engine] || listenerMember.engine)}${listenerMember.model ? ` · ${esc(listenerMember.model)}` : ''}）</div>
-      </div>
-      <span class="ov-listener-cta" aria-hidden="true">打开群聊 ↗</span>
-    </button>` : '';
-    const queenHtml = coordMember ? `<div class="ov-top-pair${listenerTopCard ? ' has-listener' : ''}">
+    const queenHtml = coordMember ? `<div class="ov-top-pair">
       <div class="ov-queen-card">
         <svg class="ov-queen-hex" viewBox="0 0 96 80" fill="none" aria-hidden="true">
           <path d="M24 6L42 16V36L24 46L6 36V16L24 6ZM60 6L78 16V36L60 46L42 36V16L60 6ZM42 36L60 46V66L42 76L24 66V46L42 36Z" stroke="currentColor" stroke-width="1.2"/>
@@ -894,7 +880,6 @@
           <div class="ov-queen-sub">${esc(queenSummary)}</div>
         </div>
       </div>
-      ${listenerTopCard}
     </div>` : '';
 
     const workersHtml = workerMembers.map(m => {
@@ -960,16 +945,15 @@
 
   function computeTacticalLayout(members, narrow) {
     const coord = members.find(m => m.name === 'coordinator' || m.role === 'coordinator');
-    const listeners = members.filter(m => m !== coord && isListenerMember(m));
-    const workers = members.filter(m => m !== coord && !listeners.includes(m));
+    const workers = members.filter(m => m !== coord);
     const workerCount = workers.length;
     const tier = workerCount <= 8 ? 1 : workerCount <= 24 ? 2 : 3;
 
     const w = narrow ? NARROW_W : WIDE_W;
     const cx = w / 2;
-    const coordY = narrow ? (listeners.length ? 54 : (tier === 1 ? 46 : 42)) : (tier === 1 ? 54 : tier === 2 ? 48 : 44);
+    const coordY = narrow ? (tier === 1 ? 46 : 42) : (tier === 1 ? 54 : tier === 2 ? 48 : 44);
     const maxCols = narrow ? 2 : (tier === 1 ? 4 : tier === 2 ? 5 : 6);
-    const rowStart = narrow ? (listeners.length ? 150 : (tier === 1 ? 142 : tier === 2 ? 128 : 116)) : (tier === 1 ? 182 : tier === 2 ? 160 : 144);
+    const rowStart = narrow ? (tier === 1 ? 142 : tier === 2 ? 128 : 116) : (tier === 1 ? 182 : tier === 2 ? 160 : 144);
     const rowStep = narrow ? (tier === 1 ? 86 : tier === 2 ? 74 : 56) : (tier === 1 ? 108 : tier === 2 ? 86 : 64);
     const cardHalfH = narrow ? (tier === 1 ? 25 : tier === 2 ? 23 : 19) : (tier === 1 ? 29 : tier === 2 ? 24 : 20);
     const totalRows = workerCount ? Math.ceil(workerCount / maxCols) : 0;
@@ -981,21 +965,9 @@
     const colOf = new Map();
     const rowSlices = [];
     if (coord) {
-      pos.set(coord.name, {
-        x: narrow && listeners.length ? Math.round(cx - 102) : cx,
-        y: coordY,
-      });
+      pos.set(coord.name, { x: cx, y: coordY });
       rowOf.set(coord.name, -1);
       colOf.set(coord.name, 0);
-    }
-    if (listeners.length) {
-      const l = listeners[0];
-      pos.set(l.name, {
-        x: narrow ? Math.round(cx + 102) : (w - 134),
-        y: narrow ? coordY : (coordY + 8),
-      });
-      rowOf.set(l.name, -1);
-      colOf.set(l.name, 1);
     }
 
     for (let r = 0; r < totalRows; r++) {
@@ -1019,7 +991,7 @@
         ? { peerCap: 4, labelCap: narrow ? 2 : 4, stripCap: 6, depCap: 4, selectedOnly: false }
         : { peerCap: 3, labelCap: narrow ? 2 : 3, stripCap: 4, depCap: 3, selectedOnly: true };
 
-    return { w, h, cx, coordY, cardHalfH, tier, narrow, totalRows, rowSlices, pos, rowOf, colOf, budgets, listeners };
+    return { w, h, cx, coordY, cardHalfH, tier, narrow, totalRows, rowSlices, pos, rowOf, colOf, budgets };
   }
 
   function edgeCounts(snap, opts = {}) {
@@ -1196,10 +1168,6 @@
         const btn = ev.target?.closest?.('.hv-bee');
         const name = btn?.dataset?.n;
         if (!name) return;
-        if (btn.classList?.contains?.('is-listener') && state.lastOpts?.onOpenWorker) {
-          state.lastOpts.onOpenWorker(name);
-          return;
-        }
         const already = state.focus.mode === 'member' && state.focus.name === name;
         emitFocus(already ? { mode: 'swarm' } : { mode: 'member', name });
       });
@@ -1343,24 +1311,13 @@
       peerActiveSet.add(p.b);
     }
 
-    // Build SVG layer: Orthogonal Coord circuit traces + Peer arcs + Dep arrows + Directional Flow Pulse + Observer Perch
+    // Build SVG layer: Orthogonal Coord circuit traces + Peer arcs + Dep arrows + Directional Flow Pulse
     if (svgEl) {
-      const { w, h, cx, coordY, cardHalfH, rowSlices, listeners } = dims;
+      const { w, h, cx, coordY, cardHalfH, rowSlices } = dims;
       svgEl.setAttribute('viewBox', `0 0 ${w} ${h}`);
       const pCoord = pos.get('coordinator') || { x: cx, y: coordY };
-      const listenerM = listeners?.[0] || null;
-      const pListener = listenerM ? pos.get(listenerM.name) : null;
       const tethers = [];
       const pulsePaths = [];
-
-      // Observer Perch acoustic radar ring & silent side-tether
-      if (listenerM && pListener) {
-        const lWorking = listenerM.status === 'working';
-        tethers.push(`<g class="hv-perch-svg">
-          <circle class="hv-radar-ring${lWorking ? ' is-live' : ''}" cx="${pListener.x}" cy="${pListener.y}" r="${narrow ? 34 : 42}" fill="none" stroke="rgba(95,184,138,0.28)" stroke-width="1" stroke-dasharray="3 4"/>
-          <line x1="${pCoord.x + (narrow ? 88 : 92)}" y1="${pCoord.y}" x2="${pListener.x - (narrow ? 88 : 92)}" y2="${pListener.y}" stroke="rgba(95,184,138,0.34)" stroke-width="1" stroke-dasharray="2 4"/>
-        </g>`);
-      }
 
       const latestSender = latestComm ? String(latestComm.agent ?? latestComm.sender ?? '') : '';
       const latestTargets = latestComm ? explicitTargetsOf(latestComm, latestSender) : [];
@@ -1613,48 +1570,43 @@
       beesEl.innerHTML = '';
       for (const m of members) {
         const isCoord = m.name === 'coordinator' || m.role === 'coordinator';
-        const isLis = isListenerMember(m);
         const rec = stInfo.members[m.name] || { visualState: 'idle', taskState: 'queued', blockedOn: null };
-        const st = isLis ? (m.status === 'working' ? 'working' : 'done') : (rec.visualState || 'idle');
+        const st = rec.visualState || 'idle';
         const p = pos.get(m.name) || { x: cx, y: coordY };
         const btn = document.createElement('button');
         btn.type = 'button';
         const isSel = (focus.mode === 'member' && focus.name === m.name)
           || (focus.mode === 'pair' && (focus.a === m.name || focus.b === m.name));
-        const isDimmed = !isCoord && !isLis && (
+        const isDimmed = !isCoord && (
           (isPeerMode && !peerActiveSet.has(m.name))
           || (isIssuesMode && !issueSet.has(m.name))
         );
-        const tierCls = dims.tier > 1 && !isLis ? ` is-tier-${dims.tier}` : '';
-        btn.className = `hv-bee ${st} sz-m${tierCls}${isSel ? ' is-selected' : ''}${isCoord ? ' is-queen' : ''}${isLis ? ' is-listener' : ''}${isDimmed ? ' is-dimmed' : ''}`;
+        const tierCls = dims.tier > 1 ? ` is-tier-${dims.tier}` : '';
+        btn.className = `hv-bee ${st} sz-m${tierCls}${isSel ? ' is-selected' : ''}${isCoord ? ' is-queen' : ''}${isDimmed ? ' is-dimmed' : ''}`;
         btn.dataset.n = m.name;
         btn.setAttribute('data-n', m.name);
 
-        const stText = isLis
-          ? (m.status === 'working' ? '正在翻译群聊…' : `已译 ${m.listenerChatCount || 0} 条 · 点击监工`)
-          : st === 'wait' && rec.blockedOn
-            ? `等待 @${rec.blockedOn}`
-            : (isCoord ? (st === 'working' ? '调度中' : '协调中枢') : (BEE_LABEL[st] || st));
+        const stText = st === 'wait' && rec.blockedOn
+          ? `等待 @${rec.blockedOn}`
+          : (isCoord ? (st === 'working' ? '调度中' : '协调中枢') : (BEE_LABEL[st] || st));
         const subText = isCoord
           ? (ENGINE_LABEL[m.engine] || 'Antigravity')
-          : isLis
-            ? (m.variant || m.model || ENGINE_LABEL[m.engine] || '监听蜂')
-            : (m.variant || ENGINE_LABEL[m.engine] || m.engine || 'worker');
-        const deptInfo = !isCoord && !isLis && m.department && DEPT_META[m.department] ? DEPT_META[m.department] : null;
+          : (m.variant || ENGINE_LABEL[m.engine] || m.engine || 'worker');
+        const deptInfo = !isCoord && m.department && DEPT_META[m.department] ? DEPT_META[m.department] : null;
         const deptTagHtml = deptInfo ? `<span class="hv-dept-tag is-${deptInfo.cls}">${deptInfo.short}</span>` : '';
-        const titleParts = [`@${m.name}`, deptInfo ? deptInfo.label : (isLis ? '🎧 监听蜂' : ''), stText, subText].filter(Boolean);
+        const titleParts = [`@${m.name}`, deptInfo ? deptInfo.label : '', stText, subText].filter(Boolean);
         if (rec.note) titleParts.push(cleanSnippet(rec.note, 80));
         btn.title = titleParts.join(' · ');
 
         const tileBg = rootGlobal.SwarmHive?.tileBgForEngine
           ? rootGlobal.SwarmHive.tileBgForEngine(m.engine, isCoord ? '#f5bd38' : (m.variantAccent || m.visual?.color))
           : '';
-        const whisperTxt = !isCoord && !isLis && !narrow && dims.tier === 1 ? (lastTextByWorker.get(m.name) || cleanSnippet(m.brief, 22)) : '';
+        const whisperTxt = !isCoord && !narrow && dims.tier === 1 ? (lastTextByWorker.get(m.name) || cleanSnippet(m.brief, 22)) : '';
         const whisperHtml = whisperTxt ? `<span class="hv-whisper">${esc(whisperTxt)}</span>` : '';
 
         // Mini Turn Strip (strictly <span> markers inside <button>, never nested <button>)
         let stripHtml = '';
-        if (!isCoord && !isLis) {
+        if (!isCoord) {
           const events = evidence.stripMap.get(m.name) || [];
           if (events.length) {
             const overflow = Math.max(0, events.length - budgets.stripCap);
@@ -1665,11 +1617,11 @@
           }
         }
 
-        const spriteSz = dims.tier === 3 && !isLis ? 'xs' : 'sm';
-        const displayName = isCoord ? 'Coordinator' : isLis ? '🎧 监听蜂' : m.name;
+        const spriteSz = dims.tier === 3 ? 'xs' : 'sm';
+        const displayName = isCoord ? 'Coordinator' : m.name;
         btn.style.left = `${((p.x / w) * 100).toFixed(2)}%`;
         btn.style.top = `${((p.y / h) * 100).toFixed(2)}%`;
-        btn.innerHTML = `${whisperHtml}<span class="hv-bee-tile"${tileBg ? ` style="${esc(tileBg)}"` : ''}>${spriteHtml(m, isLis && m.status !== 'working' ? 'done' : st, spriteSz)}</span><span class="hv-bee-meta"><span class="hv-bee-name-row"><span class="hv-bee-name">${esc(displayName)}</span>${deptTagHtml}</span>${dims.tier < 3 || isLis ? `<span class="hv-bee-sub">${esc(subText)}</span>` : ''}<span class="hv-bee-st"><i class="hv-st-dot" aria-hidden="true"></i>${esc(stText)}</span>${stripHtml}</span>`;
+        btn.innerHTML = `${whisperHtml}<span class="hv-bee-tile"${tileBg ? ` style="${esc(tileBg)}"` : ''}>${spriteHtml(m, st, spriteSz)}</span><span class="hv-bee-meta"><span class="hv-bee-name-row"><span class="hv-bee-name">${esc(displayName)}</span>${deptTagHtml}</span>${dims.tier < 3 ? `<span class="hv-bee-sub">${esc(subText)}</span>` : ''}<span class="hv-bee-st"><i class="hv-st-dot" aria-hidden="true"></i>${esc(stText)}</span>${stripHtml}</span>`;
         beesEl.appendChild(btn);
       }
     }

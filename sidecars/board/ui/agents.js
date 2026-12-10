@@ -44,12 +44,6 @@
     return `<span class="bs-bee-tile sz-${size}"${idAttr ? ` id="${idAttr}"` : ''} style="${bg}" aria-hidden="true">${src ? `<img src="${src}" width="${w}" height="${h}" alt="">` : ''}</span>`;
   }
 
-  function isCheapStrain(engId, v) {
-    const hay = `${v?.id || ''} ${v?.model || ''} ${v?.label || ''}`.toLowerCase();
-    return /flash[_-]?lite|haiku|mini|nano|lite|fast|\blow\b/.test(hay)
-      || (engId === 'antigravity' && (v?.model === 'flash' || v?.model === 'flash_lite'));
-  }
-
   function createAgents() {
     return {
       update(list) {
@@ -75,7 +69,9 @@
     let savingDept = '';
     let catalogLoaded = false;
     let catalogLoading = false;
+    let catalogVersion = 0;
     let stripScrollLeft = 0;
+    let lastRenderSig = '';
     let docListenerBound = false;
 
     const engineLabel = (id) => ENGINE_META[id]?.name || providers.find((p) => p.id === id)?.label || id || 'CLI';
@@ -92,9 +88,10 @@
     function ensureDocListener() {
       if (docListenerBound) return;
       docListenerBound = true;
-      document.addEventListener('mousedown', (ev) => {
-        if (!openDept) return;
-        if (!ev.target?.closest?.('.bs-div-shelf') && !ev.target?.closest?.('[data-div-toggle]')) closeShelf();
+      document.addEventListener('click', (ev) => {
+        if (!openDept || ev.target?.isConnected === false) return;
+        if (ev.target?.closest?.('.bs-div-shelf, [data-div-toggle], [data-div-reset], #bs-refresh-divisions, #bs-reset-divisions')) return;
+        closeShelf();
       });
       document.addEventListener('keydown', (ev) => {
         if (ev.key === 'Escape' && openDept) {
@@ -119,6 +116,7 @@
     async function loadCatalog({ refresh = false } = {}) {
       if (catalogLoading && !refresh) return;
       catalogLoading = true;
+      if (openDept) render();
       if (refreshBtn) {
         refreshBtn.disabled = true;
         refreshBtn.textContent = '↻ 刷新中…';
@@ -128,6 +126,7 @@
         catalog = normalizeCatalog(res);
         cachedCatalog = catalog;
         catalogLoaded = true;
+        catalogVersion += 1;
         if (openDept) render();
       } catch (err) {
         if (refresh) toast(`刷新模型目录失败：${err.message}`);
@@ -137,6 +136,7 @@
           refreshBtn.disabled = false;
           refreshBtn.textContent = '↻ 刷新可用模型';
         }
+        if (openDept) render();
       }
     }
 
@@ -158,7 +158,10 @@
       if (item.variant) {
         return a.variant === item.variant && (!a.profile || !item.profile || a.profile === item.profile);
       }
-      return !a.variant && Boolean(item.model) && a.model === item.model && (!item.profile || a.profile === item.profile);
+      if (!item.model && !item.profile) return false;
+      return !a.variant
+        && (item.model ? a.model === item.model : !a.model)
+        && (item.profile ? a.profile === item.profile : !a.profile);
     }
 
     function collectStrains(dept) {
@@ -184,7 +187,6 @@
             v.reasoningEffort || mInfo?.defaultEffort,
             v.profile ? `profile:${v.profile}` : '',
           ].filter(Boolean).join(' · ');
-          const cheap = isCheapStrain(eng.id, v);
           const item = {
             engine: eng.id,
             engineName: engineLabel(eng.id),
@@ -196,9 +198,8 @@
             effort: v.reasoningEffort || '',
             title,
             subtitle,
-            badge: dept.id === 'listener' && cheap ? '省钱推荐' : (isNativeTier ? 'Host 原生' : (SOURCE_LABEL[v.source] || '')),
-            badgeTone: dept.id === 'listener' && cheap ? 'ok' : (isNativeTier ? 'info' : ''),
-            cheap,
+            badge: isNativeTier ? 'Host 原生' : (SOURCE_LABEL[v.source] || ''),
+            badgeTone: isNativeTier ? 'info' : '',
           };
           item.selected = isStrainSelected(dept, item);
           engItems.push(item);
@@ -209,7 +210,6 @@
           seenModels.add(`${m.id}::`);
           const isNativeTier = eng.id === 'antigravity' && NATIVE_AGY_TIERS.has(m.id);
           const title = m.label || m.id;
-          const cheap = isCheapStrain(eng.id, { id: m.id, model: m.id, label: title });
           const eff = !isNativeTier ? (m.defaultEffort || '') : '';
           const item = {
             engine: eng.id,
@@ -222,9 +222,8 @@
             effort: eff,
             title,
             subtitle: [m.id !== title ? m.id : '', eff, m.group || 'CLI /model'].filter(Boolean).join(' · '),
-            badge: dept.id === 'listener' && cheap ? '省钱推荐' : (m.group || 'CLI /model'),
-            badgeTone: dept.id === 'listener' && cheap ? 'ok' : '',
-            cheap,
+            badge: m.group || 'CLI /model',
+            badgeTone: '',
           };
           item.selected = isStrainSelected(dept, item);
           engItems.push(item);
@@ -247,7 +246,6 @@
             subtitle: [pModel || 'Profile', prof.reasoningEffort].filter(Boolean).join(' · '),
             badge: 'Profile',
             badgeTone: '',
-            cheap: isCheapStrain(eng.id, { id: pName, model: pModel, label: pName }),
           };
           item.selected = isStrainSelected(dept, item);
           engItems.push(item);
@@ -260,13 +258,10 @@
       }
 
       const filtered = engineFilter ? allItems.filter((it) => it.engine === engineFilter) : allItems;
-      if (dept.id === 'listener') {
-        filtered.sort((a, b) => Number(b.cheap) - Number(a.cheap) || rankOf(a.engine) - rankOf(b.engine));
-      }
       return { items: filtered, totalCount: allItems.length, engineCounts };
     }
 
-    function renderShelf(d) {
+    function renderShelf(d, slotIdx = 0) {
       const { items, totalCount, engineCounts } = collectStrains(d);
       const isDefault = !d.assignment;
       const filterPills = [
@@ -274,25 +269,15 @@
         ...engineCounts.map((e) => `<button type="button" class="bs-shelf-pill${engineFilter === e.id ? ' is-active' : ''}" data-eng-filter="${esc(e.id)}" aria-pressed="${engineFilter === e.id}">${esc(e.name)} <span>${e.count}</span></button>`),
       ].join('');
 
-      const defaultCard = d.id === 'listener'
-        ? `<button type="button" class="bs-strain-card is-default${isDefault ? ' is-selected' : ''}" data-div-pick="${esc(d.id)}" data-eng="" data-var="" data-model="" data-profile="" data-effort="" data-label="">
-            <div class="bs-strain-top">
-              ${beeTileHtml('antigravity', '#64748b', 'sm', '', 'parked')}
-              <span class="bs-strain-eng">默认策略</span>
-              ${isDefault ? '<span class="bs-check">✓</span>' : ''}
-            </div>
-            <strong class="bs-strain-name">⏸ 默认关闭旁听</strong>
-            <span class="bs-strain-sub">零额外消耗 · 随时可开启</span>
-          </button>`
-        : `<button type="button" class="bs-strain-card is-default${isDefault ? ' is-selected' : ''}" data-div-pick="${esc(d.id)}" data-eng="" data-var="" data-model="" data-profile="" data-effort="" data-label="">
-            <div class="bs-strain-top">
-              ${beeTileHtml('queen', '#f5bd38', 'sm', '', 'landed')}
-              <span class="bs-strain-eng">默认策略</span>
-              ${isDefault ? '<span class="bs-check">✓</span>' : ''}
-            </div>
-            <strong class="bs-strain-name">👑 蜂王自动分工</strong>
-            <span class="bs-strain-sub">不锁定蜂种 · 由蜂王动态指派</span>
-          </button>`;
+      const defaultCard = `<button type="button" class="bs-strain-card is-default${isDefault ? ' is-selected' : ''}" data-div-pick="${esc(d.id)}" data-eng="" data-var="" data-model="" data-profile="" data-effort="" data-label="">
+        <div class="bs-strain-top">
+          ${beeTileHtml('queen', '#f5bd38', 'sm', '', 'landed')}
+          <span class="bs-strain-eng">默认策略</span>
+          ${isDefault ? '<span class="bs-check">✓</span>' : ''}
+        </div>
+        <strong class="bs-strain-name">👑 蜂王自动分工</strong>
+        <span class="bs-strain-sub">不锁定蜂种 · 由蜂王动态指派</span>
+      </button>`;
 
       const strainCards = items.map((s) => `<button type="button" class="bs-strain-card${s.selected ? ' is-selected' : ''}"
           data-div-pick="${esc(d.id)}"
@@ -331,11 +316,9 @@
         }
       }
 
-      const lockDesc = d.id === 'listener'
-        ? '选择便宜模型开启同声传译；鼠标滚轮可横向浏览全部蜂种与模型。'
-        : '选定后将锁定该部门：蜂王拉起此部门时严格按所选蜂种与品系执行，不支持越权切换。';
+      const lockDesc = '选定后将锁定该部门：蜂王拉起此部门时严格按所选蜂种与品系执行，不支持越权切换。';
 
-      return `<div class="bs-div-shelf" data-div-shelf="${esc(d.id)}" style="--div-accent:${esc(d.accent || '#8b9cf7')}">
+      return `<div class="bs-div-shelf" data-div-shelf="${esc(d.id)}" data-shelf-slot="${slotIdx}" style="--div-accent:${esc(d.accent || '#8b9cf7')}">
         <div class="bs-shelf-head">
           <div class="bs-shelf-title">
             <strong>${esc(d.icon || '')} ${esc(d.name)} · 横向品系选择器</strong>
@@ -353,13 +336,10 @@
       </div>`;
     }
 
-    function renderCard(d, snap) {
-      const listenerCount = snap?.listenerMeta?.count || 0;
-      const hasSwarm = Boolean(snap?.activeSwarmId);
+    function renderCard(d, snap, slotIdx = 0) {
       const res = d.resolved || null;
       const isAssigned = d.effectiveMode === 'assigned' && res;
       const isQueen = d.effectiveMode === 'queen';
-      const isOff = d.effectiveMode === 'off';
       const isUnavail = d.effectiveMode === 'unavailable';
       const isOpen = openDept === d.id;
       const isBusy = savingDept === d.id;
@@ -368,25 +348,19 @@
         ? beeTileHtml(res.engine, res.visual?.color, 'lg', '', 'landed')
         : isQueen
           ? beeTileHtml('queen', '#f5bd38', 'lg', '', 'landed')
-          : isOff
-            ? beeTileHtml('antigravity', '#64748b', 'lg', '', 'parked')
-            : beeTileHtml(res?.engine || 'codex', res?.visual?.color, 'lg', '', 'error');
+          : beeTileHtml(res?.engine || 'codex', res?.visual?.color, 'lg', '', 'error');
 
       const statusBadge = isAssigned
-        ? (d.id === 'listener' ? '<span class="bs-tag ok">已开启旁听</span>' : '<span class="bs-tag ok">🔒 已锁定指派</span>')
+        ? '<span class="bs-tag ok">🔒 已锁定指派</span>'
         : isQueen
           ? '<span class="bs-tag info">👑 蜂王自动分工</span>'
-          : isOff
-            ? '<span class="bs-tag muted">未启用 · 0 消耗</span>'
-            : '<span class="bs-tag bad">指派不可用</span>';
+          : '<span class="bs-tag bad">指派不可用</span>';
 
       const triggerTitle = isAssigned
         ? `${engineLabel(res.engine)} · ${res.variantLabel || res.model || res.variant || '默认'}`
         : isUnavail
           ? `${engineLabel(res?.engine || d.assignment?.engine)} · ${res?.variantLabel || d.assignment?.variant || d.assignment?.model || '未知'}（不可用）`
-          : isQueen
-            ? '默认（交由蜂王按任务自动指派）'
-            : '默认关闭（点击展开横向品系条选择便宜模型）';
+          : '默认（交由蜂王按任务自动指派）';
 
       const triggerSub = isAssigned
         ? [res.model || 'CLI 默认', res.profile ? `profile:${res.profile}` : '', res.reasoningEffort].filter(Boolean).join(' · ')
@@ -395,29 +369,11 @@
       const guardTags = [
         `<span class="bs-pill bs-cap-${esc(d.recommendedCapability || 'workspace')}">默认权限: ${esc(capLabel(d.recommendedCapability))}</span>`,
         d.id === 'builder' ? '<span class="bs-pill">Worktree 隔离施工</span>' : '',
-        d.id === 'listener' ? '<span class="bs-pill">静默旁听 · 不占任务进度</span>' : '',
       ].filter(Boolean).join('');
 
       let footStatusHtml = '';
       let footActionHtml = '';
-      if (d.id === 'listener') {
-        if (hasSwarm && (isAssigned || listenerCount > 0)) {
-          footStatusHtml = `已同声传译 <strong>${listenerCount}</strong> 条群聊`;
-        } else if (isAssigned) {
-          footStatusHtml = `已固定 · ${esc(engineLabel(res.engine))} / ${esc(res.model || res.variantLabel || '默认')}`;
-        } else if (isUnavail) {
-          footStatusHtml = '当前指派不可用 · 请重选或恢复默认';
-        } else {
-          footStatusHtml = '未启用 · 0 额外消耗';
-        }
-        if (hasSwarm) {
-          footActionHtml = `<button type="button" class="bs-primary-btn sm" data-div-open-listener="1">💬 监工群聊 ↗</button>`;
-        } else if (isAssigned || isUnavail) {
-          footActionHtml = `<button type="button" class="ghost-btn sm" data-div-reset="${esc(d.id)}"${isBusy ? ' disabled' : ''}>恢复默认</button>`;
-        } else {
-          footActionHtml = `<button type="button" class="ghost-btn sm" data-div-toggle="${esc(d.id)}">${isOpen ? '收起列表 ▴' : '选择品系 ▾'}</button>`;
-        }
-      } else if (isAssigned) {
+      if (isAssigned) {
         footStatusHtml = `🔒 已锁定 · ${esc(engineLabel(res.engine))} / ${esc(res.model || res.variantLabel || '默认')}`;
         footActionHtml = `<button type="button" class="ghost-btn sm" data-div-reset="${esc(d.id)}"${isBusy ? ' disabled' : ''}>解除锁定</button>`;
       } else if (isUnavail) {
@@ -429,7 +385,7 @@
       }
 
       const trigFull = triggerSub ? `${triggerTitle} (${triggerSub})` : triggerTitle;
-      return `<article class="bs-div-card${isOff ? ' is-off' : ''}${isAssigned ? ' is-assigned' : ''}${isOpen ? ' is-open' : ''}" data-div-id="${esc(d.id)}" style="--div-accent:${esc(d.accent || '#8b9cf7')}">
+      return `<article class="bs-div-card${isAssigned ? ' is-assigned' : ''}${isOpen ? ' is-open' : ''}" data-div-id="${esc(d.id)}" data-div-slot="${slotIdx}" style="--div-accent:${esc(d.accent || '#8b9cf7')}">
         <div class="bs-div-head">
           ${tileHtml}
           <div class="bs-div-title">
@@ -465,22 +421,54 @@
       </article>`;
     }
 
-    function render() {
+    function syncStripNav(strip) {
+      if (!strip) return;
+      const wrap = strip.closest?.('.bs-div-strip-wrap') || strip.parentElement;
+      const prevBtn = wrap?.querySelector?.('[data-strip-scroll="-1"]');
+      const nextBtn = wrap?.querySelector?.('[data-strip-scroll="1"]');
+      const maxScroll = Math.max(0, (strip.scrollWidth || 0) - (strip.clientWidth || 0));
+      const scrollable = maxScroll > 2;
+      if (prevBtn) {
+        prevBtn.hidden = !scrollable;
+        prevBtn.disabled = !scrollable || (strip.scrollLeft || 0) <= 1;
+      }
+      if (nextBtn) {
+        nextBtn.hidden = !scrollable;
+        nextBtn.disabled = !scrollable || (strip.scrollLeft || 0) >= maxScroll - 2;
+      }
+    }
+
+    function render({ force = false } = {}) {
       const list = divisions.length ? divisions : [];
       if (!list.length) {
+        lastRenderSig = '';
         gridEl.innerHTML = '<p class="bs-muted">正在加载分工编制…</p>';
         return;
       }
+      const snap = host.getSnap?.() || null;
+      const sig = JSON.stringify({
+        divisions,
+        providers: providers.map((p) => [p.id, p.enabled, p.available, p.variants]),
+        catalogVersion,
+        catalogLoading,
+        openDept,
+        engineFilter,
+        savingDept,
+        activeSwarmId: snap?.activeSwarmId || '',
+        closed: Boolean(snap?.closed),
+      });
+      if (!force && sig === lastRenderSig) return;
+      lastRenderSig = sig;
+
       const prevStrip = gridEl.querySelector('.bs-div-strip');
       if (prevStrip) stripScrollLeft = prevStrip.scrollLeft;
 
-      const snap = host.getSnap?.() || null;
-      const rows = [list.slice(0, 2), list.slice(2, 4)].filter((r) => r.length);
+      const rows = [list];
       gridEl.innerHTML = rows.map((row) => {
-        const activeInRow = row.find((d) => d.id === openDept) || null;
+        const activeIdx = row.findIndex((d) => d.id === openDept);
         return `<div class="bs-div-row-group">
-          <div class="bs-div-row">${row.map((d) => renderCard(d, snap)).join('')}</div>
-          ${activeInRow ? renderShelf(activeInRow) : ''}
+          <div class="bs-div-row">${row.map((d, idx) => renderCard(d, snap, idx)).join('')}</div>
+          ${activeIdx >= 0 ? renderShelf(row[activeIdx], activeIdx) : ''}
         </div>`;
       }).join('');
 
@@ -492,6 +480,14 @@
           if (sel && sel.offsetLeft > nextStrip.clientWidth - 160) {
             nextStrip.scrollLeft = Math.max(0, sel.offsetLeft - 64);
           }
+        }
+        nextStrip.addEventListener?.('scroll', () => {
+          stripScrollLeft = nextStrip.scrollLeft;
+          syncStripNav(nextStrip);
+        }, { passive: true });
+        syncStripNav(nextStrip);
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => syncStripNav(nextStrip));
         }
       }
     }
@@ -550,7 +546,7 @@
         const strip = gridEl.querySelector('.bs-div-strip');
         if (strip) {
           const dir = Number(navBtn.dataset.stripScroll) || 1;
-          strip.scrollBy({ left: dir * Math.max(260, strip.clientWidth * 0.65), behavior: 'smooth' });
+          strip.scrollBy({ left: dir * Math.max(200, Math.round(strip.clientWidth * 0.72)), behavior: 'smooth' });
         }
         return;
       }
@@ -566,6 +562,9 @@
           stripScrollLeft = 0;
           if (!catalogLoaded && !catalogLoading) void loadCatalog();
           render();
+          if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(() => gridEl.querySelector?.('.bs-div-shelf')?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' }));
+          }
         }
         return;
       }
@@ -601,27 +600,6 @@
       const resetDeptBtn = ev.target.closest('[data-div-reset]');
       if (resetDeptBtn) {
         await assignDepartment(resetDeptBtn.dataset.divReset, {});
-        return;
-      }
-      const openLisBtn = ev.target.closest('[data-div-open-listener]');
-      if (openLisBtn) {
-        const snap = host.getSnap?.();
-        const existing = host.getMember?.('listener');
-        if (existing && (existing.listenerChatCount > 0 || !snap?.closed)) {
-          host.openWorker?.('listener');
-          return;
-        }
-        openLisBtn.disabled = true;
-        openLisBtn.textContent = '正在生成群聊…';
-        try {
-          await request('/api/listener/translate', 'POST', scoped({}));
-          await host.forcePoll();
-          host.openWorker?.('listener');
-        } catch (err) {
-          toast(err.message);
-        } finally {
-          render();
-        }
       }
     });
 
@@ -633,7 +611,7 @@
 
     if (resetBtn) {
       resetBtn.addEventListener('click', async () => {
-        const ok = await ask('恢复默认分工？', '业务部门将解除锁定并交由蜂王自动调度，监听蜂将恢复默认关闭（0 消耗）。', '确认恢复');
+        const ok = await ask('恢复默认分工？', '三大部门将全部解除锁定并交由蜂王按任务自动调度。', '确认恢复');
         if (!ok) return;
         openDept = '';
         engineFilter = '';

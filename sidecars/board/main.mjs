@@ -14,13 +14,14 @@ import { DEPARTMENTS } from '../../src/l0-foundation/board-routing.mjs';
 import * as board from '../../src/l1-board/board.mjs';
 import { cleanupWorkspace, provisionWorkspace } from '../../src/l1-board/worktree.mjs';
 import { providerSummary, providerModelCatalog, providerModelCatalogAsync, resolveEngineAndVariant, upsertVariant, deleteVariant, upsertCustomProvider, setProviderEnabled } from '../../src/l2-providers/registry.mjs';
-import { divisionSummary, saveDivisionAssignment, resetDivisionAssignments, enforceDivisionPolicy } from '../../src/l2-providers/divisions.mjs';
-import { closeSwarmAndCleanup, stopWorkerProcess, triggerWorkerWakeup, wakeMentionedWorkers, ensureListenerForSwarm, maybeWakeListener, translateSwarmNow } from '../../src/l2-providers/runner.mjs';
+import { divisionSummary, saveDivisionAssignment, resetDivisionAssignments, enforceDivisionPolicy, readTranslatorConfig, saveTranslatorConfig } from '../../src/l2-providers/divisions.mjs';
+import { closeSwarmAndCleanup, stopWorkerProcess, triggerWorkerWakeup, wakeMentionedWorkers, maybeTriggerTranslator, readTranslatorStatus, stopTranslatorProcess, translateSwarmNow } from '../../src/l2-providers/runner.mjs';
 import { activeSwarmId, exportArchive, readRawFiles, snapshot, workerDetail } from '../../src/l3-surfaces/board-view-model.mjs';
 
 const execute = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const uiDir = path.join(__dirname, 'ui');
+const logoPath = path.resolve(__dirname, '../../assets/logo.svg');
 
 const STATIC = {
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
@@ -283,16 +284,19 @@ export function createBoardApiHandler({ env = process.env } = {}) {
               : null,
             { repoRoot: state?.repoRoot, env: reqEnv },
           );
-      if (state && !state.closed && (isReset || data.department === 'listener')) {
-        const listenerDiv = divisions.find(d => d.id === 'listener');
-        if (listenerDiv?.effectiveMode === 'assigned') {
-          await ensureListenerForSwarm(id, { env: reqEnv, triggerIfUnread: true }).catch(() => {});
-        } else if (state.members?.listener && state.members.listener.status !== 'killed') {
-          await stopWorkerProcess({ swarmId: id, memberName: 'listener', env: reqEnv }).catch(() => {});
-          await board.killMember(id, { name: 'listener', actor: 'coordinator', env: reqEnv }).catch(() => {});
-        }
-      }
       return { divisions };
+    },
+    async setTranslator(data = {}) {
+      const reqEnv = resolveEnv(data.conversationId || data.conversation_id || '');
+      const id = activeSwarmId(data.swarmId || data.swarm_id, reqEnv);
+      const enabled = booleanValue(data.enabled, 'enabled');
+      const cfg = await saveTranslatorConfig(enabled, { env: reqEnv });
+      if (id) {
+        if (enabled) await maybeTriggerTranslator(id, reqEnv, { allowClosed: true }).catch(() => {});
+        else await stopTranslatorProcess(id, { env: reqEnv }).catch(() => {});
+      }
+      const status = id ? readTranslatorStatus(id, { env: reqEnv }) : { running: false, lastTranslatedSeq: 0, error: null };
+      return { translator: { ...cfg, running: status.running, lastTranslatedSeq: status.lastTranslatedSeq, error: status.error } };
     },
     async translateListener(data = {}) {
       const reqEnv = resolveEnv(data.conversationId || data.conversation_id || '');
@@ -314,6 +318,9 @@ export function createBoardApiHandler({ env = process.env } = {}) {
       const tail = hasTail ? integerValue(query.tail, 'tail') : null;
       const reqEnv = { ...resolveEnv(conversationId), BSWARM_RAW_TAB: rawTab ? '1' : '0' };
       const snap = snapshot({ swarm_id: requestedId || undefined, conversationId, since_seq: 0, computeEtag: false }, reqEnv);
+      if (snap.swarm && snap.translator?.enabled && snap.translator.pendingCount > 0 && !snap.translator.running && !snap.closed && !snap.translator.error) {
+        void maybeTriggerTranslator(snap.swarm, reqEnv).catch(() => {});
+      }
       const allMessages = snap.messages || [];
       const totalMessages = allMessages.length;
       let messages = hasSince && snap.swarm
@@ -324,10 +331,14 @@ export function createBoardApiHandler({ env = process.env } = {}) {
         messagesOffset = Math.max(0, messages.length - tail);
         messages = messages.slice(messagesOffset);
       }
+      const translations = snap.swarm && snap.translator?.enabled
+        ? allMessages.filter(m => m.translation).map(m => ({ seq: m.seq, ...m.translation }))
+        : undefined;
       const raw = !omitRaw && snap.swarm ? readRawFiles(snap.swarm, reqEnv) : undefined;
       const result = {
         ...snap,
         messages,
+        ...(translations === undefined ? {} : { translations }),
         delta: Boolean(hasSince && snap.swarm),
         totalMessages,
         messagesOffset,
@@ -354,6 +365,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
         members: result.members,
         providers: result.providers,
         divisions: result.divisions,
+        translator: result.translator,
         listenerMeta: result.listenerMeta,
         head: result.head,
         totalMessages,
@@ -417,7 +429,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
         }
       }
       wakeMentionedWorkers(id, [message], reqEnv);
-      await maybeWakeListener(id, reqEnv).catch(() => {});
+      await maybeTriggerTranslator(id, reqEnv).catch(() => {});
       return message;
     },
     directMessage(data = {}) {
@@ -563,8 +575,8 @@ export function createBoardApiHandler({ env = process.env } = {}) {
             },
         { repoRoot: state.repoRoot, env: reqEnv },
       );
-      const role = dept === 'listener' ? 'listener' : 'worker';
-      const capability = role === 'listener' ? 'readonly' : selection.capability;
+      const role = 'worker';
+      const capability = selection.capability;
       const workspaceMode = data.workspace || policy.defaults.workspace || 'inherit';
       const workspace = provisionWorkspace({ mode: workspaceMode, repoRoot: state.repoRoot, swarmId: id, memberName: data.name, env: reqEnv });
       let result;
@@ -573,7 +585,6 @@ export function createBoardApiHandler({ env = process.env } = {}) {
           name: data.name,
           role,
           department: dept || null,
-          silentBrief: role === 'listener',
           ...selection,
           capability,
           brief: data.brief,
@@ -588,7 +599,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
       if (selection.engine !== 'antigravity' && !booleanValue(data.no_spawn ?? false, 'no_spawn')) {
         result.wakeup = triggerWorkerWakeup({ swarmId: id, memberName: data.name, env: reqEnv });
       }
-      if (role !== 'listener') await maybeWakeListener(id, reqEnv).catch(() => {});
+      await maybeTriggerTranslator(id, reqEnv).catch(() => {});
       return result;
     },
   };
@@ -604,6 +615,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
     saveCustomProvider: ['provider'],
     getDivisions: common,
     saveDivision: [...common, 'department', 'engine', 'variant', 'model', 'profile', 'reasoningEffort', 'reasoning_effort', 'label', 'reset'],
+    setTranslator: [...common, 'enabled'],
     translateListener: [...common, 'force'],
     getSwarm: [...common, 'since', 'since_seq', 'tail', 'known', 'rosterKey', 'etag', 'omitRaw', 'raw', 'rawTab'],
     getSwarmMessages: [...common, 'before', 'beforeSeq', 'before_seq', 'rosterKey', 'limit'],
@@ -653,6 +665,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
     }
     if (name === 'saveVariant' && input.variant === undefined) throw new Error('variant is required');
     if (name === 'saveCustomProvider' && input.provider === undefined) throw new Error('provider is required');
+    if (name === 'setTranslator' && input.enabled === undefined) throw new Error('enabled is required');
     if (name === 'workerAction') {
       const supported = ['export', 'plan', 'close', 'task', 'retry', 'switch', 'kill'];
       if (!supported.includes(input.action)) throw new Error('Unsupported action');
@@ -676,6 +689,7 @@ const API_ROUTES = [
   ['POST', '/api/providers/custom', 'saveCustomProvider'],
   ['GET', '/api/divisions', 'getDivisions'],
   ['POST', '/api/divisions', 'saveDivision'],
+  ['POST', '/api/translator', 'setTranslator'],
   ['POST', '/api/listener/translate', 'translateListener'],
   ['GET', '/api/swarm', 'getSwarm'],
   ['GET', '/api/swarm/messages', 'getSwarmMessages'],
@@ -712,6 +726,17 @@ function assetContents(file) {
   return content;
 }
 
+function logoSvgContents() {
+  let stat;
+  try { stat = statSync(logoPath); } catch { throw new Error('Missing plugin logo asset: assets/logo.svg'); }
+  const stamp = `${stat.mtimeMs}:${stat.size}`;
+  const cached = assetCache.get(logoPath);
+  if (cached?.stamp === stamp) return cached.content;
+  const content = readFileSync(logoPath, 'utf8');
+  assetCache.set(logoPath, { stamp, content });
+  return content;
+}
+
 function preloadScript(conversationId, token = '') {
   return `(() => {\n  const token = ${JSON.stringify(token)};\n  const sidecar = {\n    conversationId: ${JSON.stringify(conversationId)},\n    fetch: (url, options = {}) => {\n      const headers = new Headers(options.headers || {});\n      const method = String(options.method || 'GET').toUpperCase();\n      if (token && !['GET', 'HEAD', 'OPTIONS'].includes(method)) headers.set('X-Bswarm-Token', token);\n      return window.fetch(url, { ...options, headers, credentials: 'same-origin' });\n    },\n  };\n  window.sidecar = Object.assign(window.sidecar || {}, sidecar);\n})();\n`;
 }
@@ -724,6 +749,7 @@ function registerRoutes(app, api, { SidecarResponse }) {
   for (const [route, [file, contentType]] of Object.entries(STATIC)) {
     app.api(route, () => new SidecarResponse(assetContents(file), { contentType }), 'GET');
   }
+  app.api('/logo.svg', () => new SidecarResponse(logoSvgContents(), { contentType: 'image/svg+xml; charset=utf-8' }), 'GET');
   for (const [method, route, handler] of API_ROUTES) app.api(route, data => api[handler](data), method);
 }
 
@@ -765,10 +791,13 @@ export function createStandaloneServer({ env = process.env, api = createBoardApi
         const [file, contentType] = staticEntry;
         return send(200, contentType, assetContents(file));
       }
+      if (url.pathname === '/logo.svg' && req.method === 'GET') {
+        return send(200, 'image/svg+xml; charset=utf-8', logoSvgContents());
+      }
       const route = API_ROUTES.find(([method, routePath]) => method === req.method && routePath === url.pathname);
       if (!route) {
         const knownApiPath = API_ROUTES.some(([, routePath]) => routePath === url.pathname);
-        const knownStaticPath = url.pathname === '/' || url.pathname === '/preload.js'
+        const knownStaticPath = url.pathname === '/' || url.pathname === '/preload.js' || url.pathname === '/logo.svg'
           || Object.hasOwn(STATIC, url.pathname);
         return sendJson(knownApiPath || knownStaticPath ? 405 : 404, { error: knownApiPath || knownStaticPath ? 'Method not allowed' : 'Unknown route' });
       }

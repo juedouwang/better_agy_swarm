@@ -7,7 +7,7 @@ import { getSwarmDir, isMainModule, isSafeMemberName } from '../l0-foundation/pa
 import { TASK_STATES, DEPARTMENTS } from '../l0-foundation/board-routing.mjs';
 import { providerSummary, resolveEngineAndVariant } from '../l2-providers/registry.mjs';
 import { divisionSummary, enforceDivisionPolicy } from '../l2-providers/divisions.mjs';
-import { closeSwarmAndCleanup, triggerWorkerWakeup, wakeMentionedWorkers, stopWorkerProcess, ensureListenerForSwarm, maybeWakeListener } from '../l2-providers/runner.mjs';
+import { closeSwarmAndCleanup, triggerWorkerWakeup, wakeMentionedWorkers, stopWorkerProcess, maybeTriggerTranslator } from '../l2-providers/runner.mjs';
 import { buildNativeWorkerPrompt, isNativeAntigravityMember } from '../l2-providers/adapters/antigravity.mjs';
 import { snapshot, activeSwarmId, exportArchive, enrichMembers, computeEngineHealth, computeTaskSummary, resolveMemberForConversation } from './board-view-model.mjs';
 
@@ -295,7 +295,6 @@ export function createMcpHandler({ env = process.env } = {}) {
         : await board.createSwarm({ swarmId: id, title: args.title, repoRoot: args.repo_root, conversationId, env });
       if (args.plan && !swarm.closed) board.writePlan(swarm.swarmId, { plan: args.plan, env });
       const providers = providerSummary({ repoRoot: swarm.repoRoot, env, includeUnavailable: true });
-      if (!swarm.closed) await ensureListenerForSwarm(swarm.swarmId, { env, providers }).catch(() => {});
       const latestSwarm = board.getSwarmState(swarm.swarmId, { env });
       return {
         swarm: latestSwarm,
@@ -351,7 +350,7 @@ export function createMcpHandler({ env = process.env } = {}) {
         }
       }
       wakeMentionedWorkers(id, [message], env);
-      await maybeWakeListener(id, env).catch(() => {});
+      await maybeTriggerTranslator(id, env).catch(() => {});
       return message;
     }
     if (name === 'bswarm_read') return { messages: board.readMessages(id, { sinceSeq: args.since_seq || 0, all: args.all ?? true, memberName: env.BSWARM_AGENT || 'coordinator', env }) };
@@ -444,7 +443,7 @@ export function createMcpHandler({ env = process.env } = {}) {
             },
         { repoRoot: state.repoRoot, env },
       );
-      const capability = department === 'listener' ? 'readonly' : (reqCapability || resolvedSelection.capability || policy.defaults.capability || 'workspace');
+      const capability = reqCapability || resolvedSelection.capability || policy.defaults.capability || 'workspace';
       const workspaceMode = plan.workspace || args.workspace || policy.defaults.workspace || 'inherit';
       specs.push({
         plan,
@@ -470,8 +469,8 @@ export function createMcpHandler({ env = process.env } = {}) {
       for (const item of provisioning) {
         const { plan, department, selection, capability, workspace, channel, noSpawn } = item.value;
         let result = await board.addMember(id, {
-          name: plan.name, brief: plan.brief, ...selection, role: department === 'listener' ? 'listener' : 'worker',
-          department: department || null, silentBrief: department === 'listener', capability, channel, ...workspace, env,
+          name: plan.name, brief: plan.brief, ...selection, role: 'worker',
+          department: department || null, capability, channel, ...workspace, env,
         });
         if (isNativeAntigravityMember(result.member)) {
           result.nativePrompt = buildNativeWorkerPrompt({ swarmId: id, ...plan, ...workspace, briefSeq: result.briefPost?.seq || 0, channels: channel ? [channel] : [], capability });
@@ -484,8 +483,7 @@ export function createMcpHandler({ env = process.env } = {}) {
       for (const item of provisioning) cleanupWorkspace({ ...item.value.workspace, repoRoot: state.repoRoot, env });
       throw error;
     }
-    const role = plans.some(plan => (plan.department || args.department) !== 'listener') ? 'worker' : 'listener';
-    if (role !== 'listener') await maybeWakeListener(id, env).catch(() => {});
+    await maybeTriggerTranslator(id, env).catch(() => {});
     return (args.workers || args.tasks || args.n !== undefined) ? { members } : members[0];
   }
 

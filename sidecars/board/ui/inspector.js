@@ -45,15 +45,6 @@
     idea: '💡 点子蜂',
     builder: '🔨 力工蜂',
     inspector: '⚖️ 督察蜂',
-    listener: '🎧 监听蜂',
-  };
-  const MOOD_LABEL = {
-    dispatch: '派活',
-    progress: '进度',
-    review: '提审',
-    done: '完工',
-    question: '沟通',
-    alert: '卡点',
   };
 
   const clk = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
@@ -298,71 +289,10 @@
       </div>`;
     }
 
-    function renderListenerChat(m) {
-      const chat = detail?.listenerChat || [];
-      const rawSt = effectiveStatus(m);
-      const u = m.usage || detail?.summary?.usage;
-      const tok = Number(u?.input_tokens || 0) + Number(u?.output_tokens || 0);
-      const stTxt = rawSt === 'working'
-        ? '🎧 正在同声传译最新对话…'
-        : chat.length
-          ? `已同声传译 ${chat.length} 条群聊对话`
-          : '暂未生成群聊翻译';
-      const toolbarHtml = `<div class="bs-lchat-bar">
-        <div class="bs-lchat-stat">
-          <span>${esc(stTxt)}</span>
-          ${tok > 0 ? `<span class="bs-pill mono">${fmtTok(tok)} tok</span>` : ''}
-        </div>
-        <button type="button" id="bs-listener-translate" class="ghost-btn sm">↻ 立即翻译最新对话</button>
-      </div>`;
-
-      if (!chat.length) {
-        streamEl.innerHTML = `${toolbarHtml}
-          <div class="bs-lchat-empty">
-            <p class="bs-muted">监听蜂会把消息板里的协议黑话自动翻译成大白话团队群聊，方便你直接监工。</p>
-            <button type="button" id="bs-listener-translate-cta" class="bs-primary-btn sm">🎧 立即把当前消息板翻译成群聊</button>
-          </div>`;
-        return;
-      }
-
-      const snap = getSnap?.();
-      const rows = chat.map((it) => {
-        const spName = it.speaker || 'coordinator';
-        const spMem = getMember?.(spName) || null;
-        const spEng = spMem?.engine || it.engine || (spName === 'coordinator' ? 'antigravity' : '');
-        const spCol = spName === 'coordinator' ? '#f5bd38' : (spMem?.visual?.color || '');
-        const deptKey = it.department || spMem?.department || (spName === 'coordinator' ? 'coordinator' : '');
-        const deptTag = DEPT_BADGE[deptKey] ? `<span class="bs-lchat-dept is-${esc(deptKey)}">${esc(DEPT_BADGE[deptKey])}</span>` : '';
-        const targetTxt = it.to && it.to !== 'all' && it.to !== 'group' ? `→ @${it.to}` : '→ 全员';
-        const mood = MOOD_LABEL[it.mood] ? it.mood : 'progress';
-        const hasBoardMsg = Boolean(snap?.messages?.length);
-        return `<article class="bs-lchat-item is-${esc(mood)}">
-          ${beeTileHtml(spName, spEng, spCol, 'sm')}
-          <div class="bs-lchat-main">
-            <div class="bs-lchat-head">
-              <strong>@${esc(spName)}</strong>
-              ${deptTag}
-              <span class="bs-lchat-to">${esc(targetTxt)}</span>
-              ${it.seq ? `<button type="button" class="seq-pill" data-jump-board-seq="${Number(it.seq)}" title="${hasBoardMsg ? `跳转到消息板 #${Number(it.seq)}` : `#${Number(it.seq)}`}">#${Number(it.seq)}</button>` : ''}
-              <time class="mono">${esc(fmtTime(it.timestamp))}</time>
-            </div>
-            <div class="bs-lchat-bubble">${esc(it.text || '')}</div>
-          </div>
-        </article>`;
-      }).join('');
-      streamEl.innerHTML = `${toolbarHtml}<div class="bs-lchat-list">${rows}</div>`;
-    }
-
     function renderStream() {
       const m = currentMember();
-      if (m && (m.role === 'listener' || m.department === 'listener')) {
-        if (streamToolbar) streamToolbar.classList.add('hidden');
-        if (!detail) return;
-        renderListenerChat(m);
-        return;
-      }
       if (streamToolbar) streamToolbar.classList.remove('hidden');
-      if (!detail) return;
+      if (!m || !detail) return;
       const kind = kindSel.value;
       if (kind !== 'steps' && !logsLoaded) {
         streamEl.innerHTML = '<p class="bs-muted">正在加载日志…</p>';
@@ -539,53 +469,19 @@
     function renderTabBody() {
       const m = currentMember();
       if (!m || !detail) return;
-      const isListener = m.role === 'listener' || m.department === 'listener';
       if (activeTab === 'stream') renderStream();
-      else if (activeTab === 'diff') {
-        if (isListener) {
-          const u = m.usage || detail.summary?.usage;
-          const inTok = Number(u?.input_tokens || 0);
-          const outTok = Number(u?.output_tokens || 0);
-          const logs = detail.logs || [];
-          const usageHtml = `<div class="bs-ctrl-card" style="margin-bottom:10px">
-            <h3>监听蜂资源消耗明细</h3>
-            <div class="bs-btn-row">
-              <span class="bs-pill mono">引擎: ${esc(engineLabel(m.engine))}</span>
-              ${m.model ? `<span class="bs-pill mono">模型: ${esc(m.model)}</span>` : ''}
-              ${inTok + outTok > 0 ? `<span class="bs-pill mono">输入 ${fmtTok(inTok)} · 输出 ${fmtTok(outTok)}</span>` : '<span class="bs-muted">暂无 Token 用量记录</span>'}
-            </div>
-          </div>`;
-          const logsHtml = logs.length
-            ? `<pre class="bs-code-pre">${esc(logs.map((x) => JSON.stringify(x)).join('\n'))}</pre>`
-            : '<p class="bs-muted">暂无原始翻译日志（未运行或仅静态归档）。</p>';
-          diffEl.innerHTML = usageHtml + logsHtml;
-        } else {
-          diffEl.innerHTML = renderDiff(detail.diff);
-        }
-      } else renderDirect(m);
-    }
-
-    function syncTabChrome(isListener) {
-      if (eyebrowEl) eyebrowEl.textContent = isListener ? 'Listener Live Room' : 'Worker Inspector';
-      const setLabel = (tab, label) => {
-        const b = el.querySelector(`[data-inspect-tab="${tab}"]`);
-        if (b) b.textContent = label;
-      };
-      setLabel('stream', isListener ? '💬 群聊实况' : '活动');
-      setLabel('diff', isListener ? '运行明细' : '文件变更');
-      setLabel('controls', isListener ? '模型与设置' : '操作与私聊');
+      else if (activeTab === 'diff') diffEl.innerHTML = renderDiff(detail.diff);
+      else renderDirect(m);
     }
 
     function render() {
       const m = currentMember();
       if (!m) return;
-      const isListener = m.role === 'listener' || m.department === 'listener';
-      syncTabChrome(isListener);
-      titleEl.textContent = isListener ? '🎧 监听蜂 · 监工群聊' : `@${m.name}`;
+      titleEl.textContent = `@${m.name}`;
       const rawSt = effectiveStatus(m);
       const [stText, stCls] = STATUS_META[rawSt] || [rawSt, ''];
       const taskSt = m.taskState || '';
-      const taskMeta = !isListener && taskSt ? TASK_META[taskSt] : null;
+      const taskMeta = taskSt ? TASK_META[taskSt] : null;
       const deptTag = m.department && DEPT_BADGE[m.department] ? `<span class="bs-pill">${esc(DEPT_BADGE[m.department])}</span>` : '';
       const ac = safeHex(m.variantAccent || m.visual?.accent, '');
       const cap = m.capability || 'workspace';
@@ -594,16 +490,16 @@
       const u = m.usage || detail?.summary?.usage;
       const tok = Number(u?.input_tokens || 0) + Number(u?.output_tokens || 0);
       const stats = [
-        isListener ? '只读旁听 · 不占任务进度' : (m.branch || m.workspace_mode || m.mode || 'inherit'),
+        m.branch || m.workspace_mode || m.mode || 'inherit',
         turns ? `${turns} 轮` : '',
-        !isListener && steps ? `${steps} 步` : '',
+        steps ? `${steps} 步` : '',
         tok > 0 ? `${fmtTok(tok)} tok` : '',
       ].filter(Boolean).join(' · ');
 
       memberEl.innerHTML = `${beeTileHtml(m.name, m.engine, m.visual?.color, 'md')}
         <div class="bs-ins-meta">
           <div class="bs-ins-badges">
-            <span class="bs-tag ${stCls}">${esc(isListener ? (rawSt === 'working' ? '翻译中' : '旁听中') : stText)}</span>
+            <span class="bs-tag ${stCls}">${esc(stText)}</span>
             ${taskMeta ? `<span class="bs-tag ${taskMeta[1]}">${esc(taskMeta[0])}</span>` : ''}
             ${deptTag}
             <span class="bs-pill mono">${ac ? `<span class="bs-vdot" style="background:${ac}"></span>` : ''}${esc(m.variant || engineLabel(m.engine))}</span>
@@ -616,21 +512,21 @@
       updateChoices();
 
       const snap = getSnap();
-      const alive = rawSt !== 'killed' && !m.killed && !snap?.closed && !m.syntheticListener;
-      const canAccept = alive && !isListener && (taskSt === 'review' || taskSt === 'blocked');
-      const canNative = !isListener && Boolean((m.conversation_id || m.conversationId) && host.canOpenConversation());
+      const alive = rawSt !== 'killed' && !m.killed && !snap?.closed;
+      const canAccept = alive && (taskSt === 'review' || taskSt === 'blocked');
+      const canNative = Boolean((m.conversation_id || m.conversationId) && host.canOpenConversation());
       controlsWrap.classList.toggle('hidden', !alive && !canNative);
-      directForm.classList.toggle('hidden', isListener || !m.external || !alive);
-      directHist.classList.toggle('hidden', isListener);
+      directForm.classList.toggle('hidden', !m.external || !alive);
+      directHist.classList.remove('hidden');
       switchForm.classList.toggle('hidden', !alive);
       acceptBtn?.classList.toggle('hidden', !canAccept);
-      retryBtn.textContent = isListener ? '重新翻译未读' : '重试';
+      retryBtn.textContent = '重试';
       retryBtn.classList.toggle('hidden', !alive);
       killBtn.classList.toggle('hidden', !alive);
       nativeBtn.classList.toggle('hidden', !canNative);
 
       if (!detail) return;
-      const cmd = isListener ? '' : (detail.takeoverCommand || '');
+      const cmd = detail.takeoverCommand || '';
       takeoverWrap.classList.toggle('hidden', !cmd);
       if (cmd) {
         const shellKind = cmd.startsWith('Set-Location ') ? 'PowerShell' : 'POSIX Shell';
@@ -744,27 +640,7 @@
       }
     }, true);
 
-    streamEl.addEventListener('click', async (ev) => {
-      const trBtn = ev.target.closest('#bs-listener-translate, #bs-listener-translate-cta');
-      if (trBtn) {
-        trBtn.disabled = true;
-        trBtn.textContent = '翻译中…';
-        try {
-          const res = await request('/api/listener/translate', 'POST', scoped({}));
-          toast(res?.mode === 'async' ? '已唤醒监听蜂翻译最新对话' : `已生成 ${res?.translated ?? 0} 条人话对话`);
-          await host.forcePoll();
-          await refresh({ force: true });
-        } catch (err) {
-          toast(err.message);
-          renderStream();
-        }
-        return;
-      }
-      const jumpBtn = ev.target.closest('[data-jump-board-seq]');
-      if (jumpBtn) {
-        host.jumpSeq?.(Number(jumpBtn.dataset.jumpBoardSeq));
-        return;
-      }
+    streamEl.addEventListener('click', (ev) => {
       const btn = ev.target.closest('[data-body-toggle]');
       if (!btn) return;
       const k = btn.dataset.bodyToggle;

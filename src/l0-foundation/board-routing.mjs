@@ -37,7 +37,7 @@ export const PROCESS_STATUSES = Object.freeze(['working', 'waiting', 'error', 'k
 export const TASK_STATES = Object.freeze(['queued', 'active', 'review', 'done', 'blocked', 'failed', 'cancelled']);
 export const WORKER_POST_TASK_STATES = Object.freeze(['active', 'review', 'blocked', 'failed']);
 export const TERMINAL_TURN_STATES = Object.freeze(['review', 'done', 'blocked', 'failed', 'cancelled']);
-export const DEPARTMENTS = Object.freeze(['idea', 'builder', 'inspector', 'listener']);
+export const DEPARTMENTS = Object.freeze(['idea', 'builder', 'inspector']);
 
 const TASK_STATE_SET = new Set(TASK_STATES);
 const DONE_TAG_RE = /^\[(done)\]/i;

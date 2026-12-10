@@ -385,6 +385,11 @@ test('Standalone HTTP serves all v0.4 assets and routes and dispatches actual mo
     assert.equal(res.status, 200, asset);
     assert.ok((await res.text()).length > 30, asset);
   }
+  const logoRes = await fetch(base + '/logo.svg');
+  assert.equal(logoRes.status, 200, '/logo.svg');
+  assert.match(logoRes.headers.get('content-type') || '', /image\/svg\+xml/);
+  assert.equal(await logoRes.text(), readFileSync(path.join(root, 'assets/logo.svg'), 'utf8'));
+  assert.equal((await fetch(base + '/logo.svg', { method: 'POST' })).status, 405);
   assert.equal((await request('/api/swarm')).swarm, null);
   assert.ok((await request('/api/providers')).providers.find(p => p.id === 'codex').available);
   assert.ok((await request('/api/providers/models')).engines.codex);

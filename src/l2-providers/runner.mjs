@@ -13,7 +13,7 @@ import { summarizeError } from '../l0-foundation/error-summary.mjs';
 import { TERMINAL_TURN_STATES } from '../l0-foundation/board-routing.mjs';
 import * as board from '../l1-board/board.mjs';
 import { cleanupWorkspace, getWorkspaceChangeCount } from '../l1-board/worktree.mjs';
-import { divisionSummary } from './divisions.mjs';
+import { BUILTIN_TRANSLATOR, readTranslatorConfig } from './divisions.mjs';
 import { resolveAdapter } from './registry.mjs';
 import { isNativeAntigravityMember } from './adapters/antigravity.mjs';
 
@@ -34,6 +34,18 @@ function locations(swarmId, memberName, env) {
     summary: path.join(dir, 'logs', `${memberName}.summary.json`),
     direct: path.join(dir, 'logs', `${memberName}.direct.jsonl`),
     listenerChat: path.join(dir, 'logs', 'listener.chat.jsonl'),
+  };
+}
+
+function translatorLocations(swarmId, env) {
+  const dir = getSwarmDir(swarmId, env);
+  return {
+    dir,
+    lock: path.join(dir, 'locks', 'translator.lock'),
+    state: path.join(dir, 'logs', 'translator.state.json'),
+    log: path.join(dir, 'logs', 'translator.jsonl'),
+    summary: path.join(dir, 'logs', 'translator.summary.json'),
+    chat: path.join(dir, 'logs', 'listener.chat.jsonl'),
   };
 }
 
@@ -155,7 +167,6 @@ const DEPT_LABEL = {
   idea: '💡 点子蜂',
   builder: '🔨 力工蜂',
   inspector: '⚖️ 督察蜂',
-  listener: '🎧 监听蜂',
 };
 
 function listenerCleanFallback(rawText, max = 140) {
@@ -771,7 +782,10 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
           ...(!direct && !isListener && failed ? { eventReason: 'turn_failed', eventActor: 'runner' } : {}),
         });
         for (const request of consumed) try { unlinkSync(request.file); } catch {}
-        if (!direct && !isListener) wakeMentionedWorkers(swarmId, board.readMessages(swarmId, { sinceSeq: beforeSeq, all: true, env }).filter(message => message.sender === memberName && (!message.turnId || message.turnId === turnId)), env);
+        if (!direct && !isListener) {
+          wakeMentionedWorkers(swarmId, board.readMessages(swarmId, { sinceSeq: beforeSeq, all: true, env }).filter(message => message.sender === memberName && (!message.turnId || message.turnId === turnId)), env);
+          await maybeTriggerTranslator(swarmId, env).catch(() => {});
+        }
         completed++;
         if (!stillThisTurn || (isListener && failed)) {
           if (!stillThisTurn) {
@@ -874,141 +888,105 @@ export function isWorkerProcessAlive(swarmId, memberName, member = null, { env =
 
 export function readListenerChat(swarmId, { limit = 200, env = process.env } = {}) {
   if (!Number.isSafeInteger(limit) || limit < 0) throw new Error('Invalid chat limit');
-  return limit ? readJsonl(locations(swarmId, 'listener', env).listenerChat).slice(-limit) : [];
+  return limit ? readJsonl(translatorLocations(swarmId, env).chat).slice(-limit) : [];
 }
 
-export async function ensureListenerForSwarm(swarmId, { env = process.env, triggerIfUnread = false, providers } = {}) {
-  const swarm = board.getSwarmState(swarmId, { env });
-  const listenerDiv = divisionSummary({ repoRoot: swarm.repoRoot, env, providers }).find(d => d.id === 'listener');
-  const existing = swarm.members?.listener || null;
-  if (!listenerDiv || listenerDiv.effectiveMode !== 'assigned' || !listenerDiv.resolved) {
-    return null;
+export function readTranslatorStatus(swarmId, { env = process.env } = {}) {
+  const loc = translatorLocations(swarmId, env);
+  const state = readJsonSafe(loc.state, null);
+  const owner = readJsonSafe(path.join(loc.lock, 'owner.json'));
+  const running = Boolean(alive(owner?.pid) || (state?.running && alive(state?.pid)));
+  return {
+    running,
+    pid: running ? (owner?.pid ?? state?.pid ?? null) : null,
+    sessionId: state?.sessionId || null,
+    lastTranslatedSeq: Number(state?.lastTranslatedSeq) || 0,
+    error: state?.error || null,
+    updatedAt: state?.updatedAt || null,
+  };
+}
+
+export async function stopTranslatorProcess(swarmId, { env = process.env } = {}) {
+  const loc = translatorLocations(swarmId, env);
+  const owner = readJsonSafe(path.join(loc.lock, 'owner.json'));
+  const state = readJsonSafe(loc.state, null);
+  const pid = owner?.pid || state?.pid;
+  if (pid && pid !== process.pid && alive(pid)) {
+    terminatePid(pid, 'SIGTERM');
+    for (let count = 0; count < 20 && alive(pid); count++) await delay(25);
+    if (alive(pid)) terminatePid(pid, 'SIGKILL');
   }
-  if (swarm.closed) return existing;
-  const res = listenerDiv.resolved;
-  if (!existing) {
-    await board.addMember(swarmId, {
-      name: 'listener',
-      role: 'listener',
-      department: 'listener',
-      engine: res.engine,
-      variant: res.variant,
-      variantAccent: res.accent,
-      model: res.model,
-      profile: res.profile,
-      reasoningEffort: res.reasoningEffort,
-      capability: 'readonly',
-      workspace: swarm.repoRoot,
-      mode: 'inherit',
-      brief: '驻场旁听全局消息板，实时同声传译为人类可读的监工群聊。',
-      silentBrief: true,
-      env,
-    });
-  } else if (existing.status === 'killed' || existing.engine !== res.engine || existing.variant !== res.variant || (existing.model || null) !== (res.model || null)) {
-    if (existing.status !== 'killed') await stopWorkerProcess({ swarmId, memberName: 'listener', env }).catch(() => {});
-    await board.updateMember(swarmId, {
-      name: 'listener',
-      patch: {
-        role: 'listener',
-        department: 'listener',
-        engine: res.engine,
-        variant: res.variant || null,
-        variantAccent: res.accent || null,
-        model: res.model || null,
-        profile: res.profile || null,
-        reasoningEffort: res.reasoningEffort || null,
-        capability: 'readonly',
-        sessionId: existing.engine === res.engine ? (existing.sessionId || null) : null,
-        status: 'waiting',
-        error: null,
-        stopReason: null,
-        errorSummary: null,
-        activeTurnId: null,
-      },
-      eventReason: existing.status === 'killed' ? 'revive_listener' : 'switch',
-      eventActor: 'coordinator',
-      env,
+  if (!alive(pid)) {
+    const currentOwner = readJsonSafe(path.join(loc.lock, 'owner.json'));
+    const sameToken = owner?.token && currentOwner?.token === owner.token;
+    const staleSamePid = !owner?.token && currentOwner?.pid === owner?.pid && !alive(currentOwner?.pid);
+    if (sameToken || staleSamePid || (!currentOwner && owner)) {
+      rmSync(loc.lock, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    }
+  }
+  if (state) {
+    writeJsonAtomic(loc.state, {
+      ...state,
+      running: false,
+      pid: null,
+      updatedAt: new Date().toISOString(),
     });
   }
-  if (triggerIfUnread) await maybeWakeListener(swarmId, env);
-  return board.getSwarmState(swarmId, { env }).members?.listener || null;
+  return { stopped: true };
 }
 
-export async function maybeWakeListener(swarmId, env = process.env) {
-  let state;
-  try { state = board.getSwarmState(swarmId, { env }); } catch { return { queued: false }; }
-  if (state.closed) return { queued: false };
-  const listener = state.members?.listener;
-  if (!listener) {
-    const listenerDiv = divisionSummary({ repoRoot: state.repoRoot, env }).find(d => d.id === 'listener');
-    if (listenerDiv?.effectiveMode === 'assigned') {
-      await ensureListenerForSwarm(swarmId, { env, triggerIfUnread: true }).catch(() => {});
-      return { queued: true, attaching: true };
-    }
-    return { queued: false };
-  }
-  if (listener.status === 'killed') return { queued: false };
-  const msgs = unread(swarmId, listener, env);
-  if (!msgs.length) return { queued: false };
-  return triggerWorkerWakeup({ swarmId, memberName: 'listener', env });
+function untranslatedMessages(swarmId, env, seenSeqs) {
+  return board.readMessages(swarmId, { all: true, env })
+    .filter(m => !m.control && m.sender !== 'listener' && String(m.text || '').trim() && !seenSeqs.has(Number(m.seq)));
 }
 
-export async function translateSwarmNow(swarmId, { env = process.env, forceRebuild = false } = {}) {
-  const swarm = board.getSwarmState(swarmId, { env });
-  const listenerDiv = divisionSummary({ repoRoot: swarm.repoRoot, env }).find(d => d.id === 'listener');
-  const member = swarm.members?.listener || null;
-  const spec = (listenerDiv?.effectiveMode === 'assigned' && listenerDiv.resolved)
-    ? listenerDiv.resolved
-    : (member && member.status !== 'killed'
-        ? {
-            engine: member.engine,
-            variant: member.variant,
-            model: member.model,
-            profile: member.profile,
-            reasoningEffort: member.reasoningEffort,
-            enabled: true,
-          }
-        : null);
-  if (!spec || !spec.engine || spec.enabled === false) {
-    throw new Error('请先在「分工」页为监听蜂指派一个可用模型品系。');
-  }
-
-  const loc = locations(swarmId, 'listener', env);
-  const allMsgs = board.readMessages(swarmId, { all: true, env })
-    .filter(m => !m.control && m.sender !== 'listener' && String(m.text || '').trim());
-  if (!allMsgs.length) return { translated: 0, total: 0, mode: swarm.closed ? 'sync' : 'async' };
-
-  if (!swarm.closed) {
-    await ensureListenerForSwarm(swarmId, { env });
-    if (forceRebuild) {
-      writeFileSync(loc.listenerChat, '', 'utf8');
-      await board.updateMember(swarmId, { name: 'listener', patch: { lastReadSeq: 0 }, env });
-    }
-    const wake = triggerWorkerWakeup({ swarmId, memberName: 'listener', env });
-    return { ...wake, mode: 'async' };
-  }
-
-  const existing = forceRebuild ? [] : readJsonl(loc.listenerChat);
-  const seenKeys = new Set(existing.map(item => `${item.seq}:${item.speaker}`));
-  const pending = forceRebuild
-    ? allMsgs
-    : allMsgs.filter(m => !seenKeys.has(`${Number(m.seq)}:${String(m.sender || 'coordinator')}`));
-  if (!pending.length) {
-    return { translated: 0, total: existing.length, mode: 'sync', alreadyUpToDate: true };
-  }
-
-  const adapter = resolveAdapter(spec.engine, { repoRoot: swarm.repoRoot, env });
-  const controller = new AbortController();
+export async function runTranslatorLoop({ swarmId, env = process.env, force = false } = {}) {
+  const loc = translatorLocations(swarmId, env);
   const timeoutMs = Number(env.BSWARM_LISTENER_TIMEOUT_MS ?? 60000);
-  const chunkSize = 25;
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  let acquired = false;
   let added = 0;
-  let recent = [...existing];
-  await withWorkerLock(loc.lock, async () => {
-    await withConcurrencySlot(env, controller.signal, async () => {
-      for (let i = 0; i < pending.length; i += chunkSize) {
-        const chunk = pending.slice(i, i + chunkSize);
+  let total = 0;
+  let lastError = null;
+  let sessionId = readJsonSafe(loc.state, null)?.sessionId || null;
+  let lastTranslatedSeq = Number(readJsonSafe(loc.state, null)?.lastTranslatedSeq) || 0;
+
+  const writeState = patch => {
+    try {
+      mkdirSync(path.dirname(loc.state), { recursive: true });
+      writeJsonAtomic(loc.state, {
+        running: false,
+        pid: null,
+        sessionId,
+        lastTranslatedSeq,
+        error: lastError,
+        updatedAt: new Date().toISOString(),
+        ...patch,
+      });
+    } catch {}
+  };
+
+  try {
+    await withWorkerLock(loc.lock, async () => {
+      acquired = true;
+      process.on('SIGTERM', stop);
+      process.on('SIGINT', stop);
+      while (!controller.signal.aborted) {
+        if (!force && !readTranslatorConfig({ env }).enabled) break;
+        const swarm = board.getSwarmState(swarmId, { env });
+        const existing = readJsonl(loc.chat);
+        total = existing.length;
+        const seenSeqs = new Set(existing.map(item => Number(item.seq)).filter(n => n > 0));
+        const pending = untranslatedMessages(swarmId, env, seenSeqs);
+        if (!pending.length) break;
+
+        const chunk = pending.slice(0, 25);
+        lastError = null;
+        writeState({ running: true, pid: process.pid, error: null });
+
         const turnState = {
-          sessionId: null,
+          sessionId,
           steps: [],
           lastActivity: null,
           finalText: '',
@@ -1024,59 +1002,122 @@ export async function translateSwarmNow(swarmId, { env = process.env, forceRebui
           abortedLoop: false,
           turnFailed: false,
         };
-        const prompt = buildListenerPrompt({ swarm, unreadMessages: chunk, existingChat: recent.slice(-3) });
-        const effort = spec.engine === 'antigravity' && !spec.reasoningEffort && (spec.model === 'flash_lite' || spec.model === 'flash')
-          ? 'low'
-          : spec.reasoningEffort;
-        const command = adapter.buildTurnCommand({
-          prompt,
-          cwd: swarm.repoRoot,
-          sessionId: null,
-          model: spec.model,
-          profile: spec.profile,
-          reasoningEffort: effort,
-          capability: 'readonly',
-          extraArgs: spec.engine === 'antigravity' ? ['--disable-slash-commands'] : [],
-          bin: adapter.provider.bin,
-          workerName: 'listener',
-          swarmId,
-          bswarmBin,
-        });
-        const childEnv = {
-          ...withPrependedPath(stripHostInternalEnv(env), repoBin),
-          BSWARM_SWARM_ID: swarmId,
-          BSWARM_AGENT: 'listener',
-          BSWARM_DATA_DIR: getDataRoot(env),
-          BSWARM_WORKER: '1',
-        };
-        const res = await executeTurn({
-          command,
-          adapter,
-          childEnv,
-          loc,
-          state: turnState,
-          patch: async () => {},
-          timeoutMs,
-          signal: controller.signal,
-        });
-        if (res.timedOut || turnState.turnFailed || (typeof res.code === 'number' && res.code !== 0) || !String(turnState.finalText || '').trim()) {
-          throw new Error(turnState.error || `监听蜂翻译失败 (${res.code ?? 'timeout'})`);
+        let failedMsg = null;
+        try {
+          await withConcurrencySlot(env, controller.signal, async () => {
+            const adapter = resolveAdapter(BUILTIN_TRANSLATOR.engine, { repoRoot: swarm.repoRoot, env });
+            const prompt = buildListenerPrompt({ swarm, unreadMessages: chunk, existingChat: existing.slice(-3) });
+            const command = adapter.buildTurnCommand({
+              prompt,
+              cwd: swarm.repoRoot,
+              sessionId,
+              model: BUILTIN_TRANSLATOR.model,
+              reasoningEffort: BUILTIN_TRANSLATOR.reasoningEffort,
+              capability: 'readonly',
+              extraArgs: ['--disable-slash-commands'],
+              bin: adapter.provider.bin,
+              workerName: 'listener',
+              swarmId,
+              bswarmBin,
+            });
+            const childEnv = {
+              ...withPrependedPath(stripHostInternalEnv(env), repoBin),
+              BSWARM_SWARM_ID: swarmId,
+              BSWARM_AGENT: 'translator',
+              BSWARM_DATA_DIR: getDataRoot(env),
+              BSWARM_WORKER: '1',
+            };
+            const res = await executeTurn({
+              command,
+              adapter,
+              childEnv,
+              loc,
+              state: turnState,
+              patch: async () => {},
+              timeoutMs,
+              signal: controller.signal,
+            });
+            if (turnState.sessionId) sessionId = turnState.sessionId;
+            if (res.timedOut || turnState.turnFailed || (typeof res.code === 'number' && res.code !== 0) || !String(turnState.finalText || '').trim()) {
+              failedMsg = turnState.errorSummary || turnState.error || `监听蜂翻译失败 (${res.code ?? (res.timedOut ? 'timeout' : 'empty')})`;
+            }
+          });
+        } catch (error) {
+          failedMsg = error.message;
+        }
+        if (failedMsg) {
+          lastError = redactSecrets(String(failedMsg));
+          writeState({ running: false, pid: null, error: lastError });
+          break;
         }
         const entries = parseListenerChatEntries(turnState.finalText, chunk, swarm.members);
-        if (forceRebuild && i === 0) writeFileSync(loc.listenerChat, '', 'utf8');
         for (const entry of entries) {
           const clean = redactSecrets(entry);
-          const key = `${clean.seq}:${clean.speaker}`;
-          if (!forceRebuild && seenKeys.has(key)) continue;
-          seenKeys.add(key);
-          appendJsonl(loc.listenerChat, clean);
-          recent.push(clean);
+          const s = Number(clean.seq);
+          if (seenSeqs.has(s)) continue;
+          seenSeqs.add(s);
+          appendJsonl(loc.chat, clean);
           added++;
+          total++;
+          if (s > lastTranslatedSeq) lastTranslatedSeq = s;
         }
+        writeState({ running: true, pid: process.pid, error: null });
       }
     });
+  } finally {
+    if (acquired) {
+      process.removeListener('SIGTERM', stop);
+      process.removeListener('SIGINT', stop);
+      writeState({ running: false, pid: null });
+    }
+  }
+  return { acquired, added, total, error: lastError };
+}
+
+export async function maybeTriggerTranslator(swarmId, env = process.env, { allowClosed = false, force = false } = {}) {
+  if (!force && !readTranslatorConfig({ env }).enabled) return { queued: false, spawned: false };
+  let state;
+  try { state = board.getSwarmState(swarmId, { env }); } catch { return { queued: false, spawned: false }; }
+  if (!state || (!allowClosed && state.closed)) return { queued: false, spawned: false };
+  const loc = translatorLocations(swarmId, env);
+  const existing = readJsonl(loc.chat);
+  const seenSeqs = new Set(existing.map(item => Number(item.seq)).filter(n => n > 0));
+  if (!untranslatedMessages(swarmId, env, seenSeqs).length) return { queued: false, spawned: false };
+  const owner = readJsonSafe(path.join(loc.lock, 'owner.json'));
+  if (alive(owner?.pid)) return { queued: true, spawned: false };
+  const child = spawn(process.execPath, [workerFile, swarmId, '__translator__', ...(force ? ['--force'] : [])], {
+    env,
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
   });
-  return { translated: added, total: recent.length, mode: 'sync' };
+  child.on('error', () => {});
+  child.unref();
+  return { queued: true, spawned: true, pid: child.pid };
+}
+
+export async function translateSwarmNow(swarmId, { env = process.env, forceRebuild = false } = {}) {
+  const swarm = board.getSwarmState(swarmId, { env });
+  const loc = translatorLocations(swarmId, env);
+  if (forceRebuild) {
+    mkdirSync(path.dirname(loc.chat), { recursive: true });
+    writeFileSync(loc.chat, '', 'utf8');
+    const prevState = readJsonSafe(loc.state, null);
+    if (prevState) writeJsonAtomic(loc.state, { ...prevState, sessionId: null, lastTranslatedSeq: 0, error: null });
+  }
+  const existing = forceRebuild ? [] : readJsonl(loc.chat);
+  const seenSeqs = new Set(existing.map(item => Number(item.seq)).filter(n => n > 0));
+  const pending = untranslatedMessages(swarmId, env, seenSeqs);
+  if (!pending.length) {
+    return { translated: 0, total: existing.length, mode: swarm.closed ? 'sync' : 'async', alreadyUpToDate: true };
+  }
+  if (!swarm.closed) {
+    const wake = await maybeTriggerTranslator(swarmId, env, { force: true });
+    return { ...wake, mode: 'async' };
+  }
+  const res = await runTranslatorLoop({ swarmId, env, force: true });
+  if (res.error && res.added === 0) throw new Error(res.error);
+  return { translated: res.added, total: res.total, mode: 'sync' };
 }
 
 export function pruneClosedSwarmLogs(swarmId, { env = process.env, maxLogBytes = 256 * 1024, keepTailLines = 200 } = {}) {
@@ -1109,6 +1150,7 @@ export function pruneClosedSwarmLogs(swarmId, { env = process.env, maxLogBytes =
 
 export async function closeSwarmAndCleanup(swarmId, { env = process.env } = {}) {
   const closed = await board.closeSwarm(swarmId, { env });
+  await stopTranslatorProcess(swarmId, { env }).catch(() => {});
   const cleanedWorktrees = [];
   const preservedWorktrees = [];
   for (const member of Object.values(closed.members || {})) {

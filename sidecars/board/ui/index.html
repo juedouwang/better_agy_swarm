@@ -6,6 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'none'; child-src 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Better Swarm · 协作面板</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg">
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/bswarm-ext.css">
   <script defer src="/preload.js"></script>
@@ -22,10 +23,7 @@
       <header class="mast">
         <div class="mast-inner">
           <div class="identity">
-            <svg class="brand-hex" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M8 1.4L13.8 4.7V11.3L8 14.6L2.2 11.3V4.7L8 1.4Z" stroke="currentColor" stroke-width="1.4"/>
-              <circle cx="8" cy="8" r="1.9" fill="currentColor"/>
-            </svg>
+            <img class="brand-logo" src="/logo.svg" width="22" height="22" alt="" aria-hidden="true">
             <h1 id="title">协作面板</h1>
             <span id="live" role="status">正在连接</span>
             <span id="closed" class="badge" hidden>已归档</span>
@@ -62,10 +60,20 @@
 
       <section id="tab-feed" class="pane" role="tabpanel" aria-labelledby="nav-feed" hidden>
         <div id="feed-filter-bar" class="feed-filter-bar" hidden>
-          <div class="segments" role="group" aria-label="消息筛选">
+          <div id="feed-filter-segs" class="segments" role="group" aria-label="消息筛选">
             <button id="feed-filter-all" type="button" data-feed-filter="all" aria-pressed="true">全部 <span id="cnt-feed-all" class="seg-cnt">0</span></button>
             <button id="feed-filter-milestones" type="button" data-feed-filter="milestones" aria-pressed="false">关键进展 <span id="cnt-feed-milestones" class="seg-cnt">0</span></button>
             <button id="feed-filter-issues" type="button" data-feed-filter="issues" aria-pressed="false">阻塞与异常 <span id="cnt-feed-issues" class="seg-cnt">0</span></button>
+          </div>
+          <div class="feed-translator-bar">
+            <div id="feed-view-mode" class="segments feed-lang-segs" role="group" aria-label="消息语言视图" hidden>
+              <button type="button" data-feed-lang="translated" aria-pressed="true">译文</button>
+              <button type="button" data-feed-lang="original" aria-pressed="false">原文</button>
+            </div>
+            <button id="feed-listener-toggle" type="button" class="feed-listener-pill" role="switch" aria-checked="false" title="启用内置 Antigravity flash 模型同声传译消息板">
+              <span class="feed-listener-dot" aria-hidden="true"></span>
+              <span class="feed-listener-label">🎧 启动监听蜂</span>
+            </button>
           </div>
         </div>
         <div id="feed-older-wrap" class="feed-older-wrap" hidden>
@@ -100,7 +108,7 @@
 
       <section id="tab-divisions" class="pane" role="tabpanel" aria-labelledby="nav-divisions" hidden>
         <div class="section-head">
-          <span class="sec-kicker">四大部门分工编制 · 已锁定部门将严格按指派拉起并禁止越权更换；点开部门可在下方横向滚轮选择全部蜂种品系</span>
+          <span class="sec-kicker">三大部门分工编制 · 已锁定部门将严格按指派拉起并禁止越权更换；点开部门可在下方横向滚轮选择全部蜂种品系</span>
           <div class="bs-div-head-actions">
             <button id="bs-refresh-divisions" type="button" class="ghost-btn sm">↻ 刷新可用模型</button>
             <button id="bs-reset-divisions" type="button" class="ghost-btn sm">恢复默认分工</button>

@@ -11,9 +11,10 @@ import { upsertVariant } from '../src/l2-providers/registry.mjs';
 import {
   divisionSummary, saveDivisionAssignment, resetDivisionAssignments,
   resolveDepartmentDefaults, enforceDivisionPolicy, divisionConfigPath,
+  readTranslatorConfig, saveTranslatorConfig,
 } from '../src/l2-providers/divisions.mjs';
 import {
-  readListenerChat, stopWorkerProcess, parseListenerChatEntries,
+  readListenerChat, stopWorkerProcess, stopTranslatorProcess, parseListenerChatEntries,
 } from '../src/l2-providers/runner.mjs';
 import { createMcpHandler } from '../src/l3-surfaces/mcp-server.mjs';
 import { createBoardApiHandler, createWakeWatcher } from '../sidecars/board/main.mjs';
@@ -79,6 +80,7 @@ function makeFixture(t) {
 
   t.after(async () => {
     for (const swarm of board.listSwarms({ env })) {
+      await stopTranslatorProcess(swarm.swarmId, { env }).catch(() => {});
       for (const name of Object.keys(swarm.members || {})) {
         if (name !== 'coordinator') await stopWorkerProcess({ swarmId: swarm.swarmId, memberName: name, env }).catch(() => {});
       }
@@ -98,30 +100,33 @@ async function eventually(check, label) {
   assert.fail(`Timed out waiting for ${label}`);
 }
 
-test('divisions defaults, validation, persistence, reset, and department auto-resolution', async t => {
+test('divisions defaults (3 business departments), translator preference persistence, validation, and reset', async t => {
   const f = makeFixture(t);
 
-  // Default state: business departments -> queen, listener -> off
+  // Default state: 3 business departments -> queen, built-in translator -> off
   const initial = divisionSummary({ repoRoot: f.repo, env: f.env });
-  assert.equal(initial.length, 4);
+  assert.equal(initial.length, 3);
   const byId = Object.fromEntries(initial.map(d => [d.id, d]));
   assert.equal(byId.idea.effectiveMode, 'queen');
   assert.equal(byId.builder.effectiveMode, 'queen');
   assert.equal(byId.inspector.effectiveMode, 'queen');
-  assert.equal(byId.listener.effectiveMode, 'off');
+  assert.equal(byId.listener, undefined);
+  assert.equal(readTranslatorConfig({ env: f.env }).enabled, false);
 
-  // Create custom codex variant & assign to builder, assign antigravity-flash_lite to listener
+  // Create custom codex variant & assign to builder; toggle translator preference on
   await upsertVariant('codex', { id: 'codex-sol', label: '6.2-sol', model: 'gpt-6.2-sol', reasoningEffort: 'high' }, { env: f.env });
   await saveDivisionAssignment('builder', { engine: 'codex', variant: 'codex-sol' }, { repoRoot: f.repo, env: f.env });
-  const afterListener = await saveDivisionAssignment('listener', { engine: 'antigravity', variant: 'antigravity-flash_lite' }, { repoRoot: f.repo, env: f.env });
-  const afterById = Object.fromEntries(afterListener.map(d => [d.id, d]));
+  const trOn = await saveTranslatorConfig(true, { env: f.env });
+  assert.equal(trOn.enabled, true);
+  assert.equal(readTranslatorConfig({ env: f.env }).enabled, true);
+
+  const afterById = Object.fromEntries(divisionSummary({ repoRoot: f.repo, env: f.env }).map(d => [d.id, d]));
   assert.equal(afterById.builder.effectiveMode, 'assigned');
   assert.equal(afterById.builder.resolved.variant, 'codex-sol');
-  assert.equal(afterById.listener.effectiveMode, 'assigned');
-  assert.equal(afterById.listener.resolved.engine, 'antigravity');
 
   const persisted = JSON.parse(readFileSync(divisionConfigPath({ env: f.env }), 'utf8'));
   assert.deepEqual(persisted.assignments.builder, { engine: 'codex', variant: 'codex-sol' });
+  assert.equal(persisted.translator.enabled, true);
 
   // resolveDepartmentDefaults applies assigned strain + recommended guardrails when omitted
   const builderDefaults = resolveDepartmentDefaults('builder', {}, { repoRoot: f.repo, env: f.env });
@@ -135,25 +140,31 @@ test('divisions defaults, validation, persistence, reset, and department auto-re
   assert.equal(inspectorDefaults.capability, 'readonly');
   assert.equal(inspectorDefaults.workspace, 'inherit');
 
-  // Validation rejects invalid department or unknown variant
+  // Validation rejects listener, unknown departments, or unknown variants
+  await assert.rejects(() => saveDivisionAssignment('listener', { engine: 'codex' }, { env: f.env }), /Invalid department/);
   await assert.rejects(() => saveDivisionAssignment('runner', { engine: 'codex' }, { env: f.env }), /Invalid department/);
   await assert.rejects(() => saveDivisionAssignment('idea', { engine: 'codex', variant: 'nonexistent' }, { env: f.env }), /Unknown or disabled variant/);
 
-  // Sidecar API round-trip + reset
+  // Sidecar API round-trip + reset (resetting divisions preserves translator preference)
   const apiRes = await f.api.saveDivision({ department: 'idea', engine: 'antigravity', variant: 'antigravity-pro' });
   assert.equal(apiRes.divisions.find(d => d.id === 'idea').effectiveMode, 'assigned');
   const resetRes = await f.api.saveDivision({ reset: true });
+  assert.equal(resetRes.divisions.length, 3);
   assert.equal(resetRes.divisions.find(d => d.id === 'idea').effectiveMode, 'queen');
   assert.equal(resetRes.divisions.find(d => d.id === 'builder').effectiveMode, 'queen');
-  assert.equal(resetRes.divisions.find(d => d.id === 'listener').effectiveMode, 'off');
+  assert.equal(resetRes.divisions.find(d => d.id === 'inspector').effectiveMode, 'queen');
+  assert.equal(readTranslatorConfig({ env: f.env }).enabled, true, 'division reset must preserve translator toggle preference');
 
-  // Cleanup check for reset helper
+  // Direct reset helper preserves translator preference; explicit saveTranslatorConfig(false) turns it off
   await saveDivisionAssignment('idea', { engine: 'antigravity', variant: 'antigravity-pro' }, { env: f.env });
   const cleared = await resetDivisionAssignments({ env: f.env });
   assert.equal(cleared.find(d => d.id === 'idea').effectiveMode, 'queen');
+  assert.equal(readTranslatorConfig({ env: f.env }).enabled, true);
+  await saveTranslatorConfig(false, { env: f.env });
+  assert.equal(readTranslatorConfig({ env: f.env }).enabled, false);
 });
 
-test('listener bee auto-attaches when enabled, translates human group chat without board/task/wake pollution, and supports closed-swarm translate', async t => {
+test('built-in agy flash translator: default off zero cost, pill toggle persistence, background translation & closed swarm support', async t => {
   const f = makeFixture(t);
   const callTool = async (name, args) => {
     const res = await f.mcp({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
@@ -161,18 +172,13 @@ test('listener bee auto-attaches when enabled, translates human group chat witho
     return res.result.structuredContent;
   };
 
-  // Enable listener with antigravity-flash_lite (and assign builder to codex)
-  await saveDivisionAssignment('listener', { engine: 'antigravity', variant: 'antigravity-flash_lite' }, { repoRoot: f.repo, env: f.env });
   await saveDivisionAssignment('builder', { engine: 'codex', variant: 'codex-default' }, { repoRoot: f.repo, env: f.env });
 
   const init = await callTool('bswarm_init', { title: 'Division Swarm', repo_root: f.repo, conversation_id: 'conv-div-1' });
   const swarmId = init.swarm.swarmId;
-  assert.ok(init.swarm.members.listener, 'listener should attach on bswarm_init when configured');
-  assert.equal(init.swarm.members.listener.role, 'listener');
-  assert.equal(init.swarm.members.listener.taskState, null);
-  assert.equal(board.readMessages(swarmId, { all: true, env: f.env }).length, 0, 'attaching listener must not emit board post');
+  assert.equal(init.swarm.members.listener, undefined, 'no listener swarm member may be created');
 
-  // Add a builder worker via department: auto-picks codex + workspace: share + keeps @all away from listener
+  // Add a builder worker via department: auto-picks codex + workspace: share
   const added = await callTool('bswarm_add', {
     swarm_id: swarmId,
     name: 'sol-worker',
@@ -185,44 +191,62 @@ test('listener bee auto-attaches when enabled, translates human group chat witho
   assert.equal(added.member.mode, 'share');
   assert.equal(added.member.capability, 'workspace');
 
-  // Broadcast @all: recipients must NOT include listener
+  // Broadcast @all: only worker receives it, default translator OFF produces 0 translations
   const bcast = await callTool('bswarm_post', { swarm_id: swarmId, text: '@all 请同步各自进度，准备进入审查阶段。' });
-  assert.ok(bcast.recipients.includes('sol-worker'));
-  assert.ok(!bcast.recipients.includes('listener'), '@all must never add listener as recipient');
+  assert.deepEqual(bcast.recipients, ['sol-worker']);
 
-  // Snapshot / taskSummary / workstreams / WakeWatcher ignore listener completely
-  const snap = f.api.getSwarm({ swarmId });
-  assert.equal(snap.taskSummary.total, 1, 'listener must never increment task denominator');
-  assert.equal(snap.workstreams.length, 1);
-  assert.ok(snap.members.some(m => m.name === 'listener' && m.role === 'listener'));
+  const offSnap = f.api.getSwarm({ swarmId });
+  assert.equal(offSnap.translator.enabled, false);
+  assert.equal(offSnap.taskSummary.total, 1);
+  assert.equal(offSnap.workstreams.length, 1);
+  assert.equal(offSnap.members.some(m => m.name === 'listener' || m.role === 'listener'), false);
+  assert.equal(readListenerChat(swarmId, { env: f.env }).length, 0);
+  assert.equal(offSnap.messages.some(m => Boolean(m.translation)), false);
 
   const wake = createWakeWatcher({ env: f.env, agentApiBin: 'echo' });
   assert.doesNotThrow(() => wake.scan());
 
-  // Wait for detached listener process to translate the board messages into listener.chat.jsonl
+  // Enable built-in agy flash translator via Sidecar capsule endpoint -> triggers async background translation
+  const onRes = await f.api.setTranslator({ swarmId, enabled: true });
+  assert.equal(onRes.translator.enabled, true);
+  assert.equal(readTranslatorConfig({ env: f.env }).enabled, true);
+
   const chat = await eventually(() => {
     const rows = readListenerChat(swarmId, { env: f.env });
     return rows.length >= 2 ? rows : null;
-  }, 'listener.chat.jsonl translation');
+  }, 'logs/listener.chat.jsonl built-in translation');
   assert.ok(chat.some(c => c.seq === added.briefPost.seq && c.text.includes('人话翻译：')));
   assert.ok(chat.some(c => c.seq === bcast.seq && c.text.includes('人话翻译：')));
-  assert.equal(board.readMessages(swarmId, { all: true, env: f.env }).some(m => m.sender === 'listener'), false, 'listener must never post to board.jsonl');
+  assert.equal(board.readMessages(swarmId, { all: true, env: f.env }).some(m => m.sender === 'listener'), false);
 
-  const detail = f.api.getWorkerDetail({ swarmId, name: 'listener', include_diff: '1' });
-  assert.equal(detail.diff, null);
-  assert.ok(detail.listenerChat.length >= 2);
+  const onSnap = f.api.getSwarm({ swarmId });
+  assert.equal(onSnap.translator.enabled, true);
+  assert.equal(onSnap.translator.engine, 'antigravity');
+  assert.equal(onSnap.translator.model, 'flash');
+  assert.ok(onSnap.translator.translatedCount >= 2);
+  assert.equal(onSnap.members.some(m => m.name === 'listener' || m.role === 'listener'), false);
+  assert.ok(onSnap.messages.find(m => m.seq === added.briefPost.seq).translation.text.includes('人话翻译：'));
+  assert.ok(onSnap.messages.find(m => m.seq === bcast.seq).text.includes('@all'));
 
-  // Toggling listener off stops/kills it on open swarm, toggling back revives cleanly
-  await f.api.saveDivision({ swarmId, department: 'listener', engine: '', variant: '' });
-  assert.equal(board.getSwarmState(swarmId, { env: f.env }).members.listener.status, 'killed');
-  await f.api.saveDivision({ swarmId, department: 'listener', engine: 'antigravity', variant: 'antigravity-flash_lite' });
-  assert.equal(board.getSwarmState(swarmId, { env: f.env }).members.listener.status, 'waiting');
+  // Delta poll exposes `translations` array so UI sync patches older seqs without missing translations
+  const deltaSnap = f.api.getSwarm({ swarmId, since_seq: String(onSnap.head) });
+  assert.ok(Array.isArray(deltaSnap.translations));
+  assert.ok(deltaSnap.translations.some(t => t.seq === bcast.seq && t.text.includes('人话翻译：')));
 
-  // Close swarm, post legacy-style swarm without listener, and verify 1-click closed-swarm translation
+  // Toggling translator OFF stops future translation immediately while keeping original board intact
+  await f.api.setTranslator({ swarmId, enabled: false });
+  assert.equal(readTranslatorConfig({ env: f.env }).enabled, false);
+  const postAfterOff = await callTool('bswarm_post', { swarm_id: swarmId, text: '@sol-worker keep original only' });
+  await delay(80);
+  const afterOffSnap = f.api.getSwarm({ swarmId });
+  assert.equal(afterOffSnap.translator.enabled, false);
+  assert.equal(afterOffSnap.messages.find(m => m.seq === postAfterOff.seq).translation, undefined);
+
+  // Close swarms and verify 1-click closed-swarm translation without synthetic listener member
   await callTool('bswarm_manage', { swarm_id: swarmId, action: 'task', name: 'sol-worker', task_state: 'done' });
   await callTool('bswarm_manage', { swarm_id: swarmId, action: 'close' });
 
-  const closedOnly = await board.createSwarm({ swarmId: 'legacy-closed', title: 'Archived Without Listener', repoRoot: f.repo, env: f.env });
+  const closedOnly = await board.createSwarm({ swarmId: 'legacy-closed', title: 'Archived Swarm', repoRoot: f.repo, env: f.env });
   await board.addMember(closedOnly.swarmId, { name: 'dev-1', engine: 'codex', brief: 'Finish widget', department: 'builder', env: f.env });
   await board.postMessage(closedOnly.swarmId, { sender: 'dev-1', text: '@coordinator [done] widget passes all tests', env: f.env });
   await board.closeSwarm(closedOnly.swarmId, { env: f.env });
@@ -231,11 +255,11 @@ test('listener bee auto-attaches when enabled, translates human group chat witho
   assert.equal(tr.mode, 'sync');
   assert.equal(tr.translated, 2);
 
+  await saveTranslatorConfig(true, { env: f.env });
   const closedSnap = f.api.getSwarm({ swarmId: closedOnly.swarmId });
   assert.equal(closedSnap.taskSummary.total, 1);
-  assert.ok(closedSnap.members.some(m => m.name === 'listener' && m.syntheticListener && m.listenerChatCount === 2));
-  const closedDetail = f.api.getWorkerDetail({ swarmId: closedOnly.swarmId, name: 'listener' });
-  assert.equal(closedDetail.listenerChat.length, 2);
+  assert.equal(closedSnap.members.some(m => m.name === 'listener' || m.role === 'listener'), false);
+  assert.ok(closedSnap.messages.every(m => m.translation && m.translation.text.includes('人话翻译：')));
 });
 
 test('parseListenerChatEntries anchors authoritative seq/speaker and handles malformed LLM output', () => {
@@ -255,7 +279,7 @@ test('parseListenerChatEntries anchors authoritative seq/speaker and handles mal
   assert.match(entries[1].text, /Fixed null check/);
 });
 
-test('hive-view.js renders peer-only without coord tethers, issues-only filter, and Observer Perch outside worker counts', () => {
+test('hive-view.js renders peer-only without coord tethers, issues-only filter, and 3-department badges', () => {
   const creaturesSrc = readFileSync(path.join(root, 'sidecars/board/ui/creatures.js'), 'utf8');
   const hiveSrc = readFileSync(path.join(root, 'sidecars/board/ui/hive-view.js'), 'utf8');
   const makeNode = (tag = 'div') => {
@@ -338,7 +362,6 @@ test('hive-view.js renders peer-only without coord tethers, issues-only filter, 
     closed: false,
     members: [
       { name: 'coordinator', role: 'coordinator', engine: 'antigravity', status: 'waiting' },
-      { name: 'listener', role: 'listener', department: 'listener', engine: 'antigravity', status: 'waiting', listenerChatCount: 3 },
       { name: 'w1', role: 'worker', department: 'builder', engine: 'codex', status: 'waiting', taskState: 'done' },
       { name: 'w2', role: 'worker', department: 'inspector', engine: 'claude', status: 'working', taskState: 'blocked', blockedOn: 'w1', taskNote: 'Waiting on w1' },
     ],
@@ -364,7 +387,7 @@ test('hive-view.js renders peer-only without coord tethers, issues-only filter, 
   assert.match(svgPeer, /1\/2 已完成/);
 
   const beeEls = new Map(rootEl.querySelector('.hv-bees').children.map(b => [b.dataset.n, b]));
-  assert.match(beeEls.get('listener').className, /\bis-listener\b/);
+  assert.equal(beeEls.has('listener'), false);
   assert.match(beeEls.get('w1').innerHTML, /力工/);
   assert.match(beeEls.get('w2').innerHTML, /督察/);
 
@@ -515,9 +538,9 @@ test('strict Division Lock enforces assigned strains across MCP, Sidecar API, di
   assert.equal(cliSwitchCap.status, 0, cliSwitchCap.stdout + cliSwitchCap.stderr);
   assert.equal(JSON.parse(cliSwitchCap.stdout).capability, 'readonly');
 
-  // Direct unit check on enforceDivisionPolicy when resetting all business depts (even if listener is active)
+  // Direct unit check on enforceDivisionPolicy when resetting all business depts (even if translator is enabled)
   await resetDivisionAssignments({ env: f.env });
-  await saveDivisionAssignment('listener', { engine: 'antigravity', variant: 'antigravity-flash_lite' }, { repoRoot: f.repo, env: f.env });
+  await saveTranslatorConfig(true, { env: f.env });
   const relaxed = enforceDivisionPolicy({ engine: 'codex' }, { repoRoot: f.repo, env: f.env });
   assert.equal(relaxed.locked, false);
   const afterResetAdd = await callOk('bswarm_add', {
@@ -526,4 +549,88 @@ test('strict Division Lock enforces assigned strains across MCP, Sidecar API, di
   assert.equal(afterResetAdd.member.engine, 'codex');
 
   await callOk('bswarm_manage', { swarm_id: swarmId, action: 'close' });
+});
+
+test('agents.js division picker assigns row slots, skips identical poll re-renders, and preserves reset clicks', async () => {
+  const agentsSrc = readFileSync(path.join(root, 'sidecars/board/ui/agents.js'), 'utf8');
+  let html = '';
+  let renderCount = 0;
+  const gridListeners = {};
+  const docListeners = {};
+  const gridEl = {
+    get innerHTML() { return html; },
+    set innerHTML(v) { html = String(v || ''); renderCount += 1; },
+    addEventListener(type, fn) { (gridListeners[type] ||= []).push(fn); },
+    querySelector() { return null; },
+  };
+  const win = {
+    SwarmHive: {
+      tileBgForEngine: () => 'background:transparent',
+      beeSrcForEngine: () => 'data:image/png;base64,',
+    },
+  };
+  win.window = win;
+  const ctx = {
+    ...win,
+    document: {
+      addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
+    },
+    JSON, Math, Number, String, Boolean, Array, Object, Set, Map, Promise, RegExp,
+  };
+  vm.runInNewContext(agentsSrc, ctx, { filename: 'agents.js' });
+
+  const divList = [
+    { id: 'idea', name: '点子蜂', dept: '策划与架构部', icon: '💡', effectiveMode: 'queen', summary: 'Idea', recommendedCapability: 'readonly' },
+    { id: 'builder', name: '力工蜂', dept: '施工与搬砖部', icon: '🔨', effectiveMode: 'assigned', summary: 'Build', recommendedCapability: 'workspace',
+      assignment: { engine: 'codex', variant: 'codex-sol' }, resolved: { engine: 'codex', model: 'gpt-6.2-sol', variantLabel: 'gpt-6.2-sol' } },
+    { id: 'inspector', name: '督察蜂', dept: '审查与风控部', icon: '⚖️', effectiveMode: 'queen', summary: 'Inspect', recommendedCapability: 'readonly' },
+  ];
+  const provList = [
+    { id: 'codex', available: true, enabled: true, variants: [{ id: 'codex-sol', model: 'gpt-6.2-sol', enabled: true }], visual: { color: '#f4f1e8' } },
+  ];
+
+  const divisions = ctx.window.BetterSwarmAgents.createDivisions({
+    $: id => (id === 'bs-divisions-grid' ? gridEl : null),
+    esc: s => String(s ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch])),
+    request: async () => ({ engines: {} }),
+    scoped: p => p,
+    toast: () => {},
+    ask: async () => true,
+    query: u => u,
+    getSnap: () => null,
+    forcePoll: async () => {},
+  });
+
+  divisions.update(divList, provList);
+  assert.equal(renderCount, 1);
+
+  // Open slot-0 (idea) shelf via click
+  const makeTarget = (matches) => ({
+    isConnected: true,
+    dataset: matches.dataset || {},
+    closest(sel) {
+      return sel.split(',').some(part => matches[part.trim()]) ? this : null;
+    },
+  });
+  for (const fn of gridListeners.click) {
+    await fn({ target: makeTarget({ '[data-div-toggle]': true, dataset: { divToggle: 'idea' } }) });
+  }
+  assert.match(gridEl.innerHTML, /data-div-id="idea"\s+data-div-slot="0"/);
+  assert.match(gridEl.innerHTML, /data-div-id="builder"\s+data-div-slot="1"/);
+  assert.match(gridEl.innerHTML, /data-div-shelf="idea"\s+data-shelf-slot="0"/);
+
+  // Identical poll update must NOT clobber open picker DOM
+  const beforePollCount = renderCount;
+  divisions.update(structuredClone(divList), structuredClone(provList));
+  assert.equal(renderCount, beforePollCount, 'identical poll update must be a no-op');
+
+  // Outside listener uses click (never mousedown) and preserves [data-div-reset] clicks
+  assert.equal(docListeners.mousedown, undefined);
+  assert.equal(docListeners.click?.length, 1);
+  docListeners.click[0]({ target: makeTarget({ '[data-div-reset]': true }) });
+  assert.match(gridEl.innerHTML, /data-div-shelf="idea"/, 'reset button click must not dismiss before click runs');
+
+  // Genuine outside click closes shelf cleanly
+  docListeners.click[0]({ target: makeTarget({}) });
+  assert.equal(gridEl.innerHTML.includes('data-div-shelf='), false);
 });

@@ -260,6 +260,7 @@ button.primary:disabled, .bs-primary-btn:disabled {
   flex: 1 1 220px;
 }
 .brand-hex { color: var(--sw-honey); flex: none; }
+.brand-logo { width: 22px; height: 22px; flex: none; display: block; object-fit: contain; }
 #title {
   font-size: 14px;
   font-weight: 600;
@@ -593,24 +594,9 @@ button.primary:disabled, .bs-primary-btn:disabled {
 }
 .ov-accept-btn:hover { background: color-mix(in srgb, var(--sw-success) 28%, transparent); }
 
-/* Overview Team: Featured Queen card + optional Listener Perch + borderless portraits */
+/* Overview Team: Featured Queen card + borderless portraits */
 .ov-team-wrap { display: flex; flex-direction: column; gap: 10px; }
 .ov-top-pair { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
-.ov-top-pair.has-listener { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); align-items: stretch; }
-.ov-top-pair.has-listener .ov-queen-card { height: 100%; }
-.ov-listener-banner { width: 100%; text-align: left; border-color: color-mix(in srgb, var(--sw-success) 32%, var(--sw-line)); }
-.ov-listener-banner:hover { border-color: var(--sw-success); background: var(--sw-hover); }
-.ov-listener-cta {
-  flex: none;
-  padding: 3px 8px;
-  border-radius: var(--r-sm);
-  background: color-mix(in srgb, var(--sw-success) 13%, transparent);
-  color: var(--sw-success);
-  font-size: var(--text-2xs);
-  font-weight: 600;
-  white-space: nowrap;
-}
-@media (max-width: 680px) { .ov-top-pair.has-listener { grid-template-columns: 1fr; } }
 .ov-queen-card {
   position: relative;
   overflow: hidden;
@@ -703,7 +689,73 @@ button.primary:disabled, .bs-primary-btn:disabled {
 .ov-member:hover .bs-crew-name { color: var(--sw-fg); }
 
 /* Board timeline feed — Avatar gutter + formatted Markdown + smart collapse */
-.feed-filter-bar { margin-bottom: 10px; }
+.feed-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.feed-translator-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+.feed-lang-segs { height: 32px; padding: 2px; }
+.feed-lang-segs button { height: 26px; padding: 0 9px; font-size: 11.5px; }
+.feed-listener-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--sw-card-border);
+  background: var(--sw-card);
+  color: var(--sw-fg-2);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color .14s ease, background-color .14s ease, color .14s ease, box-shadow .14s ease;
+}
+.feed-listener-pill:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--sw-success) 55%, var(--sw-card-border));
+  color: var(--sw-fg);
+  background: var(--sw-hover);
+}
+.feed-listener-pill:disabled { opacity: .6; cursor: wait; }
+.feed-listener-pill.is-active {
+  border-color: color-mix(in srgb, var(--sw-success) 52%, var(--sw-card-border));
+  background: color-mix(in srgb, var(--sw-success) 12%, var(--sw-card));
+  color: var(--sw-fg);
+}
+.feed-listener-pill.has-error {
+  border-color: color-mix(in srgb, var(--sw-error) 55%, var(--sw-card-border));
+}
+.feed-listener-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--sw-fg-faint);
+  flex: none;
+}
+.feed-listener-pill.is-active .feed-listener-dot {
+  background: var(--sw-success);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sw-success) 24%, transparent);
+}
+.feed-listener-pill.is-running .feed-listener-dot {
+  animation: bsPulse 1.2s ease-in-out infinite;
+}
+.feed-listener-pill.has-error .feed-listener-dot { background: var(--sw-error); }
+@keyframes bsPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: .45; transform: scale(.85); }
+}
 .feed-older-wrap { margin-bottom: 10px; }
 #messages {
   list-style: none;
@@ -751,6 +803,32 @@ button.primary:disabled, .bs-primary-btn:disabled {
   font: 500 11px/1 var(--sw-mono);
   font-variant-numeric: tabular-nums;
   color: var(--sw-fg-faint);
+}
+.msg-lang-btn {
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--sw-line);
+  background: var(--sw-fill);
+  color: var(--sw-fg-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color .12s ease, color .12s ease, background-color .12s ease;
+}
+.msg-lang-btn:hover {
+  border-color: var(--sw-primary);
+  color: var(--sw-fg);
+  background: var(--sw-hover);
+}
+.msg-translating {
+  font-size: 11px;
+  color: var(--sw-success);
+  opacity: .88;
+}
+.msg-body.is-translated {
+  padding-left: 10px;
+  border-left: 2px solid color-mix(in srgb, var(--sw-success) 48%, var(--sw-card-border));
+  color: var(--sw-fg);
 }
 .msg-body {
   margin-top: 5px;
@@ -1144,13 +1222,6 @@ button.primary:disabled, .bs-primary-btn:disabled {
   border-color: color-mix(in srgb, var(--sw-honey) 38%, var(--sw-card-border));
   box-shadow: var(--sw-sheen), 0 0 24px color-mix(in srgb, var(--sw-honey) 10%, transparent), 0 6px 18px rgba(0, 0, 0, .28);
 }
-.hv-bee.is-listener {
-  width: 182px;
-  border-style: dashed;
-  border-color: color-mix(in srgb, var(--sw-success) 48%, var(--sw-card-border));
-  box-shadow: var(--sw-sheen), 0 0 20px color-mix(in srgb, var(--sw-success) 9%, transparent);
-}
-.hv-bee.is-listener:hover { border-style: solid; border-color: var(--sw-success); }
 .hv-bee:hover, .hv-bee.is-selected {
   border-color: var(--sw-primary);
   transform: translate(-50%, -52%);
@@ -1207,7 +1278,6 @@ button.primary:disabled, .bs-primary-btn:disabled {
 .hv-dept-tag.is-idea { background: color-mix(in srgb, var(--sw-idea) 16%, transparent); color: var(--sw-idea); }
 .hv-dept-tag.is-builder { background: color-mix(in srgb, var(--sw-primary) 16%, transparent); color: var(--sw-primary); }
 .hv-dept-tag.is-inspector { background: color-mix(in srgb, var(--sw-honey) 16%, transparent); color: var(--sw-honey); }
-.hv-dept-tag.is-listener { background: color-mix(in srgb, var(--sw-success) 16%, transparent); color: var(--sw-success); }
 .hv-bee-sub {
   font: 10.5px/1.25 var(--sw-mono);
   color: var(--sw-fg-muted);

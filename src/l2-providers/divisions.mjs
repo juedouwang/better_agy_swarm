@@ -7,6 +7,12 @@ import { providerSummary, resolveEngineAndVariant } from './registry.mjs';
 const VALID_DEPARTMENTS = new Set(DEPARTMENTS);
 const BUSINESS_DEPARTMENTS = ['idea', 'builder', 'inspector'];
 
+export const BUILTIN_TRANSLATOR = Object.freeze({
+  engine: 'antigravity',
+  model: 'flash',
+  reasoningEffort: 'low',
+});
+
 function normalizeAssignmentSpec(spec) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return null;
   if (typeof spec.engine !== 'string' || !spec.engine.trim()) return null;
@@ -60,20 +66,29 @@ export const DIVISION_CATALOG = Object.freeze([
     summary: '只读权限严谨审视代码安全漏洞、边界条件、架构规范与视觉一致性，不随手改动源码。',
     fitHint: '适合：codex · 6.2-astra / claude · opus 等冷静严谨模型',
   }),
-  Object.freeze({
-    id: 'listener',
-    name: '监听蜂',
-    dept: '同声传译监工部',
-    short: '监听',
-    icon: '🎧',
-    defaultMode: 'off',
-    recommendedCapability: 'readonly',
-    recommendedWorkspace: 'inherit',
-    accent: '#5fb88a',
-    summary: '静默旁听消息板，用最便宜模型实时翻译蜜蜂间的硬核技术黑话，生成人类好懂的群聊监工实况。',
-    fitHint: '适合：flash_lite / flash / haiku / mini 等极省 Token 品系（未指派则关闭，0 消耗）',
-  }),
 ]);
+
+export function readTranslatorConfig({ env = process.env } = {}) {
+  const raw = readJsonSafe(divisionConfigPath({ env }), null);
+  const enabled = Boolean(raw?.translator?.enabled === true);
+  return { enabled, ...BUILTIN_TRANSLATOR };
+}
+
+export async function saveTranslatorConfig(enabled, { env = process.env } = {}) {
+  const filePath = divisionConfigPath({ env });
+  const flag = Boolean(enabled);
+  return withDirLock(`${filePath}.lock`, () => {
+    const prevRaw = readJsonSafe(filePath, null);
+    const assignments = readUserAssignments({ env });
+    const next = {
+      ...(prevRaw && typeof prevRaw === 'object' && !Array.isArray(prevRaw) ? prevRaw : {}),
+      assignments,
+      translator: { enabled: flag },
+    };
+    writeJsonAtomic(filePath, next, { mode: 0o600 });
+    return { enabled: flag, ...BUILTIN_TRANSLATOR };
+  });
+}
 
 export function divisionMeta(id) {
   return DIVISION_CATALOG.find(item => item.id === id) || null;
@@ -173,7 +188,7 @@ export function divisionSummary({ repoRoot, env = process.env, providers: suppli
         visual: prov.visual || null,
         available: provAvailable,
         enabled: provEnabled && varEnabled && variantExists,
-        locked: meta.id !== 'listener' && ready,
+        locked: ready,
       } : {
         engine: assigned.engine,
         engineLabel: assigned.engine,
@@ -232,7 +247,11 @@ export async function saveDivisionAssignment(department, assignment, { repoRoot,
         };
       }
     }
-    writeJsonAtomic(filePath, { assignments }, { mode: 0o600 });
+    const prevRaw = readJsonSafe(filePath, null);
+    const translator = prevRaw?.translator && typeof prevRaw.translator === 'object' && !Array.isArray(prevRaw.translator)
+      ? { translator: { enabled: Boolean(prevRaw.translator.enabled === true) } }
+      : {};
+    writeJsonAtomic(filePath, { assignments, ...translator }, { mode: 0o600 });
     return divisionSummary({ repoRoot, env });
   });
 }
@@ -240,7 +259,11 @@ export async function saveDivisionAssignment(department, assignment, { repoRoot,
 export async function resetDivisionAssignments({ repoRoot, env = process.env } = {}) {
   const filePath = divisionConfigPath({ env });
   return withDirLock(`${filePath}.lock`, () => {
-    writeJsonAtomic(filePath, { assignments: {} }, { mode: 0o600 });
+    const prevRaw = readJsonSafe(filePath, null);
+    const translator = prevRaw?.translator && typeof prevRaw.translator === 'object' && !Array.isArray(prevRaw.translator)
+      ? { translator: { enabled: Boolean(prevRaw.translator.enabled === true) } }
+      : {};
+    writeJsonAtomic(filePath, { assignments: {}, ...translator }, { mode: 0o600 });
     return divisionSummary({ repoRoot, env });
   });
 }

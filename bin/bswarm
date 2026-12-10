@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detectProviders, resolveEngineAndVariant } from '../src/l2-providers/registry.mjs';
 import { enforceDivisionPolicy } from '../src/l2-providers/divisions.mjs';
-import { closeSwarmAndCleanup, triggerWorkerWakeup, stopWorkerProcess, wakeMentionedWorkers } from '../src/l2-providers/runner.mjs';
+import { closeSwarmAndCleanup, triggerWorkerWakeup, stopWorkerProcess, wakeMentionedWorkers, maybeTriggerTranslator } from '../src/l2-providers/runner.mjs';
 import { buildNativeWorkerPrompt, isNativeAntigravityMember } from '../src/l2-providers/adapters/antigravity.mjs';
 import * as board from '../src/l1-board/board.mjs';
 import { waitForBoardEvent } from '../src/l1-board/waiter.mjs';
@@ -95,9 +95,9 @@ async function main({ options: o, positional: p }) {
             },
         { repoRoot: state.repoRoot, env: dataEnv },
       );
-      const role = dept === 'listener' ? 'listener' : 'worker';
+      const role = 'worker';
       const engine = selection.engine;
-      const capability = role === 'listener' ? 'readonly' : (o.capability || selection.capability || policy.defaults.capability || 'workspace');
+      const capability = o.capability || selection.capability || policy.defaults.capability || 'workspace';
       const workspaceMode = o.workspace || policy.defaults.workspace || 'inherit';
       const name = o.name || p[0] || `${engine}-${Object.keys(state.members).length}`;
       if (!isSafeMemberName(name)) throw new Error('Unsafe or reserved member name');
@@ -108,7 +108,7 @@ async function main({ options: o, positional: p }) {
       let result;
       try {
         result = await board.addMember(id, {
-          name, role, department: dept || null, silentBrief: role === 'listener',
+          name, role, department: dept || null,
           ...selection, capability, brief: o.brief, channel: o.channel, ...workspace, env: dataEnv,
         });
       }
@@ -116,6 +116,7 @@ async function main({ options: o, positional: p }) {
       if (isNativeAntigravityMember(result.member)) result.nativePrompt = buildNativeWorkerPrompt({ swarmId: id, name, brief: o.brief, briefSeq: result.briefPost.seq,
         ...workspace, capability, channels: o.channel ? [o.channel] : [], bswarmBin: fileURLToPath(import.meta.url) });
       else if (!o['no-spawn']) triggerWorkerWakeup({ swarmId: id, memberName: name, env: dataEnv });
+      await maybeTriggerTranslator(id, dataEnv).catch(() => {});
       return result;
     }
     case 'join': return board.joinMember(id, { name: o.name || p[0] || caller, conversationId: o.conversation || process.env.ANTIGRAVITY_CONVERSATION_ID, env: dataEnv });
@@ -148,6 +149,7 @@ async function main({ options: o, positional: p }) {
         env: dataEnv,
       });
       wakeMentionedWorkers(id, [message], dataEnv);
+      await maybeTriggerTranslator(id, dataEnv).catch(() => {});
       return message;
     }
     case 'task': {

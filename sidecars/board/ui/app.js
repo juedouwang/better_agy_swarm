@@ -7,10 +7,10 @@
   const selectedSwarm = params.get('swarmId') || '';
   const rawAllowed = () => Boolean(snap?.rawTab || /^(1|true)$/.test(params.get('raw')));
   const PAGE = 80;
-  let snap = null, tab = 'overview', hiveLinkMode = 'all', feedFilter = 'all', replay = null;
+  let snap = null, tab = 'overview', hiveLinkMode = 'all', feedFilter = 'all', feedLang = 'translated', replay = null;
   let providers = [], offset = 0, polling = null, paging = null, rawVersion = 0;
   let pollTimer = null, fastUntil = Date.now() + 12000;
-  let initialError = '', preparingReplay = false;
+  let initialError = '', preparingReplay = false, translatorBusy = false;
   let hiveFocus = { mode: 'swarm' }, pinCacheKey = '';
   const swarmId = () => snap?.activeSwarmId || snap?.id || snap?.swarm || '';
   const getMember = name => snap?.members.find(member => member.name === name);
@@ -83,8 +83,9 @@
     fastUntil = Math.max(fastUntil, Date.now() + 12000);
   }
   function nextPollDelay() {
-    if (!swarmId() || snap?.closed) return 8000;
-    if (snap?.members?.some(m => m.status === 'working') || Date.now() < fastUntil) return 1200;
+    const trBusy = Boolean(snap?.translator?.enabled && (snap.translator.running || snap.translator.pendingCount > 0));
+    if (!swarmId() || snap?.closed) return trBusy ? 1200 : 8000;
+    if (snap?.members?.some(m => m.status === 'working') || trBusy || Date.now() < fastUntil) return 1200;
     return 3000;
   }
   function schedulePoll() {
@@ -120,6 +121,7 @@
     failed: ['运行异常', 'bad'],
   };
   const expandedMsgs = new Set();
+  const origToggleSeqs = new Set();
   const feedClk = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   function fmtFeedTime(raw) {
     const d = raw ? new Date(raw) : null;
@@ -198,42 +200,32 @@
     html = html.replace(/\x00PRE(\d+)\x00/g, (_, i) => pres[Number(i)] || '');
     return html;
   }
-  const deptShort = { idea: '点子', builder: '力工', inspector: '督察', listener: '监听' };
+  const deptShort = { idea: '点子', builder: '力工', inspector: '督察' };
   function renderMembers() {
     $('member-list').innerHTML = snap.members.map(m => {
       const isCoord = m.name === 'coordinator' || m.role === 'coordinator';
-      const isListener = m.role === 'listener' || m.department === 'listener';
-      const src = window.SwarmHive.beeSrc(m.name, isListener && m.status !== 'working' ? 'done' : m.status);
+      const src = window.SwarmHive.beeSrc(m.name, m.status);
       const tileBg = window.SwarmHive.tileBgForEngine?.(m.engine, isCoord ? '#f5bd38' : (m.variantAccent || m.visual?.color)) || '';
       const statusText = isCoord
         ? (procLabels[m.status] || '等待中')
-        : isListener
-          ? (m.status === 'working' ? '正在翻译群聊…' : '旁听监工中')
-          : (taskLabels[m.taskState] || procLabels[m.status] || m.status || '排队中');
+        : (taskLabels[m.taskState] || procLabels[m.status] || m.status || '排队中');
       const cls = isCoord
         ? (m.status === 'working' ? 'info' : 'ok')
-        : isListener
-          ? (m.status === 'working' ? 'info' : 'ok')
-          : (taskTagCls[m.taskState] || (m.status === 'error' ? 'bad' : 'muted'));
-      const deptKey = isListener ? 'listener' : (m.department && deptShort[m.department] ? m.department : '');
+        : (taskTagCls[m.taskState] || (m.status === 'error' ? 'bad' : 'muted'));
+      const deptKey = m.department && deptShort[m.department] ? m.department : '';
       const deptPill = deptKey ? `<span class="hv-dept-tag is-${esc(deptKey)}">${esc(deptShort[deptKey])}</span>` : '';
       const metaParts = isCoord
         ? ['协调者', engineLabel(m.engine)]
-        : isListener
-          ? ['同声传译监工', engineLabel(m.engine), m.model || m.variant, `已译 ${m.listenerChatCount || 0} 条人话`].filter(Boolean)
-          : [engineLabel(m.engine), m.variant, capLabels[m.capability]].filter(Boolean);
-      const note = isListener
-        ? (m.errorSummary || '点击卡片直接打开「人话团队群聊」查看实时翻译')
-        : (m.errorSummary || m.taskNote || '');
-      const canAccept = !snap.closed && !m.killed && !isCoord && !isListener && ['review', 'blocked'].includes(m.taskState);
-      return `<article class="member-card${isListener ? ' is-listener-card' : ''}"${!isCoord ? ` data-worker="${esc(m.name)}"` : ''}>
+        : [engineLabel(m.engine), m.variant, capLabels[m.capability]].filter(Boolean);
+      const note = m.errorSummary || m.taskNote || '';
+      const canAccept = !snap.closed && !m.killed && !isCoord && ['review', 'blocked'].includes(m.taskState);
+      return `<article class="member-card"${!isCoord ? ` data-worker="${esc(m.name)}"` : ''}>
         <span class="bs-bee-tile sz-md"${tileBg ? ` style="${esc(tileBg)}"` : ''} aria-hidden="true"><img alt="" width="33" height="27" src="${esc(src)}"></span>
         <div class="member-main">
           <div class="member-top">${memberLink(m.name)}<span class="bs-tag ${cls}">${esc(statusText)}</span></div>
           <div class="member-sub">${deptPill}<span>${esc(metaParts.join(' · ') || m.role)}</span></div>
           ${note ? `<div class="member-note" title="${esc(note)}">${esc(note)}</div>` : ''}
         </div>
-        ${isListener ? '<span class="bs-tag info">监工群聊 →</span>' : ''}
         ${canAccept ? `<button type="button" class="ov-accept-btn" data-accept="${esc(m.name)}">验收</button>` : ''}
         ${!isCoord ? '<span class="member-chevron" aria-hidden="true">›</span>' : ''}
       </article>`;
@@ -261,9 +253,14 @@
     $('older').hidden = !offset;
     if ($('feed-older-wrap')) $('feed-older-wrap').hidden = !offset;
     const allMsgs = snap.messages || [];
+    const trState = snap.translator || { enabled: false, running: false, pendingCount: 0, translatedCount: 0, error: null };
+    const trEnabled = Boolean(trState.enabled);
+    const trRunning = Boolean(trEnabled && (trState.running || (trState.pendingCount > 0 && !trState.error)));
     const filterBar = $('feed-filter-bar');
+    const filterSegs = $('feed-filter-segs');
     if (filterBar) {
-      filterBar.hidden = !allMsgs.length;
+      filterBar.hidden = !swarmId();
+      if (filterSegs) filterSegs.hidden = !allMsgs.length;
       if (allMsgs.length) {
         let mCount = 0, iCount = 0;
         for (const m of allMsgs) {
@@ -278,6 +275,34 @@
           btn.setAttribute('aria-pressed', String(btn.dataset.feedFilter === feedFilter));
         }
       }
+      const modeGroup = $('feed-view-mode');
+      if (modeGroup) {
+        modeGroup.hidden = !trEnabled;
+        for (const btn of modeGroup.querySelectorAll('[data-feed-lang]')) {
+          btn.setAttribute('aria-pressed', String(btn.dataset.feedLang === feedLang));
+        }
+      }
+      const pill = $('feed-listener-toggle');
+      if (pill) {
+        pill.disabled = translatorBusy;
+        pill.setAttribute('aria-checked', String(trEnabled));
+        pill.classList.toggle('is-active', trEnabled);
+        pill.classList.toggle('is-running', trRunning);
+        pill.classList.toggle('has-error', Boolean(trEnabled && trState.error));
+        const lbl = pill.querySelector('.feed-listener-label');
+        if (lbl) {
+          lbl.textContent = !trEnabled
+            ? '🎧 启动监听蜂'
+            : trState.error
+              ? '🎧 监听蜂异常'
+              : trRunning
+                ? '🎧 正在翻译…'
+                : '🎧 监听蜂已开启';
+        }
+        pill.title = !trEnabled
+          ? '点击启用内置 Antigravity flash 模型同声传译（默认原版 0 消耗）'
+          : (trState.error ? String(trState.error) : '已开启自动翻译 · 再次点击关闭并恢复原版消息板');
+      }
     }
     const visible = feedFilter === 'all' ? allMsgs : allMsgs.filter(m => matchesFeedFilter(m, feedFilter));
     $('messages').innerHTML = visible.map(m => {
@@ -289,7 +314,16 @@
       const tileBg = window.SwarmHive.tileBgForEngine?.(mem?.engine || (isCoord ? 'antigravity' : ''), isCoord ? '#f5bd38' : (mem?.variantAccent || mem?.visual?.color)) || '';
       const rawTime = m.time || m.timestamp || '';
       const chTag = m.channel && m.channel !== 'main' ? `<span class="bs-tag">${esc(m.channel)}</span>` : '';
-      const rawBody = String(m.text || (m.control ? '系统事件' : ''));
+      const origBody = String(m.text || (m.control ? '系统事件' : ''));
+      const hasTr = Boolean(m.translation && m.translation.text);
+      const wantTr = trEnabled && (feedLang === 'translated' ? !origToggleSeqs.has(seq) : origToggleSeqs.has(seq));
+      const showTr = wantTr && hasTr;
+      const rawBody = showTr ? String(m.translation.text) : origBody;
+      const langCtrl = trEnabled
+        ? (hasTr
+          ? `<button type="button" class="msg-lang-btn" data-toggle-orig="${seq}">${showTr ? '看原文' : (feedLang === 'translated' ? '返回译文' : '看译文')}</button>`
+          : (!m.control ? (trState.error ? `<span class="bs-tag warn" title="${esc(trState.error)}">译文待重试</span>` : '<span class="msg-translating">翻译中…</span>') : ''))
+        : '';
       const lineCount = rawBody.split(/\r?\n/).length;
       const isLong = rawBody.length > 320 || lineCount > 6;
       const isOpen = expandedMsgs.has(seq);
@@ -302,9 +336,10 @@
             ${memberLink(sender)}
             <span class="seq">#${seq}</span>
             ${chTag}
+            ${langCtrl}
             <time title="${esc(rawTime)}">${esc(fmtFeedTime(rawTime))}</time>
           </header>
-          <div class="msg-body${isLong && !isOpen ? ' is-clamped' : ''}">${formatFeedBody(rawBody)}</div>
+          <div class="msg-body${showTr ? ' is-translated' : ''}${isLong && !isOpen ? ' is-clamped' : ''}">${formatFeedBody(rawBody)}</div>
           ${isLong ? `<button type="button" class="msg-more" data-toggle-msg="${seq}">${isOpen ? '收起 ▴' : `展开全文 (${lineCount} 行) ▾`}</button>` : ''}
         </div>
       </li>`;
@@ -463,6 +498,7 @@
         $('composer').reset();
         $('raw-content').replaceChildren();
         expandedMsgs.clear();
+        origToggleSeqs.clear();
         feedFilter = 'all';
         replay = null;
         hiveFocus = { mode: 'swarm' };
@@ -475,6 +511,13 @@
           snap?.messages.some(m => m.seq === next.messages[0]?.seq);
         if (overlapping) next.messages = merge(snap.messages.filter(m => m.seq < next.messages[0].seq), next.messages);
         else { offset = nextOffset; if (offset) replay = null; }
+      }
+      if (next.translator?.enabled && Array.isArray(next.translations) && next.translations.length && Array.isArray(next.messages)) {
+        const trMap = new Map(next.translations.map(t => [Number(t.seq), t]));
+        next.messages = next.messages.map(m => {
+          const tr = trMap.get(Number(m.seq));
+          return tr ? { ...m, translation: { text: tr.text, mood: tr.mood, to: tr.to, translatedAt: tr.translatedAt } } : m;
+        });
       }
       snap = next;
       providers = snap.providers || [];
@@ -535,10 +578,22 @@
     chooseTab(btn.dataset.tab); btn.focus();
   };
   $('board').addEventListener('click', ev => {
-    const btn = ev.target.closest('[data-worker], [data-accept], [data-jump], [data-toggle-msg], [data-feed-filter], [data-feed-reset]');
+    const btn = ev.target.closest('[data-worker], [data-accept], [data-jump], [data-toggle-msg], [data-feed-filter], [data-feed-reset], [data-feed-lang], [data-toggle-orig]');
     if (!btn) return;
     if (btn.dataset.feedFilter) {
       feedFilter = btn.dataset.feedFilter;
+      renderFeed();
+      return;
+    }
+    if (btn.dataset.feedLang) {
+      feedLang = btn.dataset.feedLang === 'original' ? 'original' : 'translated';
+      origToggleSeqs.clear();
+      renderFeed();
+      return;
+    }
+    if (btn.dataset.toggleOrig) {
+      const s = Number(btn.dataset.toggleOrig);
+      if (origToggleSeqs.has(s)) origToggleSeqs.delete(s); else origToggleSeqs.add(s);
       renderFeed();
       return;
     }
@@ -557,6 +612,40 @@
     if (btn.dataset.worker) inspector.open(btn.dataset.worker);
     if (btn.dataset.accept) accept(btn.dataset.accept);
   });
+  if ($('feed-listener-toggle')) {
+    $('feed-listener-toggle').onclick = () => {
+      if (translatorBusy) return;
+      const currentlyEnabled = Boolean(snap?.translator?.enabled);
+      run(async () => {
+        if (!currentlyEnabled) {
+          const ok = await ask(
+            '开启监听蜂同声传译？',
+            'Better Swarm 将记住此偏好：下次及当前蜂群有新对话时，自动在后台静默调用 Antigravity 内置 flash 模型翻译成人话并直接显示（消耗少量额度）。可随时在右上角一键关闭，或单条切换原文。',
+            '启动监听蜂',
+          );
+          if (!ok) return;
+        }
+        translatorBusy = true;
+        renderFeed();
+        try {
+          await request('/api/translator', 'POST', scoped({ enabled: !currentlyEnabled }));
+          if (!currentlyEnabled) {
+            feedLang = 'translated';
+            origToggleSeqs.clear();
+            toast('已开启监听蜂：后续将自动用内置 flash 模型显示译文');
+          } else {
+            origToggleSeqs.clear();
+            toast('已关闭监听蜂（恢复原版消息板，0 额外消耗）');
+          }
+          bumpFastPoll();
+          await poll(true);
+        } finally {
+          translatorBusy = false;
+          if (swarmId()) renderFeed();
+        }
+      });
+    };
+  }
   $('hive-links-all').onclick = () => { hiveLinkMode = 'all'; renderGraph(); };
   $('hive-links-peer').onclick = () => { hiveLinkMode = 'peer'; renderGraph(); };
   if ($('hive-links-issues')) $('hive-links-issues').onclick = () => { hiveLinkMode = 'issues'; renderGraph(); };

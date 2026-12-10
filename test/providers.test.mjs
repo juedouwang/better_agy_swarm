@@ -419,7 +419,7 @@ test('Codex turn command handles first-turn vs resume capability flags, MCP conf
 
   const firstWorkspace = codex.buildTurnCommand({ cwd: '/tmp', model: 'gpt-6.1-sol', profile: 'fast', reasoningEffort: 'high', capability: 'workspace', workerMcp });
   assert.deepEqual(firstWorkspace.args, [
-    'exec', '--json', '-C', '/tmp', '-p', 'fast', '--full-auto',
+    'exec', '--json', '-C', '/tmp', '-p', 'fast', '-s', 'workspace-write', '-c', 'approval_policy="never"',
     '-c', 'mcp_servers.bswarm.command=' + JSON.stringify(workerMcp.command),
     '-c', 'mcp_servers.bswarm.args=' + JSON.stringify(workerMcp.args),
     '-c', 'mcp_servers.bswarm.default_tools_approval_mode="approve"',
@@ -437,7 +437,7 @@ test('Codex turn command handles first-turn vs resume capability flags, MCP conf
   const resumeWorkspace = codex.buildTurnCommand({ cwd: '/tmp', sessionId: 'tid', model: 'gpt-6.1-sol', profile: 'fast', reasoningEffort: 'medium', capability: 'workspace', workerMcp });
   assert.deepEqual(resumeWorkspace.args, [
     'exec', 'resume', '--json',
-    '-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="on-request"',
+    '-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="never"',
     '-c', 'mcp_servers.bswarm.command=' + JSON.stringify(workerMcp.command),
     '-c', 'mcp_servers.bswarm.args=' + JSON.stringify(workerMcp.args),
     '-c', 'mcp_servers.bswarm.default_tools_approval_mode="approve"',
@@ -496,7 +496,7 @@ test('Codex stdin EOF, normalized events and usage, MCP args, resume command and
   const first = await runWorkerLoop({ swarmId: f.id, memberName: 'codex-dev', env: f.env });
   assert.equal(first.completed, 1);
   assert.equal(calls(f)[0].args[0], 'exec');
-  assert.ok(calls(f)[0].args.includes('--full-auto'));
+  assert.ok(calls(f)[0].args.includes('workspace-write') && calls(f)[0].args.includes('approval_policy="never"'));
   assert.ok(calls(f)[0].args.some(arg => arg.startsWith('mcp_servers.bswarm.command=')));
   assert.ok(calls(f)[0].args.some(arg => arg.startsWith('mcp_servers.bswarm.args=') && arg.includes('worker-mcp.mjs')));
   assert.ok(calls(f)[0].args.some(arg => arg.startsWith('mcp_servers.bswarm.args=') && arg.includes('--turn-id')));
@@ -509,7 +509,7 @@ test('Codex stdin EOF, normalized events and usage, MCP args, resume command and
   await runWorkerLoop({ swarmId: f.id, memberName: 'codex-dev', env: f.env });
   assert.deepEqual(calls(f)[1].args.slice(0, 3), ['exec', 'resume', '--json']);
   assert.ok(calls(f)[1].args.includes('sandbox_mode="workspace-write"'));
-  assert.ok(calls(f)[1].args.includes('approval_policy="on-request"'));
+  assert.ok(calls(f)[1].args.includes('approval_policy="never"'));
   assert.ok(calls(f)[1].args.some(arg => arg.startsWith('mcp_servers.bswarm.args=')));
   assert.deepEqual(calls(f)[1].args.slice(-2), ['codex-thread', '-']);
   assert.doesNotMatch(calls(f)[1].prompt, /unique original brief/);

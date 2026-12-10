@@ -6,6 +6,7 @@ function hasCapabilityOverride(args) {
     || arg === '--sandbox'
     || arg.startsWith('--sandbox=')
     || arg === '--full-auto'
+    || arg === '--approve-for-me'
     || arg === '--dangerously-bypass-approvals-and-sandbox'
     || arg === '-a'
     || arg === '--ask-for-approval'
@@ -31,11 +32,11 @@ export function buildTurnCommand({
     if (!sessionId) {
       if (capability === 'readonly') args.push('-s', 'read-only', '-c', 'approval_policy="never"');
       else if (capability === 'full') args.push('--dangerously-bypass-approvals-and-sandbox');
-      else args.push('--full-auto');
+      else args.push('-s', 'workspace-write', '-c', 'approval_policy="never"');
     } else {
       if (capability === 'readonly') args.push('-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"');
       else if (capability === 'full') args.push('--dangerously-bypass-approvals-and-sandbox');
-      else args.push('-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="on-request"');
+      else args.push('-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="never"');
     }
   }
   if (workerMcp?.command && Array.isArray(workerMcp?.args)) {

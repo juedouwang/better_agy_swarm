@@ -301,7 +301,7 @@ export function setTitle(id, { title, ...options } = {}) {
   return mutate(id, options, state => { state.title = title; });
 }
 export function addMember(id, options = {}) {
-  const { name, engine = 'antigravity', role = 'worker', department = null, silentBrief = false, capability = 'workspace', brief, model, variant = null, variantAccent = null, profile = null, reasoningEffort = null, workspace, mode = 'inherit', branch = null, managed = false, channel, extraArgs = [], baseCommit = null } = options;
+  const { name, engine = 'antigravity', role = 'worker', department = null, slotId = null, slotLabel = null, silentBrief = false, capability = 'workspace', brief, model, variant = null, variantAccent = null, profile = null, reasoningEffort = null, workspace, mode = 'inherit', branch = null, managed = false, channel, extraArgs = [], baseCommit = null } = options;
   if (!Array.isArray(extraArgs) || extraArgs.some(arg => typeof arg !== 'string')) throw new Error('extraArgs must be a string array');
   if (!isSafeMemberName(name)) throw new Error(`Unsafe or reserved member name: ${name}`);
   if (!VALID_CAPABILITIES.has(capability)) throw new Error(`Invalid capability: ${capability}`);
@@ -316,7 +316,7 @@ export function addMember(id, options = {}) {
     if (Object.hasOwn(state.members, name)) throw new Error(`Member already exists: ${name}`);
     if (channel) channelOf(state, channel);
     const now = new Date().toISOString();
-    const member = { name, role, department: resolvedDept, engine, capability, variant, variantAccent, profile, reasoningEffort, brief, model: model || null, workspace: workspace || state.repoRoot,
+    const member = { name, role, department: resolvedDept, slotId: slotId || null, slotLabel: slotLabel || null, engine, capability, variant, variantAccent, profile, reasoningEffort, brief, model: model || null, workspace: workspace || state.repoRoot,
       mode, branch, managed, baseCommit, extraArgs: [...extraArgs], sessionId: null, lastReadSeq: 0,
       lastStepCount: 0, lastActivity: null, lastUsage: null, pid: null, turnCount: 0, error: null, stopReason: null, errorSummary: null, status: skipPost ? 'waiting' : 'working',
       taskState: role === 'worker' ? 'queued' : null, taskUpdatedAt: now, taskNote: null, taskSeq: 0, blockedOn: null, activeTurnId: null, lastCompletedTurnId: null,
@@ -355,7 +355,7 @@ export async function joinMember(id, options = {}) {
 export function updateMember(id, options = {}) {
   const { name, patch = {}, expectedTurnId, eventReason = 'update_member', eventActor = 'system' } = options;
   const allowed = new Set([
-    'status', 'engine', 'role', 'department', 'capability', 'variant', 'variantAccent', 'profile', 'reasoningEffort', 'model',
+    'status', 'engine', 'role', 'department', 'slotId', 'slotLabel', 'capability', 'variant', 'variantAccent', 'profile', 'reasoningEffort', 'model',
     'extraArgs', 'sessionId', 'lastReadSeq', 'lastStepCount', 'lastActivity', 'lastUsage', 'pid', 'turnCount',
     'error', 'stopReason', 'errorSummary',
     'taskState', 'taskNote', 'taskUpdatedAt', 'taskSeq', 'blockedOn', 'activeTurnId', 'lastCompletedTurnId',
@@ -390,6 +390,8 @@ export function updateMember(id, options = {}) {
     if (expectedTurnId !== undefined && member.activeTurnId !== expectedTurnId) return member;
     const prevTaskState = member.taskState ?? null;
     Object.assign(member, patch);
+    if (patch.slotId !== undefined) member.slotId = patch.slotId || null;
+    if (patch.slotLabel !== undefined) member.slotLabel = patch.slotLabel || null;
     if (patch.taskState === 'cancelled') member.activeTurnId = null;
     if (patch.taskState !== undefined && patch.taskState !== prevTaskState && isWorkerMember(member)) {
       member.taskUpdatedAt = new Date().toISOString();

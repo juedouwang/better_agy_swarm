@@ -20,7 +20,7 @@ const capabilityChoice = choice(['readonly', 'workspace', 'full']);
 const workerPlanSchema = {
   type: 'object',
   properties: {
-    name: str, brief: str, department: choice(DEPARTMENTS), engine: str, variant: str,
+    name: str, brief: str, department: choice(DEPARTMENTS), role_slot: str, specialty: str, engine: str, variant: str,
     model: str, profile: str, reasoning_effort: str, workspace: choice(['inherit', 'share', 'branch']),
     capability: capabilityChoice, channel: str, extra_args: { type: 'array', items: str }, no_spawn: bool,
   },
@@ -38,7 +38,7 @@ const tools = [
   tool('bswarm_join', 'Bind a native worker conversation ID to its swarm roster entry.', { swarm_id: str, name: str, conversation_id: str }, ['name', 'conversation_id']),
   tool('bswarm_add', 'Provision and dispatch native or external workers.', {
     swarm_id: str, conversation_id: str, engine: str, name: str, brief: str,
-    department: choice(DEPARTMENTS),
+    department: choice(DEPARTMENTS), role_slot: str, specialty: str,
     workspace: choice(['inherit', 'share', 'branch']), capability: capabilityChoice,
     variant: str, profile: str, model: str, reasoning_effort: str, channel: str,
     extra_args: { type: 'array', items: str },
@@ -62,7 +62,7 @@ const tools = [
   }),
   tool('bswarm_manage', 'Manage workers, plans, channels, diffs and Markdown archives.', {
     swarm_id: str, conversation_id: str, action: choice(actions),
-    name: str, names: { type: 'array', items: str, minItems: 1 }, engine: str, variant: str, profile: str, model: str, reasoning_effort: str, capability: capabilityChoice,
+    name: str, role_slot: str, specialty: str, names: { type: 'array', items: str, minItems: 1 }, engine: str, variant: str, profile: str, model: str, reasoning_effort: str, capability: capabilityChoice,
     reset_session: bool, channel: str, base_ref: str,
     task_state: choice(TASK_STATES), note: str, blocked_on: str,
     plan: obj, goal: obj, tasks: obj, threads: { type: 'array', items: obj },
@@ -221,10 +221,10 @@ export function createMcpHandler({ env = process.env } = {}) {
       return triggerWorkerWakeup({ swarmId: id, memberName: args.name, env });
     }
     const hasModelSwitch = args.engine !== undefined || args.variant !== undefined || args.model !== undefined
-      || args.profile !== undefined || args.reasoning_effort !== undefined;
+      || args.profile !== undefined || args.reasoning_effort !== undefined || args.role_slot !== undefined || args.specialty !== undefined;
     const switchPolicy = member.department && hasModelSwitch
       ? enforceDivisionPolicy({
-          department: member.department,
+          department: member.department, roleSlot: args.role_slot, specialty: args.specialty, name: member.name, brief: member.brief,
           engine: args.engine,
           variant: args.variant,
           model: args.model,
@@ -257,6 +257,7 @@ export function createMcpHandler({ env = process.env } = {}) {
     if (selection) { const { visual, ...fields } = selection; Object.assign(patch, fields); }
     if (args.model !== undefined && !switchPolicy?.locked) patch.model = args.model || null;
     if (args.capability !== undefined) patch.capability = args.capability;
+    if (switchPolicy?.locked) { patch.slotId = switchPolicy.slotId; patch.slotLabel = switchPolicy.slotLabel; }
     if (args.reset_session || (selection && selection.engine !== member.engine)) patch.sessionId = null;
     if (['failed', 'cancelled'].includes(member.taskState)) {
       patch.taskState = 'queued';
@@ -272,7 +273,9 @@ export function createMcpHandler({ env = process.env } = {}) {
     if (name === 'bswarm_init') {
       if (args.title === undefined && args.repo_root === undefined && args.swarm_id === undefined) {
         const conv = args.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID || '';
-        return { ...snapshot({ conversationId: conv || undefined }, env), open_board: '[Better Swarm](sidecar://better-agy-swarm/board/)' };
+        const snap = snapshot({ conversationId: conv || undefined }, env);
+        const divisions = snap.divisions || divisionSummary({ repoRoot: snap.swarm?.repoRoot, env });
+        return { ...snap, divisionRoster: divisions.map(d => ({ id: d.id, slots: d.slots.map(({ id, label, ready, isDefault }) => ({ id, label, ready, isDefault })) })), open_board: '[Better Swarm](sidecar://better-agy-swarm/board/)' };
       }
       const conversationId = args.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID;
       let id;
@@ -302,6 +305,7 @@ export function createMcpHandler({ env = process.env } = {}) {
         open_board: '[Better Swarm](sidecar://better-agy-swarm/board/)',
         providers,
         divisions: divisionSummary({ repoRoot: latestSwarm.repoRoot, env, providers }),
+        divisionRoster: divisionSummary({ repoRoot: latestSwarm.repoRoot, env, providers }).map(d => ({ id: d.id, slots: d.slots.map(({ id, label, ready, isDefault }) => ({ id, label, ready, isDefault })) })),
       };
     }
     if (name === 'bswarm_join') {
@@ -377,6 +381,7 @@ export function createMcpHandler({ env = process.env } = {}) {
       return {
         swarm_id: id, title: state.title, closed: state.closed, open_board: '[Better Swarm](sidecar://better-agy-swarm/board/)',
         summary, roster, engine_health, task_counts, ...counts,
+        divisionRoster: divisionSummary({ repoRoot: state.repoRoot, env }).map(d => ({ id: d.id, slots: d.slots.map(({ id, label, ready, isDefault }) => ({ id, label, ready, isDefault })) })),
         ...(providers === undefined ? {} : { providers }),
         ...(divisions === undefined ? {} : { divisions }),
       };
@@ -416,7 +421,7 @@ export function createMcpHandler({ env = process.env } = {}) {
       const reqEffort = plan.reasoning_effort ?? args.reasoning_effort;
       const reqCapability = plan.capability ?? args.capability;
       const policy = enforceDivisionPolicy({
-        department,
+        department, roleSlot: plan.role_slot ?? args.role_slot, specialty: plan.specialty ?? args.specialty, name: plan.name, brief: plan.brief,
         engine: reqEngine,
         variant: reqVariant,
         model: reqModel,
@@ -447,7 +452,7 @@ export function createMcpHandler({ env = process.env } = {}) {
       const workspaceMode = plan.workspace || args.workspace || policy.defaults.workspace || 'inherit';
       specs.push({
         plan,
-        department,
+        department, slotId: policy.slotId, slotLabel: policy.slotLabel,
         selection: { ...resolvedSelection, visual },
         capability,
         workspaceMode,
@@ -467,10 +472,10 @@ export function createMcpHandler({ env = process.env } = {}) {
     const members = [];
     try {
       for (const item of provisioning) {
-        const { plan, department, selection, capability, workspace, channel, noSpawn } = item.value;
+        const { plan, department, slotId, slotLabel, selection, capability, workspace, channel, noSpawn } = item.value;
         let result = await board.addMember(id, {
           name: plan.name, brief: plan.brief, ...selection, role: 'worker',
-          department: department || null, capability, channel, ...workspace, env,
+          department: department || null, slotId, slotLabel, capability, channel, ...workspace, env,
         });
         if (isNativeAntigravityMember(result.member)) {
           result.nativePrompt = buildNativeWorkerPrompt({ swarmId: id, ...plan, ...workspace, briefSeq: result.briefPost?.seq || 0, channels: channel ? [channel] : [], capability });

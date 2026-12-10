@@ -68,7 +68,7 @@ async function main({ options: o, positional: p }) {
       const state = board.getSwarmState(id, { env: dataEnv });
       const dept = o.department || undefined;
       const policy = enforceDivisionPolicy({
-        department: dept,
+        department: dept, roleSlot: o['role-slot'], specialty: o.specialty, name: o.name || p[0], brief: o.brief,
         engine: o.engine,
         variant: o.variant,
         model: o.model,
@@ -108,7 +108,7 @@ async function main({ options: o, positional: p }) {
       let result;
       try {
         result = await board.addMember(id, {
-          name, role, department: dept || null,
+          name, role, department: dept || null, slotId: policy.slotId, slotLabel: policy.slotLabel,
           ...selection, capability, brief: o.brief, channel: o.channel, ...workspace, env: dataEnv,
         });
       }
@@ -175,10 +175,10 @@ async function main({ options: o, positional: p }) {
       if (!Object.hasOwn(state.members, name) || name === 'coordinator') throw new Error('Unknown worker');
       const member = state.members[name];
       const hasModelSwitch = o.engine !== undefined || o.variant !== undefined || o.model !== undefined
-        || o.profile !== undefined || o['reasoning-effort'] !== undefined;
+        || o.profile !== undefined || o['reasoning-effort'] !== undefined || o['role-slot'] !== undefined || o.specialty !== undefined;
       const switchPolicy = member.department && hasModelSwitch
         ? enforceDivisionPolicy({
-            department: member.department,
+            department: member.department, roleSlot: o['role-slot'], specialty: o.specialty, name: member.name, brief: member.brief,
             engine: o.engine,
             variant: o.variant,
             model: o.model,
@@ -203,6 +203,7 @@ async function main({ options: o, positional: p }) {
         );
         Object.assign(patch, selection);
       }
+      if (switchPolicy?.locked) { patch.slotId = switchPolicy.slotId; patch.slotLabel = switchPolicy.slotLabel; }
       if (o.model !== undefined && !switchPolicy?.locked) patch.model = o.model || null;
       if (o.capability !== undefined) patch.capability = o.capability;
       if (o['reset-session'] || (patch.engine && patch.engine !== member.engine)) patch.sessionId = null;

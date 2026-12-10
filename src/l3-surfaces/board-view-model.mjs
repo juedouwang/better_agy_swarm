@@ -498,6 +498,7 @@ export function enrichMembers(swarm, { head = 0, postStats = new Map(), messages
       model: m.model || '',
       role,
       department: m.department || (role === 'listener' ? 'listener' : null),
+      slotId: m.slotId || null, slotLabel: m.slotLabel || null,
       wake_mode: status === 'waiting' ? 'mentions' : '',
       status,
       rawStatus,
@@ -882,6 +883,7 @@ export function workerDetail({ swarm_id, name, log_limit = 100, include_diff = t
   const member = {
     ...rawMember,
     department: rawMember.department || null,
+    slotId: rawMember.slotId || null, slotLabel: rawMember.slotLabel || null,
     capability: rawMember.capability || 'workspace',
     stopReason: resolvedErr.stopReason || null,
     errorSummary: resolvedErr.errorSummary || null,

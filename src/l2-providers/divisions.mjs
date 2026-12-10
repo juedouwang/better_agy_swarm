@@ -7,6 +7,41 @@ import { providerSummary, resolveEngineAndVariant } from './registry.mjs';
 const VALID_DEPARTMENTS = new Set(DEPARTMENTS);
 const BUSINESS_DEPARTMENTS = ['idea', 'builder', 'inspector'];
 
+export const SLOT_PRESETS = Object.freeze({
+  idea: [
+    { id: 'architecture', label: '架构', keywords: ['architecture', 'design', '架构'] },
+    { id: 'product', label: '产品', keywords: ['product', 'requirements', '产品', '需求'] },
+    { id: 'ui-design', label: '界面设计', keywords: ['ui', 'ux', 'interface', '界面', '设计'] },
+  ],
+  builder: [
+    { id: 'backend', label: '后端', keywords: ['backend', 'api', 'server', 'sql', '后端', '服务端'] },
+    { id: 'frontend', label: '前端', keywords: ['frontend', 'ui', 'css', 'browser', '前端', '界面'] },
+    { id: 'testing', label: '测试', keywords: ['testing', 'test', '测试', '验证'] },
+  ],
+  inspector: [
+    { id: 'security', label: '安全', keywords: ['security', 'vulnerability', '安全', '漏洞'] },
+    { id: 'logic', label: '逻辑', keywords: ['logic', 'correctness', '逻辑', '正确性'] },
+    { id: 'visual', label: '视觉', keywords: ['visual', 'ui', '视觉', '界面'] },
+  ],
+});
+
+function normalizeDivision(spec) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return null;
+  const legacy = !Array.isArray(spec.slots);
+  const slots = (legacy ? [spec] : spec.slots).map(slot => {
+    const assignment = normalizeAssignmentSpec(slot);
+    if (!assignment) return null;
+    return {
+      ...assignment,
+      id: legacy ? 'default' : String(slot.id || 'default'),
+      label: legacy ? '默认蜂位' : String(slot.label || slot.id || '默认蜂位'),
+      keywords: Array.isArray(slot.keywords) ? slot.keywords.filter(k => typeof k === 'string' && k.trim()).map(k => k.trim()) : [],
+      isDefault: legacy || slot.isDefault === true,
+    };
+  }).filter(Boolean);
+  return slots.length ? { slots } : null;
+}
+
 export const BUILTIN_TRANSLATOR = Object.freeze({
   engine: 'antigravity',
   model: 'flash',
@@ -105,7 +140,7 @@ function readUserAssignments(options) {
   const out = {};
   for (const [dept, spec] of Object.entries(src)) {
     if (!VALID_DEPARTMENTS.has(dept)) continue;
-    const normalized = normalizeAssignmentSpec(spec);
+    const normalized = normalizeDivision(spec);
     if (normalized) out[dept] = normalized;
   }
   return out;
@@ -128,8 +163,9 @@ export function readDivisionConfig({ repoRoot, env = process.env } = {}) {
         delete assignments[dept];
         continue;
       }
-      const normalized = normalizeAssignmentSpec(spec);
+      const normalized = normalizeDivision(spec);
       if (normalized) assignments[dept] = normalized;
+      else if (Array.isArray(spec.slots)) delete assignments[dept];
     }
   }
   return { assignments };
@@ -141,31 +177,24 @@ export function divisionSummary({ repoRoot, env = process.env, providers: suppli
   const byEngine = new Map(providers.map(p => [p.id, p]));
 
   return DIVISION_CATALOG.map(meta => {
-    const assigned = Object.hasOwn(config.assignments, meta.id) ? config.assignments[meta.id] : null;
-    if (!assigned) {
-      return {
-        ...meta,
-        assignment: null,
-        resolved: null,
-        effectiveMode: meta.defaultMode,
-      };
-    }
-    const prov = byEngine.get(assigned.engine) || null;
-    const variantObj = prov
-      ? (assigned.variant
-        ? (prov.variants?.find(v => v.id === assigned.variant) || null)
-        : (assigned.model ? null : (prov.variants?.find(v => v.enabled !== false) || prov.variants?.[0] || null)))
-      : null;
-    const provEnabled = Boolean(prov && prov.enabled !== false);
-    const provAvailable = Boolean(prov && (prov.native || prov.available));
-    const variantExists = !assigned.variant || Boolean(variantObj);
-    const varEnabled = assigned.variant ? Boolean(variantObj && variantObj.enabled !== false) : true;
-    const ready = provEnabled && provAvailable && varEnabled && variantExists;
-    const resolvedModel = assigned.model || variantObj?.model || null;
-    const resolvedVariant = assigned.variant || (assigned.model ? null : (variantObj?.id || null));
-    const resolvedLabel = assigned.label || (resolvedVariant ? (variantObj?.label || variantObj?.id || resolvedVariant) : (resolvedModel || prov?.id || assigned.engine));
+    const assignedSlots = config.assignments[meta.id]?.slots || [];
+    const slots = assignedSlots.map(assigned => {
+      const prov = byEngine.get(assigned.engine) || null;
+      const variantObj = prov
+        ? (assigned.variant
+            ? (prov.variants?.find(v => v.id === assigned.variant) || null)
+            : (assigned.model ? null : (prov.variants?.find(v => v.enabled !== false) || prov.variants?.[0] || null)))
+        : null;
+      const provEnabled = Boolean(prov && prov.enabled !== false);
+      const provAvailable = Boolean(prov && (prov.native || prov.available));
+      const variantExists = !assigned.variant || Boolean(variantObj);
+      const varEnabled = assigned.variant ? Boolean(variantObj && variantObj.enabled !== false) : true;
+      const ready = provEnabled && provAvailable && varEnabled && variantExists;
+      const resolvedModel = assigned.model || variantObj?.model || null;
+      const resolvedVariant = assigned.variant || (assigned.model ? null : (variantObj?.id || null));
+      const resolvedLabel = resolvedVariant ? (variantObj?.label || variantObj?.id || resolvedVariant) : (resolvedModel || prov?.id || assigned.engine);
 
-    return {
+      const details = {
       ...meta,
       assignment: {
         engine: assigned.engine,
@@ -204,7 +233,31 @@ export function divisionSummary({ repoRoot, env = process.env, providers: suppli
         enabled: false,
         locked: false,
       },
-      effectiveMode: ready ? 'assigned' : 'unavailable',
+      };
+      return {
+        id: assigned.id, label: assigned.label, keywords: assigned.keywords,
+        isDefault: assigned.isDefault, ...details.resolved,
+        modelLabel: resolvedLabel, ready, assignment: details.assignment,
+      };
+    });
+    const chosen = slots.find(slot => slot.ready && slot.isDefault)
+      || slots.find(slot => slot.ready) || slots[0];
+    const resolved = chosen ? { ...chosen, locked: chosen.ready } : null;
+    if (resolved) {
+      delete resolved.assignment;
+      delete resolved.id;
+      delete resolved.label;
+      delete resolved.keywords;
+      delete resolved.isDefault;
+      delete resolved.ready;
+    }
+    return {
+      ...meta,
+      presets: SLOT_PRESETS[meta.id] || [],
+      slots: slots.map(({ assignment, ...slot }) => slot),
+      assignment: chosen?.assignment || null,
+      resolved,
+      effectiveMode: slots.some(slot => slot.ready) ? 'assigned' : slots.length ? 'unavailable' : 'queen',
     };
   });
 }
@@ -216,44 +269,57 @@ export async function saveDivisionAssignment(department, assignment, { repoRoot,
   const filePath = divisionConfigPath({ env });
   return withDirLock(`${filePath}.lock`, () => {
     const assignments = readUserAssignments({ env });
-    if (!assignment || (!assignment.engine && !assignment.variant && !assignment.model)) {
+    if (!assignment || (!assignment.engine && !assignment.variant && !assignment.model && !assignment.slotId)) {
       delete assignments[department];
     } else {
       if (typeof assignment !== 'object' || Array.isArray(assignment)) throw new Error('Invalid division assignment');
-      const hasExplicitVariant = typeof assignment.variant === 'string' && Boolean(assignment.variant.trim());
-      const cleanLabel = assignment.label == null ? '' : String(assignment.label).trim();
-      if (cleanLabel && (cleanLabel.length > 120 || /[\0\r\n]/.test(cleanLabel))) throw new Error('Invalid division label');
-      const sel = resolveEngineAndVariant(
-        {
-          engine: assignment.engine || undefined,
-          variant: hasExplicitVariant ? assignment.variant.trim() : undefined,
-          model: assignment.model || undefined,
-          profile: assignment.profile || undefined,
-          reasoningEffort: assignment.reasoningEffort || undefined,
-        },
-        { repoRoot, env },
-      );
-      const hasDirectOverrides = Boolean(assignment.model || assignment.profile || assignment.reasoningEffort || cleanLabel);
-      if (hasExplicitVariant && !hasDirectOverrides) {
-        assignments[department] = { engine: sel.engine, variant: sel.variant };
+      const slotId = String(assignment.slotId || 'default').trim();
+      if (!slotId || /[\0\r\n]/.test(slotId)) throw new Error('Invalid division slot');
+      const slots = assignments[department]?.slots || [];
+      const index = slots.findIndex(slot => slot.id === slotId);
+      if (assignment.removeSlot) {
+        if (index < 0) throw new Error(`Unknown division slot: ${slotId}`);
+        slots.splice(index, 1);
+        if (slots.length && !slots.some(slot => slot.isDefault)) slots[0].isDefault = true;
       } else {
-        assignments[department] = {
-          engine: sel.engine,
-          variant: hasExplicitVariant ? sel.variant : null,
-          ...(sel.model ? { model: sel.model } : {}),
-          ...(sel.profile ? { profile: sel.profile } : {}),
-          ...(sel.reasoningEffort ? { reasoningEffort: sel.reasoningEffort } : {}),
-          ...(cleanLabel ? { label: cleanLabel } : {}),
-        };
+        const hasModel = Boolean(assignment.engine || assignment.variant || assignment.model);
+        if (!hasModel && index < 0) throw new Error(`Unknown division slot: ${slotId}`);
+        const previous = slots[index] || {};
+        const preset = SLOT_PRESETS[department]?.find(item => item.id === slotId);
+        const label = String(assignment.slotLabel ?? assignment.label ?? previous.label ?? preset?.label ?? (slotId === 'default' ? '默认蜂位' : slotId)).trim();
+        if (!label || label.length > 120 || /[\0\r\n]/.test(label)) throw new Error('Invalid division label');
+        const keywords = assignment.keywords === undefined ? (previous.keywords || preset?.keywords || []) : assignment.keywords;
+        if (!Array.isArray(keywords) || keywords.some(k => typeof k !== 'string')) throw new Error('Invalid division keywords');
+        let modelSpec = previous;
+        if (hasModel) {
+          const explicitVariant = Boolean(assignment.variant);
+          const sel = resolveEngineAndVariant({ engine: assignment.engine || undefined, variant: assignment.variant || undefined,
+            model: assignment.model || undefined, profile: assignment.profile || undefined,
+            reasoningEffort: assignment.reasoningEffort || undefined }, { repoRoot, env });
+          modelSpec = { engine: sel.engine, variant: explicitVariant ? sel.variant : null,
+            ...(!explicitVariant || assignment.model ? (sel.model ? { model: sel.model } : {}) : {}),
+            ...(!explicitVariant || assignment.profile ? (sel.profile ? { profile: sel.profile } : {}) : {}),
+            ...(!explicitVariant || assignment.reasoningEffort ? (sel.reasoningEffort ? { reasoningEffort: sel.reasoningEffort } : {}) : {}) };
+        }
+        const isDefault = assignment.isDefault === undefined ? (previous.isDefault ?? slots.length === 0) : Boolean(assignment.isDefault);
+        if (isDefault) slots.forEach(slot => { slot.isDefault = false; });
+        const next = { ...modelSpec, id: slotId, label, keywords: [...keywords], isDefault };
+        if (index < 0) slots.push(next); else slots[index] = next;
       }
+      if (slots.length) assignments[department] = { slots };
+      else delete assignments[department];
     }
     const prevRaw = readJsonSafe(filePath, null);
     const translator = prevRaw?.translator && typeof prevRaw.translator === 'object' && !Array.isArray(prevRaw.translator)
-      ? { translator: { enabled: Boolean(prevRaw.translator.enabled === true) } }
+      ? { translator: { ...prevRaw.translator } }
       : {};
     writeJsonAtomic(filePath, { assignments, ...translator }, { mode: 0o600 });
     return divisionSummary({ repoRoot, env });
   });
+}
+
+export function removeDivisionSlot(department, slotId, opts = {}) {
+  return saveDivisionAssignment(department, { slotId, removeSlot: true }, opts);
 }
 
 export async function resetDivisionAssignments({ repoRoot, env = process.env } = {}) {
@@ -261,7 +327,7 @@ export async function resetDivisionAssignments({ repoRoot, env = process.env } =
   return withDirLock(`${filePath}.lock`, () => {
     const prevRaw = readJsonSafe(filePath, null);
     const translator = prevRaw?.translator && typeof prevRaw.translator === 'object' && !Array.isArray(prevRaw.translator)
-      ? { translator: { enabled: Boolean(prevRaw.translator.enabled === true) } }
+      ? { translator: { ...prevRaw.translator } }
       : {};
     writeJsonAtomic(filePath, { assignments: {}, ...translator }, { mode: 0o600 });
     return divisionSummary({ repoRoot, env });
@@ -272,70 +338,65 @@ function normOpt(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
+export function selectDivisionSlot(item, request = {}) {
+  const slots = item.slots || [];
+  const ready = slots.filter(slot => slot.ready);
+  const roleSlot = normOpt(request.roleSlot || request.role_slot);
+  const matches = slot => (!normOpt(request.engine) || request.engine === slot.engine)
+    && (!normOpt(request.variant) || request.variant === slot.variant)
+    && (!normOpt(request.model) || request.model === slot.model)
+    && (request.profile === undefined || (normOpt(request.profile) || null) === (slot.profile || null))
+    && (request.reasoningEffort === undefined || (normOpt(request.reasoningEffort) || null) === (slot.reasoningEffort || null));
+  if (roleSlot) {
+    const slot = slots.find(s => s.id === roleSlot || s.label === roleSlot);
+    if (!slot) throw new Error(`Division lock: unknown slot "${roleSlot}" in ${item.id}. Available slots: ${slots.map(s => s.id).join(', ')}`);
+    if (!slot.ready) throw new Error(`Division lock: slot "${roleSlot}" in ${item.id} is unavailable`);
+    if (!matches(slot)) throw new Error(`Division lock: requested model conflicts with slot "${roleSlot}" in ${item.id}`);
+    return slot;
+  }
+  const explicit = ['engine', 'variant', 'model', 'profile', 'reasoningEffort'].some(key => normOpt(request[key]));
+  const candidates = explicit ? ready.filter(matches) : ready;
+  if (explicit && !candidates.length) throw new Error(`Division lock: requested model conflicts with all slots in ${item.id}`);
+  if (candidates.length === 1) return candidates[0];
+  const text = [request.specialty, request.name, request.brief].filter(Boolean).join(' ').toLowerCase();
+  let best = null;
+  let bestScore = 0;
+  for (const slot of candidates) {
+    const words = new Set([slot.id, slot.label, ...(slot.keywords || [])].map(word => word.toLowerCase()).filter(Boolean));
+    const score = [...words].filter(word => {
+      if (!/^[a-z0-9_-]+$/i.test(word)) return text.includes(word);
+      const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(^|[^a-z0-9])${escaped}($|[^a-z0-9])`, 'i').test(text);
+    }).length;
+    if (score > bestScore) { best = slot; bestScore = score; }
+  }
+  return best || candidates.find(slot => slot.isDefault) || candidates[0] || null;
+}
+
 export function enforceDivisionPolicy(request = {}, { repoRoot, env = process.env, providers: suppliedProviders, allowUnassignedBypass = false } = {}) {
   const providers = suppliedProviders || providerSummary({ repoRoot, env, includeUnavailable: true });
   const summary = divisionSummary({ repoRoot, env, providers });
   const lockedBusiness = summary.filter(d => BUSINESS_DEPARTMENTS.includes(d.id) && d.effectiveMode !== 'queen');
   const department = normOpt(request.department);
-
   if (!department) {
-    if (!allowUnassignedBypass && lockedBusiness.length > 0) {
-      const desc = lockedBusiness.map(d => `${d.id}(${d.name})`).join(', ');
+    if (!allowUnassignedBypass && lockedBusiness.length) {
+      const desc = lockedBusiness.map(d => `${d.id}(${d.name}: ${d.slots.map(s => s.id).join(', ')})`).join(', ');
       throw new Error(`Division lock active (${desc}). You must specify department (idea | builder | inspector) when spawning workers.`);
     }
-    return { locked: false, department: null, enforced: null, defaults: {} };
+    return { locked: false, department: null, slotId: null, slotLabel: null, enforced: null, defaults: {} };
   }
   if (!VALID_DEPARTMENTS.has(department)) throw new Error(`Invalid department: ${department}`);
-
   const item = summary.find(d => d.id === department);
-  const defaults = {
-    capability: request.capability || item.recommendedCapability,
-    workspace: request.workspace || item.recommendedWorkspace,
-  };
-
-  if (item.effectiveMode === 'unavailable') {
-    const spec = `${item.assignment?.engine || 'unknown'}${item.assignment?.variant ? '/' + item.assignment.variant : ''}${item.assignment?.model ? ' (' + item.assignment.model + ')' : ''}`;
-    throw new Error(`Division lock: department "${item.id}" (${item.name}) is assigned to ${spec}, which is currently unavailable. Ask the user to update or reset it in the 分工 tab.`);
+  const defaults = { capability: request.capability || item.recommendedCapability, workspace: request.workspace || item.recommendedWorkspace };
+  if (item.effectiveMode === 'unavailable') throw new Error(`Division lock: department "${item.id}" (${item.name}) is currently unavailable. Ask the user to update or reset it in the 分工 tab.`);
+  if (item.effectiveMode === 'assigned') {
+    const slot = selectDivisionSlot(item, request);
+    const enforced = { engine: slot.engine, ...(slot.variant ? { variant: slot.variant } : {}),
+      ...(slot.model ? { model: slot.model } : {}), ...(slot.profile ? { profile: slot.profile } : {}),
+      ...(slot.reasoningEffort ? { reasoningEffort: slot.reasoningEffort } : {}) };
+    return { locked: true, department: item.id, slotId: slot.id, slotLabel: slot.label, enforced, defaults: { ...defaults, ...enforced } };
   }
-
-  if (item.effectiveMode === 'assigned' && item.resolved) {
-    const r = item.resolved;
-    const reqEngine = normOpt(request.engine);
-    const reqVariant = normOpt(request.variant);
-    const reqModel = normOpt(request.model);
-    const reqProfile = normOpt(request.profile);
-    const reqEffort = normOpt(request.reasoningEffort);
-    const inferredEngine = reqEngine || (reqVariant
-      ? providers.find(p => p.variants?.some(v => v.id === reqVariant))?.id || null
-      : null);
-
-    const mismatch = (inferredEngine && inferredEngine !== r.engine)
-      || (reqVariant && (!r.variant || reqVariant !== r.variant))
-      || (request.model !== undefined && (reqModel || null) !== (r.model || null))
-      || (request.profile !== undefined && (reqProfile || null) !== (r.profile || null))
-      || (request.reasoningEffort !== undefined && (reqEffort || null) !== (r.reasoningEffort || null));
-
-    if (mismatch) {
-      const lockedSpec = [r.engine, r.variantLabel || r.variant || r.model, r.reasoningEffort].filter(Boolean).join(' / ');
-      throw new Error(`Division lock: department "${item.id}" (${item.name}) is locked to ${lockedSpec}. Omit engine/variant/model or match the locked division assignment.`);
-    }
-
-    const enforced = {
-      engine: r.engine,
-      ...(r.variant ? { variant: r.variant } : {}),
-      ...(r.model ? { model: r.model } : {}),
-      ...(r.profile ? { profile: r.profile } : {}),
-      ...(r.reasoningEffort ? { reasoningEffort: r.reasoningEffort } : {}),
-    };
-    return {
-      locked: true,
-      department: item.id,
-      enforced,
-      defaults: { ...defaults, ...enforced },
-    };
-  }
-
-  return { locked: false, department: item.id, enforced: null, defaults };
+  return { locked: false, department: item.id, slotId: null, slotLabel: null, enforced: null, defaults };
 }
 
 export function resolveDepartmentDefaults(department, explicitArgs = {}, { repoRoot, env = process.env } = {}) {

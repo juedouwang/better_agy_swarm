@@ -38,3 +38,7 @@ Use one or two tool turns to start a well-scoped swarm. First call `bswarm_init(
    - `quota_exhausted`: do **not** retry the same engine or dispatch new tasks to it (marked in `engine_health`). Report the summary to the user and offer to switch that worker in place via `bswarm_manage` (`action: "switch"`, target `engine`/`variant`, `reset_session: true`) so the member name, board context, and existing worktree changes stay intact — wait for user confirmation before switching engines unless the user already approved a fallback.
    - `permission_blocked` / `aborted_loop`: never silently escalate to `capability: "full"`. Report the denied tools from `errorSummary` and ask the user whether to raise `capability`, narrow the task scope, or reassign to another engine.
 9. **Keep coordinator updates executive and concise:** Absorb worker chatter on the board and report to the user with a brief 1-line verdict, at most 3–5 prioritized bullets, and one clear next-step question. Never dump raw worker transcripts, walls of `file:line` logs, or repetitive mid-flight progress reports into chat — put detailed ledgers in an artifact or point the user to the Sidecar board.
+
+## Multi-bee division scheduling
+
+Supply `department` for each worker. The division lock routes the worker in one pass using its name and brief. Use `role_slot` to select a specific slot, or `specialty` to guide keyword matching. Switch slots with `bswarm_manage` action `switch` and `role_slot`.

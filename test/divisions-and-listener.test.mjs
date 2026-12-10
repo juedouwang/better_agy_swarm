@@ -11,7 +11,7 @@ import { upsertVariant } from '../src/l2-providers/registry.mjs';
 import {
   divisionSummary, saveDivisionAssignment, resetDivisionAssignments,
   resolveDepartmentDefaults, enforceDivisionPolicy, divisionConfigPath,
-  readTranslatorConfig, saveTranslatorConfig,
+  readTranslatorConfig, saveTranslatorConfig, readDivisionConfig, selectDivisionSlot, removeDivisionSlot,
 } from '../src/l2-providers/divisions.mjs';
 import {
   readListenerChat, stopWorkerProcess, stopTranslatorProcess, parseListenerChatEntries,
@@ -125,7 +125,8 @@ test('divisions defaults (3 business departments), translator preference persist
   assert.equal(afterById.builder.resolved.variant, 'codex-sol');
 
   const persisted = JSON.parse(readFileSync(divisionConfigPath({ env: f.env }), 'utf8'));
-  assert.deepEqual(persisted.assignments.builder, { engine: 'codex', variant: 'codex-sol' });
+  assert.equal(persisted.assignments.builder.slots[0].engine, 'codex');
+  assert.equal(persisted.assignments.builder.slots[0].variant, 'codex-sol');
   assert.equal(persisted.translator.enabled, true);
 
   // resolveDepartmentDefaults applies assigned strain + recommended guardrails when omitted
@@ -633,4 +634,83 @@ test('agents.js division picker assigns row slots, skips identical poll re-rende
   // Genuine outside click closes shelf cleanly
   docListeners.click[0]({ target: makeTarget({}) });
   assert.equal(gridEl.innerHTML.includes('data-div-shelf='), false);
+});
+
+
+test('multi-bee slots normalize legacy config and route deterministically', async t => {
+  mkdirSync(path.join(root, '.bswarm-tmp'), { recursive: true });
+  const home = mkdtempSync(path.join(root, '.bswarm-tmp/multibee-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: home, USERPROFILE: home, PLUGIN_DATA: '' };
+  const file = divisionConfigPath({ env });
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify({ assignments: { builder: { engine: 'antigravity', variant: 'antigravity-pro' } }, translator: { enabled: true } }));
+  const legacy = readDivisionConfig({ env }).assignments.builder.slots[0];
+  assert.equal(legacy.id, 'default');
+  assert.equal(legacy.label, '默认蜂位');
+  assert.equal(legacy.isDefault, true);
+  await saveDivisionAssignment('builder', { slotId: 'frontend', engine: 'antigravity', variant: 'antigravity-pro' }, { env });
+  await saveDivisionAssignment('builder', { slotId: 'backend', engine: 'antigravity', variant: 'antigravity-pro', isDefault: true }, { env });
+  await saveDivisionAssignment('builder', { slotId: 'frontend', slotLabel: 'Web', keywords: ['css', '前端'] }, { env });
+  const providers = [{ id: 'antigravity', native: true, enabled: true, variants: [{ id: 'antigravity-pro', model: 'pro' }] }];
+  const item = divisionSummary({ env, providers }).find(d => d.id === 'builder');
+  assert.equal(item.slots.length, 3);
+  assert.equal(selectDivisionSlot(item, { brief: '实现前端 css' }).id, 'frontend');
+  assert.equal(selectDivisionSlot(item, { specialty: 'backend api' }).id, 'backend');
+  assert.equal(selectDivisionSlot(item, { role_slot: 'Web' }).id, 'frontend');
+  assert.equal(selectDivisionSlot(item, {}).id, 'backend');
+  assert.throws(() => selectDivisionSlot(item, { role_slot: 'missing' }), /unknown slot/);
+  assert.throws(() => selectDivisionSlot(item, { variant: 'other' }), /Division lock/);
+  assert.equal(enforceDivisionPolicy({ department: 'builder', role_slot: 'frontend' }, { env, providers }).slotId, 'frontend');
+  assert.throws(() => enforceDivisionPolicy({}, { env, providers }), /builder.*frontend.*backend/);
+  await removeDivisionSlot('builder', 'backend', { env });
+  const after = divisionSummary({ env, providers }).find(d => d.id === 'builder');
+  assert.equal(after.slots.find(s => s.id === 'default').isDefault, true);
+  assert.equal(readTranslatorConfig({ env }).enabled, true);
+  await assert.rejects(() => saveDivisionAssignment('builder', { slotId: 'absent', slotLabel: 'X' }, { env }), /Unknown division slot/);
+  await saveDivisionAssignment('builder', null, { env });
+  assert.equal(divisionSummary({ env, providers }).find(d => d.id === 'builder').effectiveMode, 'queen');
+});
+
+
+test('multi-bee routing is consistent across MCP, Sidecar and CLI switches', async t => {
+  const f = makeFixture(t);
+  for (const slotId of ['backend', 'frontend']) {
+    await f.api.saveDivision({ department: 'builder', slotId, engine: 'antigravity', variant: 'antigravity-pro' });
+  }
+  const call = async (name, args) => {
+    const response = await f.mcp({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+    assert.equal(response.result.isError, undefined, JSON.stringify(response.result));
+    return response.result.structuredContent;
+  };
+  const init = await call('bswarm_init', { title: 'Multi-bee parity', repo_root: f.repo, conversation_id: 'multibee-parity' });
+  const swarmId = init.swarm.swarmId;
+  assert.equal(init.divisionRoster.find(d => d.id === 'builder').slots.length, 2);
+  const mcpWorker = await call('bswarm_add', { swarm_id: swarmId, name: 'mcp-web', department: 'builder', specialty: 'frontend css', brief: 'Implement UI', workspace: 'inherit', no_spawn: true });
+  assert.equal(mcpWorker.member.slotId, 'frontend');
+  const switched = await call('bswarm_manage', { swarm_id: swarmId, action: 'switch', name: 'mcp-web', role_slot: 'backend' });
+  assert.equal(switched.slotId, 'backend');
+  const sidecarWorker = await f.api.addWorker({ swarmId, name: 'sidecar-web', department: 'builder', role_slot: 'frontend', brief: 'Implement UI', workspace: 'inherit', no_spawn: true });
+  assert.equal(sidecarWorker.member.slotId, 'frontend');
+  const sidecarSwitch = await f.api.workerAction({ swarmId, action: 'switch', name: 'sidecar-web', roleSlot: 'backend' });
+  assert.equal(sidecarSwitch.slotId, 'backend');
+  const cli = spawnSync(process.execPath, [path.join(root, 'bin', 'bswarm'), 'add', '--swarm', swarmId, '--name', 'cli-web', '--department', 'builder', '--role-slot', 'frontend', '--brief', 'Implement UI', '--workspace', 'inherit', '--no-spawn', '--json'], { env: f.env, encoding: 'utf8' });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.equal(JSON.parse(cli.stdout).member.slotId, 'frontend');
+  const status = await call('bswarm_status', { swarm_id: swarmId });
+  assert.equal(status.divisionRoster.find(d => d.id === 'builder').slots.length, 2);
+});
+
+
+test('multi-bee explicit variants select unique ready slots and reject unavailable slots', () => {
+  const item = { id: 'builder', slots: [
+    { id: 'backend', label: 'API', keywords: ['api'], engine: 'codex', variant: 'codex-api', model: 'api-model', ready: true, isDefault: true },
+    { id: 'frontend', label: 'Web', keywords: ['ui'], engine: 'codex', variant: 'codex-ui', model: 'ui-model', ready: true, isDefault: false },
+    { id: 'offline', label: 'Offline', keywords: [], engine: 'codex', variant: 'offline', ready: false },
+  ] };
+  assert.equal(selectDivisionSlot(item, { variant: 'codex-ui', brief: 'api' }).id, 'frontend');
+  assert.equal(selectDivisionSlot(item, { model: 'ui-model' }).id, 'frontend');
+  assert.equal(selectDivisionSlot(item, { brief: 'Build a service' }).id, 'backend');
+  assert.throws(() => selectDivisionSlot(item, { roleSlot: 'offline' }), /unavailable/);
+  assert.throws(() => selectDivisionSlot(item, { roleSlot: 'frontend', variant: 'codex-api' }), /conflicts/);
 });

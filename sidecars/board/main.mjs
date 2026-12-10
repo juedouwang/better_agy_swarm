@@ -267,7 +267,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
       }
       const isReset = data.reset !== undefined && booleanValue(data.reset, 'reset');
       const reqEffort = data.reasoningEffort ?? data.reasoning_effort;
-      const hasAssignment = Boolean(data.engine || data.variant || data.model);
+      const hasAssignment = Boolean(data.engine || data.variant || data.model || data.slotId);
       const divisions = isReset
         ? await resetDivisionAssignments({ repoRoot: state?.repoRoot, env: reqEnv })
         : await saveDivisionAssignment(
@@ -279,7 +279,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
                   model: data.model || undefined,
                   profile: data.profile || undefined,
                   reasoningEffort: reqEffort || undefined,
-                  label: data.label || undefined,
+                  label: data.label || undefined, slotId: data.slotId, slotLabel: data.slotLabel, keywords: data.keywords, isDefault: data.isDefault === undefined ? undefined : booleanValue(data.isDefault, 'isDefault'), removeSlot: data.removeSlot === undefined ? undefined : booleanValue(data.removeSlot, 'removeSlot'),
                 }
               : null,
             { repoRoot: state?.repoRoot, env: reqEnv },
@@ -489,10 +489,10 @@ export function createBoardApiHandler({ env = process.env } = {}) {
       if (data.action === 'switch') {
         const reqEffort = data.reasoningEffort ?? data.reasoning_effort;
         const hasSelection = data.engine !== undefined || data.variant !== undefined || data.model !== undefined
-          || data.profile !== undefined || reqEffort !== undefined;
+          || data.profile !== undefined || reqEffort !== undefined || data.roleSlot !== undefined || data.role_slot !== undefined || data.specialty !== undefined;
         const switchPolicy = member.department && hasSelection
           ? enforceDivisionPolicy({
-              department: member.department,
+              department: member.department, roleSlot: data.roleSlot || data.role_slot, specialty: data.specialty, name: member.name, brief: member.brief,
               engine: data.engine || undefined,
               variant: data.variant || undefined,
               model: data.model || undefined,
@@ -521,6 +521,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
           const { visual, ...fields } = selection;
           Object.assign(patch, fields);
         }
+        if (switchPolicy?.locked) { patch.slotId = switchPolicy.slotId; patch.slotLabel = switchPolicy.slotLabel; }
         if (data.model !== undefined && !switchPolicy?.locked) patch.model = data.model || null;
         if (data.capability !== undefined) patch.capability = data.capability;
         if ([true, 'true', '1'].includes(data.resetSession) || (selection && selection.engine !== member.engine)) patch.sessionId = null;
@@ -548,7 +549,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
       const reqEffort = (data.reasoningEffort ?? data.reasoning_effort) || undefined;
       const providers = providerSummary({ repoRoot: state.repoRoot, env: reqEnv, includeUnavailable: true });
       const policy = enforceDivisionPolicy({
-        department: dept,
+        department: dept, roleSlot: data.roleSlot || data.role_slot, specialty: data.specialty, name: data.name, brief: data.brief,
         engine: data.engine || undefined,
         variant: data.variant || undefined,
         model: data.model || undefined,
@@ -584,7 +585,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
         result = await board.addMember(id, {
           name: data.name,
           role,
-          department: dept || null,
+          department: dept || null, slotId: policy.slotId, slotLabel: policy.slotLabel,
           ...selection,
           capability,
           brief: data.brief,
@@ -614,7 +615,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
     toggleProvider: ['engine', 'enabled'],
     saveCustomProvider: ['provider'],
     getDivisions: common,
-    saveDivision: [...common, 'department', 'engine', 'variant', 'model', 'profile', 'reasoningEffort', 'reasoning_effort', 'label', 'reset'],
+    saveDivision: [...common, 'department', 'engine', 'variant', 'model', 'profile', 'reasoningEffort', 'reasoning_effort', 'label', 'slotId', 'slotLabel', 'keywords', 'isDefault', 'removeSlot', 'reset'],
     setTranslator: [...common, 'enabled'],
     translateListener: [...common, 'force'],
     getSwarm: [...common, 'since', 'since_seq', 'tail', 'known', 'rosterKey', 'etag', 'omitRaw', 'raw', 'rawTab'],
@@ -623,8 +624,8 @@ export function createBoardApiHandler({ env = process.env } = {}) {
     getWorkerDetail: [...common, 'name', 'log_limit', 'include_diff'],
     postCoordinator: [...common, 'text', 'channel', 'task_state', 'taskState', 'blocked_on', 'blockedOn', 'task_updates', 'taskUpdates'],
     directMessage: [...common, 'name', 'text'],
-    workerAction: [...common, 'name', 'action', 'engine', 'variant', 'profile', 'model', 'reasoningEffort', 'reasoning_effort', 'capability', 'resetSession', 'task_state', 'taskState', 'blocked_on', 'blockedOn', 'note', 'plan', 'goal', 'tasks', 'threads'],
-    addWorker: [...common, 'name', 'department', 'engine', 'variant', 'profile', 'extra_args', 'extraArgs', 'model', 'reasoningEffort', 'reasoning_effort', 'brief', 'workspace', 'channel', 'capability', 'no_spawn'],
+    workerAction: [...common, 'name', 'action', 'roleSlot', 'role_slot', 'specialty', 'engine', 'variant', 'profile', 'model', 'reasoningEffort', 'reasoning_effort', 'capability', 'resetSession', 'task_state', 'taskState', 'blocked_on', 'blockedOn', 'note', 'plan', 'goal', 'tasks', 'threads'],
+    addWorker: [...common, 'name', 'department', 'roleSlot', 'role_slot', 'specialty', 'engine', 'variant', 'profile', 'extra_args', 'extraArgs', 'model', 'reasoningEffort', 'reasoning_effort', 'brief', 'workspace', 'channel', 'capability', 'no_spawn'],
   };
   const required = {
     saveVariant: ['engine'],
@@ -637,8 +638,8 @@ export function createBoardApiHandler({ env = process.env } = {}) {
     addWorker: ['name', 'brief'],
   };
   const integerFields = new Set(['since', 'since_seq', 'tail', 'known', 'before', 'beforeSeq', 'before_seq', 'limit', 'log_limit']);
-  const booleanFields = new Set(['refresh', 'enabled', 'resetSession', 'include_diff', 'omitRaw', 'raw', 'rawTab', 'no_spawn', 'reset', 'force']);
-  const arrayFields = new Set(['extra_args', 'extraArgs']);
+  const booleanFields = new Set(['refresh', 'enabled', 'resetSession', 'include_diff', 'omitRaw', 'raw', 'rawTab', 'no_spawn', 'reset', 'force', 'isDefault', 'removeSlot']);
+  const arrayFields = new Set(['extra_args', 'extraArgs', 'keywords']);
   const capabilities = new Set(['readonly', 'workspace', 'full']);
   const workspaceModes = new Set(['inherit', 'share', 'branch']);
 

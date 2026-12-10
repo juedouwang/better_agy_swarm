@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, realpathSync, readFileSync, truncateSync, appendFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, realpathSync, truncateSync, appendFileSync } from 'node:fs';
 import path from 'node:path';
-import { getSwarmDir, getSwarmsRoot, getConvIndexPath, assertSafeId, isSafeMemberName } from '../l0-foundation/paths.mjs';
-import { writeJsonAtomic, appendJsonl, readJsonSafe, readJsonl, withDirLock } from '../l0-foundation/fs-atomic.mjs';
+import { getSwarmDir, getSwarmsRoot, getConvIndexPath, assertSafeId, isSafeId, isSafeMemberName } from '../l0-foundation/paths.mjs';
+import { writeJsonAtomic, appendJsonl, readJsonSafe, readJsonl, readTextSafe, withDirLock } from '../l0-foundation/fs-atomic.mjs';
 import {
   resolveRecipients, isDone, extractRefs, isMessageVisibleTo,
-  TASK_STATES, TERMINAL_TURN_STATES, DEPARTMENTS, parsePostTaskSignal,
+  TASK_STATES, WORKER_POST_TASK_STATES, TERMINAL_TURN_STATES, DEPARTMENTS, parsePostTaskSignal,
 } from '../l0-foundation/board-routing.mjs';
 import { STOP_REASONS } from '../l0-foundation/error-summary.mjs';
 
@@ -13,6 +13,7 @@ const VALID_CAPABILITIES = new Set(['readonly', 'workspace', 'full']);
 const VALID_STOP_REASONS = new Set(STOP_REASONS);
 const VALID_DEPARTMENTS = new Set(DEPARTMENTS);
 const TASK_STATE_SET = new Set(TASK_STATES);
+const WORKER_POST_TASK_STATE_SET = new Set([...WORKER_POST_TASK_STATES, 'done']);
 const TERMINAL_STATE_SET = new Set(TERMINAL_TURN_STATES);
 const REOPENABLE_STATES = new Set(['queued', 'review', 'done', 'blocked', 'failed']);
 const MAX_PLAN_BYTES = 64 * 1024;
@@ -24,11 +25,15 @@ function planPath(id, env) { return path.join(getSwarmDir(id, env), 'plan.json')
 function isPlainObject(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
 function isWorkerMember(member) { return Boolean(member && member.name !== 'coordinator' && (member.role || 'worker') === 'worker'); }
 function clipNote(note) { return typeof note === 'string' && note.trim() ? note.trim().slice(0, 240) : null; }
-function recordTaskEvent(state, { member, from, to, actor = 'system', reason = 'update', note = null, blockedOn = null, turnId = null, force = false }, env) {
+function readConvIndex(env) {
+  const raw = readJsonSafe(getConvIndexPath(env), {});
+  return isPlainObject(raw) ? raw : {};
+}
+function recordTaskEvent(state, { member, from, to, seq, actor = 'system', reason = 'update', note = null, blockedOn = null, turnId = null, force = false }, env) {
   if (!to || (!force && from === to)) return null;
   const event = {
     ts: new Date().toISOString(),
-    seq: state.lastSeq || 0,
+    seq: seq ?? (state.lastSeq || 0),
     member,
     from: from ?? null,
     to,
@@ -72,7 +77,7 @@ function validatePlan(plan) {
 }
 export function getSwarmState(swarmId, { env = process.env } = {}) {
   const state = readJsonSafe(statePath(swarmId, env));
-  if (!state) throw new Error(`Unknown or corrupt swarm: ${swarmId}`);
+  if (!isPlainObject(state) || typeof state.swarmId !== 'string') throw new Error(`Unknown or corrupt swarm: ${swarmId}`);
   return state;
 }
 function save(state, env) {
@@ -131,7 +136,7 @@ function applyMemberTaskTransition(member, nextState, { seq = 0, now = new Date(
     member.blockedOn = null;
   }
   if (note !== undefined) member.taskNote = clipNote(note);
-  else if (nextState === 'active' || nextState === 'queued') member.taskNote = null;
+  else if (!['blocked', 'failed'].includes(nextState)) member.taskNote = null;
 }
 
 function appendPost(state, { sender = 'coordinator', text, channel, control, taskState, taskUpdates, blockedOn, turnId, skipAutoReopen = false }, env) {
@@ -157,6 +162,9 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
   if (sender !== 'coordinator') {
     if (taskUpdates !== undefined && taskUpdates !== null) throw new Error('Only coordinator may pass taskUpdates');
     if (taskState === 'cancelled') throw new Error('Only coordinator may cancel tasks');
+    if (taskState !== undefined && taskState !== null && !WORKER_POST_TASK_STATE_SET.has(taskState)) {
+      throw new Error(`Invalid worker taskState: ${taskState}`);
+    }
   }
 
   const parsedUpdates = new Map();
@@ -178,13 +186,12 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
   const signal = control || workerCancelled ? null : (explicitState ?? parsePostTaskSignal(text));
   const done = control || workerCancelled
     ? false
-    : (explicitState !== null ? (explicitState === 'review' || explicitState === 'done') : isDone(text));
+    : (explicitState !== null ? (explicitState === 'review' || explicitState === 'done') : (signal === 'review' || signal === 'done' || isDone(text)));
 
   const file = boardPath(state.swarmId, env);
   const messages = readJsonl(file);
   // Repair a crash-truncated final record before appending a new complete record.
-  let raw = '';
-  try { raw = readFileSync(file, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const raw = readTextSafe(file, '');
   if (raw.trim()) {
     const end = raw.trimEnd().length;
     const lastLineStart = raw.lastIndexOf('\n', end - 1) + 1;
@@ -206,7 +213,9 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
       if (parsedUpdates.has(targetName)) continue;
       const target = state.members[targetName];
       if (isWorkerMember(target) && target.status !== 'killed' && REOPENABLE_STATES.has(target.taskState)) {
+        const from = target.taskState ?? null;
         applyMemberTaskTransition(target, 'active', { seq, now });
+        recordTaskEvent(state, { member: targetName, from, to: 'active', seq, actor: sender, reason: 'mention_reopen', turnId: cleanTurnId }, env);
         appliedUpdates[targetName] = 'active';
       }
     }
@@ -214,7 +223,9 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
 
   for (const [targetName, spec] of parsedUpdates.entries()) {
     const target = state.members[targetName];
+    const from = target.taskState ?? null;
     applyMemberTaskTransition(target, spec.state, { seq, now, note: spec.note, blockedOn: spec.blockedOn });
+    recordTaskEvent(state, { member: targetName, from, to: spec.state, seq, actor: sender, reason: 'task_update', note: target.taskNote, blockedOn: target.blockedOn, turnId: cleanTurnId }, env);
     if (!target.pid && TERMINAL_STATE_SET.has(spec.state)) target.status = 'waiting';
     const hasMeta = spec.blockedOn !== undefined || spec.note !== undefined || (spec.state === 'blocked' && Boolean(target.blockedOn));
     appliedUpdates[targetName] = hasMeta
@@ -230,15 +241,20 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
   if (!control && isWorkerMember(member)) {
     if (!workerCancelled) {
       const cleanBlocked = typeof blockedOn === 'string' && blockedOn.trim() ? blockedOn.trim() : null;
+      const from = member.taskState ?? null;
       if (signal === 'review') {
         applyMemberTaskTransition(member, 'review', { seq, now, note: null });
+        recordTaskEvent(state, { member: sender, from, to: 'review', seq, actor: sender, reason: 'post_signal', turnId: cleanTurnId }, env);
       } else if (signal === 'blocked') {
         resolvedBlockedOn = cleanBlocked || routing.recipients[0] || 'coordinator';
         applyMemberTaskTransition(member, 'blocked', { seq, now, note: text, blockedOn: resolvedBlockedOn });
+        recordTaskEvent(state, { member: sender, from, to: 'blocked', seq, actor: sender, reason: 'post_signal', note: member.taskNote, blockedOn: resolvedBlockedOn, turnId: cleanTurnId }, env);
       } else if (signal === 'failed') {
         applyMemberTaskTransition(member, 'failed', { seq, now, note: text });
+        recordTaskEvent(state, { member: sender, from, to: 'failed', seq, actor: sender, reason: 'post_signal', note: member.taskNote, turnId: cleanTurnId }, env);
       } else if (REOPENABLE_STATES.has(member.taskState)) {
         applyMemberTaskTransition(member, 'active', { seq, now });
+        recordTaskEvent(state, { member: sender, from, to: 'active', seq, actor: sender, reason: 'post_signal', turnId: cleanTurnId }, env);
       }
     }
   }
@@ -270,30 +286,33 @@ export async function createSwarm({ swarmId = randomUUID(), title = '', repoRoot
   assertSafeId(swarmId);
   const root = realpathSync(repoRoot);
   const indexPath = getConvIndexPath(env);
-  return withDirLock(`${indexPath}.lock`, () => withDirLock(path.join(getSwarmDir(swarmId, env), '.lock'), () => {
-    if (readJsonSafe(statePath(swarmId, env))) throw new Error(`Swarm already exists: ${swarmId}`);
-    const index = readJsonSafe(indexPath, {});
-    if (conversationId && Object.hasOwn(index, conversationId)) {
+  return withDirLock(`${indexPath}.lock`, () => {
+    const index = readConvIndex(env);
+    if (conversationId && Object.hasOwn(index, conversationId) && isSafeId(index[conversationId])) {
       const previous = readJsonSafe(statePath(index[conversationId], env));
-      if (previous && !previous.closed) throw new Error('Conversation already bound');
+      if (isPlainObject(previous) && !previous.closed) throw new Error('Conversation already bound');
     }
-    const timestamp = new Date().toISOString();
-    const state = { swarmId, title, repoRoot: root, conversationId: conversationId || null,
-      createdAt: timestamp, updatedAt: timestamp, lastSeq: 0, closed: false, channels: {},
-      members: { coordinator: { name: 'coordinator', role: 'coordinator', engine: 'antigravity', status: 'working', taskState: null, conversationId: conversationId || null, joinedAt: timestamp } } };
-    mkdirSync(getSwarmDir(swarmId, env), { recursive: true });
-    appendFileSync(boardPath(swarmId, env), '', { mode: 0o600 });
-    save(state, env);
-    if (conversationId) { Object.defineProperty(index, conversationId, { value: swarmId, enumerable: true, configurable: true, writable: true }); writeJsonAtomic(indexPath, index); }
-    return state;
-  }));
+    if (readJsonSafe(statePath(swarmId, env))) throw new Error(`Swarm already exists: ${swarmId}`);
+    return withDirLock(path.join(getSwarmDir(swarmId, env), '.lock'), () => {
+      if (readJsonSafe(statePath(swarmId, env))) throw new Error(`Swarm already exists: ${swarmId}`);
+      const timestamp = new Date().toISOString();
+      const state = { swarmId, title, repoRoot: root, conversationId: conversationId || null,
+        createdAt: timestamp, updatedAt: timestamp, lastSeq: 0, closed: false, channels: {},
+        members: { coordinator: { name: 'coordinator', role: 'coordinator', engine: 'antigravity', status: 'working', taskState: null, conversationId: conversationId || null, joinedAt: timestamp } } };
+      mkdirSync(getSwarmDir(swarmId, env), { recursive: true });
+      appendFileSync(boardPath(swarmId, env), '', { mode: 0o600 });
+      save(state, env);
+      if (conversationId) { Object.defineProperty(index, conversationId, { value: swarmId, enumerable: true, configurable: true, writable: true }); writeJsonAtomic(indexPath, index); }
+      return state;
+    });
+  });
 }
 export function resolveSwarmId({ swarmId, conversationId, env = process.env } = {}) {
   const explicit = swarmId || env.BSWARM_SWARM_ID;
   if (explicit) return assertSafeId(explicit);
   const conversation = conversationId || env.ANTIGRAVITY_CONVERSATION_ID;
-  const index = readJsonSafe(getConvIndexPath(env), {});
-  if (conversation && Object.hasOwn(index, conversation)) return assertSafeId(index[conversation]);
+  const index = readConvIndex(env);
+  if (conversation && Object.hasOwn(index, conversation) && isSafeId(index[conversation])) return assertSafeId(index[conversation]);
   throw new Error('No active swarm. Supply --swarm or initialize a conversation.');
 }
 export function setTitle(id, { title, ...options } = {}) {
@@ -338,10 +357,10 @@ export async function joinMember(id, options = {}) {
   return withDirLock(`${indexPath}.lock`, () => mutate(id, options, state => {
     const member = memberOf(state, name);
     if (member.status === 'killed') throw new Error('Member is killed');
-    const index = readJsonSafe(indexPath, {});
-    if (Object.hasOwn(index, conversationId) && index[conversationId] !== id) {
+    const index = readConvIndex(env);
+    if (Object.hasOwn(index, conversationId) && index[conversationId] !== id && isSafeId(index[conversationId])) {
       const previous = readJsonSafe(statePath(index[conversationId], env));
-      if (previous && !previous.closed) throw new Error('Conversation already bound');
+      if (isPlainObject(previous) && !previous.closed) throw new Error('Conversation already bound');
     }
     if (Object.values(state.members).some(other => other.name !== name && other.conversationId === conversationId)) throw new Error('Conversation already bound to a member');
     if (member.conversationId && member.conversationId !== conversationId) delete index[member.conversationId];
@@ -543,8 +562,8 @@ export function listSwarms({ env = process.env } = {}) {
   let entries;
   try { entries = readdirSync(getSwarmsRoot(env), { withFileTypes: true }); }
   catch (error) { if (error.code === 'ENOENT') return []; throw error; }
-  return entries.filter(entry => entry.isDirectory()).flatMap(entry => {
+  return entries.filter(entry => entry.isDirectory() && isSafeId(entry.name)).flatMap(entry => {
     const state = readJsonSafe(statePath(entry.name, env));
-    return state ? [state] : [];
+    return isPlainObject(state) && typeof state.swarmId === 'string' ? [state] : [];
   });
 }

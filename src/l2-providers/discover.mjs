@@ -274,12 +274,12 @@ export function parseAgyModelsOutput(stdout) {
     const tab = clean.indexOf('\t');
     const id = (tab > 0 ? clean.slice(0, tab) : clean).trim();
     const label = (tab > 0 ? clean.slice(tab + 1) : id).trim();
-    if (!safeName(id)) continue;
+    if (!safeName(id) || /\s/.test(id)) continue;
     const idMatch = id.match(/^(.*)-(none|minimal|low|medium|high|xhigh|max|ultra)$/i);
     const labelMatch = label.match(/^(.*?)\s*\((none|minimal|low|medium|high|xhigh|max|ultra)\)\s*$/i);
     const baseId = idMatch?.[1] || '';
     const effort = idMatch?.[2]?.toLowerCase() || '';
-    const labelEffortMatches = !tab || (labelMatch && labelMatch[2].toLowerCase() === effort);
+    const labelEffortMatches = tab < 0 || (labelMatch && labelMatch[2].toLowerCase() === effort);
     if (idMatch && safeName(baseId) && EFFORT_SET.has(effort) && labelEffortMatches) {
       let entry = grouped.get(baseId);
       if (!entry) {
@@ -326,8 +326,6 @@ function queryAgyCliModels(home, env, refresh) {
   if (refresh) clearExecutableCache();
   const resolved = resolveExecutable('agy', env);
   if (!resolved) return [];
-  const diskModels = !refresh ? readDiskCatalog('antigravity', resolved, home) : null;
-  if (diskModels) { agyCliCache.set(`${resolved}\0${home}`, { fetchedAt: Date.now(), models: diskModels, ok: true }); return diskModels; }
   const now = Date.now();
   const key = `${resolved}\0${home}`;
   const cached = agyCliCache.get(key);
@@ -335,6 +333,8 @@ function queryAgyCliModels(home, env, refresh) {
   if (!refresh && cached && now - cached.fetchedAt < ttl) {
     return structuredClone(cached.models);
   }
+  const diskModels = !refresh ? readDiskCatalog('antigravity', resolved, home) : null;
+  if (diskModels) { agyCliCache.set(key, { fetchedAt: now, models: diskModels, ok: true }); return structuredClone(diskModels); }
   let models = [];
   let ok = false;
   try {
@@ -370,7 +370,8 @@ export function discoverVariants({ env = process.env } = {}) {
   for (const [profile, fields] of [['', codex.default || {}], ...Object.entries(codex.profiles || {})]) {
     if (!fields.model && !fields.model_reasoning_effort) continue;
     const name = !profile ? fields.model || 'local' : profile;
-    const id = 'codex-' + slug(name);
+    const rawId = 'codex-' + slug(name);
+    const id = rawId === 'codex-default' ? 'codex-profile-default' : rawId;
     if (codexSeen.has(id)) continue;
     codexSeen.add(id);
     variants.codex.push({ id, label: name, model: fields.model || null,
@@ -528,8 +529,6 @@ function queryOpencodeCliModels(home, env, refresh) {
   if (refresh) clearExecutableCache();
   const resolved = resolveExecutable('opencode', env);
   if (!resolved) return [];
-  const diskModels = !refresh ? readDiskCatalog('opencode', resolved, home) : null;
-  if (diskModels) { opencodeCliCache.set(`${resolved}\0${home}`, { fetchedAt: Date.now(), models: diskModels, ok: true }); return diskModels; }
   const now = Date.now();
   const key = `${resolved}\0${home}`;
   const cached = opencodeCliCache.get(key);
@@ -537,6 +536,8 @@ function queryOpencodeCliModels(home, env, refresh) {
   if (!refresh && cached && now - cached.fetchedAt < ttl) {
     return structuredClone(cached.models);
   }
+  const diskModels = !refresh ? readDiskCatalog('opencode', resolved, home) : null;
+  if (diskModels) { opencodeCliCache.set(key, { fetchedAt: now, models: diskModels, ok: true }); return structuredClone(diskModels); }
   const models = [];
   const seen = new Set();
   let ok = false;
@@ -672,9 +673,17 @@ async function discoverCliCatalogAsync(engine, env, home, refresh) {
   const bin = engine === 'antigravity' ? 'agy' : 'opencode';
   const resolved = resolveExecutable(bin, env);
   if (!resolved) return [];
-  const key = JSON.stringify([engine, path.resolve(resolved), catalogBinaryStamp(resolved)]);
+  const memKey = `${resolved}\0${home}`;
+  const memCache = engine === 'antigravity' ? agyCliCache : opencodeCliCache;
+  const now = Date.now();
+  const existingMem = memCache.get(memKey);
+  const ttl = existingMem?.ok ? (engine === 'antigravity' ? AGY_CACHE_TTL_MS : OPENCODE_CACHE_TTL_MS) : CLI_FAILURE_TTL_MS;
+  if (!refresh && existingMem && now - existingMem.fetchedAt < ttl) return structuredClone(existingMem.models);
   const diskModels = !refresh ? readDiskCatalog(engine, resolved, home) : null;
-  if (diskModels) return diskModels;
+  if (diskModels) {
+    memCache.set(memKey, { fetchedAt: now, models: diskModels, ok: true });
+    return structuredClone(diskModels);
+  }
   let models = [];
   let ok = false;
   try {
@@ -687,13 +696,16 @@ async function discoverCliCatalogAsync(engine, env, home, refresh) {
     models = engine === 'antigravity' ? parseAgyModelsOutput(stdout) : parseOpencodeModels(stdout);
     ok = models.length > 0;
   } catch {}
-  if (!ok && !refresh) return readDiskCatalog(engine, resolved, home) || [];
-  if (ok) writeDiskCatalog(engine, resolved, home, models);
-  const memory = { fetchedAt: Date.now(), models, ok };
-  if (engine === 'antigravity') agyCliCache.set(`${resolved}\0${home}`, memory);
-  else opencodeCliCache.set(`${resolved}\0${home}`, memory);
-  void key;
-  return models;
+  if (!ok) {
+    const fallback = (existingMem?.ok && existingMem.models.length ? existingMem.models : null)
+      || (!refresh ? readDiskCatalog(engine, resolved, home) : null)
+      || [];
+    memCache.set(memKey, { fetchedAt: Date.now(), models: fallback, ok: false });
+    return structuredClone(fallback);
+  }
+  writeDiskCatalog(engine, resolved, home, models);
+  memCache.set(memKey, { fetchedAt: Date.now(), models, ok: true });
+  return structuredClone(models);
 }
 
 export async function discoverModelCatalogAsync({ env = process.env, refresh = false, engine } = {}) {
@@ -702,16 +714,17 @@ export async function discoverModelCatalogAsync({ env = process.env, refresh = f
   const requested = engine ? [engine] : ['antigravity', 'opencode'];
   await Promise.all(requested.filter(id => id === 'antigravity' || id === 'opencode')
     .map(id => discoverCliCatalogAsync(id, env, home, refresh)));
-  return discoverModelCatalog({ env, refresh: false, engine });
+  return discoverModelCatalog({ env, refresh, engine, _cliPrefetched: true });
 }
 
-export function discoverModelCatalog({ env = process.env, refresh = false, engine } = {}) {
+export function discoverModelCatalog({ env = process.env, refresh = false, engine, _cliPrefetched = false } = {}) {
   const home = env.HOME || env.USERPROFILE || homedir();
+  const cliRefresh = _cliPrefetched ? false : refresh;
   const all = {
-    antigravity: () => discoverAntigravityCatalog(home, env, refresh),
+    antigravity: () => discoverAntigravityCatalog(home, env, cliRefresh),
     claude: () => discoverClaudeCatalog(home, env, refresh),
     codex: () => discoverCodexCatalog(home, refresh),
-    opencode: () => discoverOpencodeCatalog(home, env, refresh),
+    opencode: () => discoverOpencodeCatalog(home, env, cliRefresh),
     dsh: () => ({ models: [], profiles: [], capabilities: [...CAPABILITIES] }),
     pi: () => ({ models: [], profiles: [], capabilities: [...CAPABILITIES] }),
   };

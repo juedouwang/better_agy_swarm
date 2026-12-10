@@ -83,7 +83,9 @@ export function resolveExecutable(bin, env = process.env) {
     return candidate && isFile(candidate) ? path.resolve(candidate) : null;
   }
   const pathValue = getPathEnv(env);
-  const dirs = pathValue.split(path.delimiter).filter(Boolean);
+  const dirs = pathValue.split(path.delimiter)
+    .map(entry => (win32 ? entry.trim().replace(/^"(.*)"$/, '$1') : entry))
+    .filter(Boolean);
   let result = null;
   if (!win32) {
     for (const dir of dirs) {
@@ -127,14 +129,22 @@ function tokenizeCommandLine(line) {
 }
 
 function isBoilerplateBatchLine(line) {
-  return line === ''
-    || /^@(?:echo\s+off|setlocal)\b/i.test(line)
-    || /^(?:echo\s+off|setlocal|endlocal|rem\b|::|goto\s+:\S+|goto\s+\S+|:\S+|exit\s+\/b\b|call\s+:\S+)/i.test(line)
+  if (line === '' || /^(?:rem\b|::)/i.test(line)) return true;
+  if (/[&|<>]/.test(line)) return false;
+  return /^@(?:echo\s+off|setlocal)$/i.test(line)
+    || /^(?:echo\s+off|setlocal|endlocal|goto\s+:?\S+|:\S+|exit\s+\/b(?:\s+\S+)?|call\s+:\S+)$/i.test(line)
     || /^set\s+dp0=%~dp0$/i.test(line)
-    || /^if\s+exist\s+"%dp0%\\node\.exe"\s*\(/i.test(line)
+    || /^if\s+exist\s+"%dp0%\\node\.exe"\s*\($/i.test(line)
     || /^set\s+"_prog=.*node(?:\.exe)?"$/i.test(line)
     || /^\)(\s*else\s*\()?$/i.test(line)
     || /^set\s+PATHEXT=%PATHEXT:.*;%$/i.test(line);
+}
+
+function normalizeShimToken(token, isTarget, shimDir) {
+  if (!token) return token;
+  if (!isTarget && (token.startsWith('-') || /^[a-z][a-z0-9+.-]*:\/\//i.test(token))) return token;
+  if (isTarget && /^\.\.?[\\/]/.test(token)) return path.resolve(shimDir, token);
+  return token.includes('\\') || token.includes('/') ? path.normalize(token) : token;
 }
 
 function unwrapWindowsShim(file, env, depth = 0) {
@@ -160,11 +170,12 @@ function unwrapWindowsShim(file, env, depth = 0) {
   let cmdLine = lines[execIndex].replace(/\s%\*\s*$/, '').trim();
   cmdLine = cmdLine.replace(/^endLocal\s*&\s*goto\s+#_undefined_#\s+2>NUL\s*\|\|\s*title\s+%COMSPEC%\s*&\s*/i, '');
   if (/[&|<>]/.test(cmdLine)) return null;
-  cmdLine = cmdLine.replace(/%dp0%/gi, dir).replace(/%~dp0/gi, dir).replace(/%_prog%/gi, process.execPath);
+  cmdLine = cmdLine.replace(/%dp0%/gi, () => dir).replace(/%~dp0/gi, () => dir).replace(/%_prog%/gi, () => process.execPath);
   if (/%[^%]+%/.test(cmdLine)) return null;
   const tokens = tokenizeCommandLine(cmdLine);
   if (!tokens || !tokens.length) return null;
-  const [rawTarget, ...prefixArgs] = tokens.map(token => token.includes('\\') || token.includes('/') ? path.normalize(token) : token);
+  const shimDir = path.dirname(file);
+  const [rawTarget, ...prefixArgs] = tokens.map((token, index) => normalizeShimToken(token, index === 0, shimDir));
   const target = resolveExecutable(rawTarget, env) || (isFile(rawTarget) ? path.resolve(rawTarget) : null);
   if (!target) return null;
   if (/\.(?:cmd|bat)$/i.test(target)) {

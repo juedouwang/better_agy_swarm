@@ -546,3 +546,49 @@ test('#17 locks cross-swarm native worker conversation, CLI BSWARM_AGENT task/cl
   assert.deepEqual(cancelled.taskUpdates.w1, { state: 'cancelled', note: 'done elsewhere' });
   assert.equal(board.getSwarmState(homeId, { env: f.env }).members.w1.taskState, 'cancelled');
 });
+
+test('audit regressions: bswarm_init requires conversation_id, awaits plan, scopes worker read/join, and preserves capability on switch', async t => {
+  const f = fixture(t);
+  const rpc = programmatic(f.env);
+  const call = toolCaller(rpc);
+
+  // 1. Creating a brand-new swarm without conversation_id or swarm_id must fail cleanly (no orphan swarm).
+  const orphanRes = (await rpc('tools/call', { name: 'bswarm_init', arguments: { title: 'Orphan', repo_root: f.repo } })).result;
+  assert.equal(orphanRes.isError, true);
+  assert.match(orphanRes.content[0].text, /conversation_id is required/);
+  assert.equal(board.listSwarms({ env: f.env }).length, 0);
+
+  // 2. bswarm_init with conversation_id & plan awaits writePlan before returning.
+  const created = await call('bswarm_init', {
+    title: 'Bound Swarm',
+    repo_root: f.repo,
+    conversation_id: 'conv-bound-1',
+    plan: { goal: { title: 'Ship safely' } },
+  });
+  const swarmId = created.swarm.swarmId;
+  assert.equal(board.readPlan(swarmId, { env: f.env })?.goal?.title, 'Ship safely');
+
+  // 3. Native worker read resolves bound conversation identity and blocks coordinator join hijack.
+  await call('bswarm_manage', { swarm_id: swarmId, action: 'channel_create', channel: 'secret' });
+  await call('bswarm_add', { swarm_id: swarmId, name: 'nat-1', brief: 'Native worker', capability: 'readonly' });
+  await call('bswarm_add', { swarm_id: swarmId, name: 'ext-1', engine: 'codex', brief: 'External worker', capability: 'readonly', no_spawn: true });
+  await board.joinMember(swarmId, { name: 'nat-1', conversationId: 'conv-nat-1', env: f.env });
+  await call('bswarm_post', { swarm_id: swarmId, channel: 'secret', text: 'secret only' });
+
+  const natRpc = programmatic({ ...f.env, ANTIGRAVITY_CONVERSATION_ID: 'conv-nat-1' });
+  const natMsgs = await toolCaller(natRpc)('bswarm_read', { swarm_id: swarmId });
+  assert.ok(!natMsgs.messages.some(m => m.channel === 'secret'), 'bound native worker must not read unjoined private channels');
+
+  const hijackCoord = (await natRpc('tools/call', { name: 'bswarm_join', arguments: { swarm_id: swarmId, name: 'coordinator', conversation_id: 'conv-nat-1' } })).result;
+  assert.equal(hijackCoord.isError, true);
+  assert.match(hijackCoord.content[0].text, /Recursion guard/);
+
+  const extRpc = programmatic({ ...f.env, BSWARM_WORKER: '1', BSWARM_AGENT: 'ext-1' });
+  const extJoin = (await extRpc('tools/call', { name: 'bswarm_join', arguments: { swarm_id: swarmId, name: 'ext-1', conversation_id: 'conv-ext' } })).result;
+  assert.equal(extJoin.isError, true);
+  assert.match(extJoin.content[0].text, /Recursion guard/);
+
+  // 4. Switch without capability preserves worker's existing readonly capability.
+  const switched = await call('bswarm_manage', { swarm_id: swarmId, action: 'switch', name: 'ext-1', engine: 'antigravity' });
+  assert.equal(switched.capability, 'readonly');
+});

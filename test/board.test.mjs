@@ -9,11 +9,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { writeJsonAtomic, appendJsonl, readJsonSafe, readJsonl, withDirLock } from '../src/l0-foundation/fs-atomic.mjs';
 import { getSwarmDir, getSwarmsRoot, getWorktreesRoot, getConvIndexPath, getDataRoot, getConcurrencyRoot } from '../src/l0-foundation/paths.mjs';
 import { summarizeError } from '../src/l0-foundation/error-summary.mjs';
+import { redactSecrets } from '../src/l0-foundation/redact.mjs';
 import { extractMentions, resolveRecipients, isDone, stripDonePrefix, extractRefs, isMessageVisibleTo, unreadMessagesFor } from '../src/l1-board/channels.mjs';
 import { parsePostTaskSignal, inferPostTaskState, resolveEffectiveTaskState } from '../src/l0-foundation/board-routing.mjs';
 import * as board from '../src/l1-board/board.mjs';
 import { waitForBoardEvent } from '../src/l1-board/waiter.mjs';
-import { isGitRepo, getRepoRoot, getHeadCommit, provisionWorkspace, getWorkspaceDiff, cleanupWorkspace } from '../src/l1-board/worktree.mjs';
+import { isGitRepo, getRepoRoot, getHeadCommit, provisionWorkspace, getWorkspaceDiff, cleanupWorkspace, isWorkspaceCleanForClose } from '../src/l1-board/worktree.mjs';
 import { createWorkerMcpHandler, parseWorkerMcpArgs } from '../src/l3-surfaces/worker-mcp.mjs';
 
 const cli = fileURLToPath(new URL('../bin/bswarm', import.meta.url));
@@ -745,4 +746,58 @@ test('#17 enforces L1 turnId lock, worker-mcp turnId passthrough, metadata taskU
   await board.updateTaskState(id, { name: 'w1', taskState: 'blocked', blockedOn: 'coordinator', note: 'need coord', env });
   const events = board.readTaskEvents(id, { env }).filter(ev => ev.member === 'w1' && ev.reason === 'task_update');
   assert.ok(events.some(ev => ev.from === 'blocked' && ev.to === 'blocked' && ev.blockedOn === 'coordinator' && ev.note === 'need coord'));
+});
+
+test('audit regressions: dead-PID lock recovery, secret redaction, non-quota 429, mentions, safe listing, unborn git & merged cleanup', async t => {
+  const { temp, repo, env } = fixture(t, { git: true });
+
+  // 1. Dead PID lock recovers immediately without waiting 30s staleMs.
+  const lockPath = path.join(temp, 'dead-pid.lock');
+  mkdirSync(lockPath, { recursive: true });
+  writeJsonAtomic(path.join(lockPath, 'owner.json'), { pid: 99999999, createdAt: new Date().toISOString() });
+  const t0 = Date.now();
+  const acquired = await withDirLock(lockPath, () => 'recovered', { staleMs: 30000, timeoutMs: 5000 });
+  assert.equal(acquired, 'recovered');
+  assert.ok(Date.now() - t0 < 2500, 'dead PID lock should recover immediately');
+
+  // 2. Secret redaction catches JSON string secrets and sensitive object keys.
+  assert.doesNotMatch(redactSecrets('{"api_key":"sk-live-secret123456"}'), /sk-live-secret123456/);
+  const redObj = redactSecrets({ apiKey: 'secret-val', nested: { access_token: 'tok-999' }, safe: 'keep-me' });
+  assert.equal(redObj.apiKey, '[REDACTED]');
+  assert.equal(redObj.nested.access_token, '[REDACTED]');
+  assert.equal(redObj.safe, 'keep-me');
+
+  // 3. Bare line numbers like foo.mjs:429 must not trigger quota_exhausted.
+  assert.notEqual(summarizeError('SyntaxError at foo.mjs:429').stopReason, 'quota_exhausted');
+  assert.equal(summarizeError('HTTP 429 Too Many Requests').stopReason, 'quota_exhausted');
+
+  // 4. Case-insensitive mentions and inline triple-backtick spans.
+  assert.deepEqual(extractMentions('Ping @Alice and ```inline``` @Bob').names, ['alice', 'bob']);
+
+  // 5. listSwarms skips unsafe directory names and updateTaskState clears stale taskNote on done.
+  const state = await board.createSwarm({ swarmId: 'audit-board', repoRoot: repo, env });
+  mkdirSync(path.join(getSwarmsRoot(env), 'not safe dir'), { recursive: true });
+  assert.deepEqual(board.listSwarms({ env }).map(s => s.swarmId), [state.swarmId]);
+  await board.addMember(state.swarmId, { name: 'w1', brief: 'Task', env });
+  await board.updateTaskState(state.swarmId, { name: 'w1', taskState: 'blocked', blockedOn: 'coordinator', note: 'stale blocker', env });
+  assert.equal(board.getSwarmState(state.swarmId, { env }).members.w1.taskNote, 'stale blocker');
+  await board.updateTaskState(state.swarmId, { name: 'w1', taskState: 'done', env });
+  assert.equal(board.getSwarmState(state.swarmId, { env }).members.w1.taskNote, null);
+
+  // 6. Unborn git init repo supports inherit workspace (baseCommit: null).
+  const unborn = path.join(temp, 'unborn-repo');
+  mkdirSync(unborn);
+  gitRun(unborn, ['init', '--initial-branch=main']);
+  const unbornWs = provisionWorkspace({ mode: 'inherit', repoRoot: unborn, swarmId: 'unborn-s', memberName: 'w1', env });
+  assert.equal(unbornWs.baseCommit, null);
+
+  // 7. isWorkspaceCleanForClose distinguishes unmerged vs merged worker branch commits.
+  const wt = provisionWorkspace({ mode: 'share', repoRoot: repo, swarmId: 'merge-s', memberName: 'w1', env });
+  writeFileSync(path.join(wt.workspace, 'merged.txt'), 'done\n');
+  gitRun(wt.workspace, ['add', '.']);
+  gitRun(wt.workspace, ['commit', '-m', 'worker work']);
+  assert.equal(isWorkspaceCleanForClose(wt.workspace, { repoRoot: repo, baseCommit: wt.baseCommit }), false);
+  gitRun(repo, ['merge', '--ff-only', wt.branch]);
+  assert.equal(isWorkspaceCleanForClose(wt.workspace, { repoRoot: repo, baseCommit: wt.baseCommit }), true);
+  cleanupWorkspace({ ...wt, repoRoot: repo, env });
 });

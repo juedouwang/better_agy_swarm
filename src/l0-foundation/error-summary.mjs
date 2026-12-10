@@ -13,7 +13,7 @@ export const STOP_REASONS = Object.freeze([
   'error',
 ]);
 
-const QUOTA_RE = /\b(?:402|429)\b|quota|rate[ _-]?limit|resource_exhausted|too many requests|insufficient_quota|insufficient[ _-]?balance|subscription.{0,40}ended/i;
+const QUOTA_RE = /(?:(?:http|status(?:code)?|api\s+error|error)\s*[:=]?\s*(?:402|429)\b|\(\s*(?:402|429)\s*\))|quota|rate[ _-]?limit|resource_exhausted|too many requests|insufficient_quota|insufficient[ _-]?balance|subscription.{0,40}ended/i;
 const PERMISSION_RE = /permission[ _-]?denied|approval required|not allowed|permission_denials/i;
 const TIMEOUT_RE = /timed?\s*out|\bETIMEDOUT\b/i;
 const HTTP_RE = /\bHTTP\s+[45]\d\d\b|APIError|statusCode["']?\s*[:=]\s*[45]\d\d/i;

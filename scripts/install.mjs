@@ -74,6 +74,14 @@ function readConfig() {
   return { config, exists: original !== undefined };
 }
 
+function isSidecarEntryEnabled(cfg, key) {
+  const entry = cfg.sidecars?.[key];
+  if (!object(entry)) return false;
+  if (entry.enabled === true) return true;
+  if (entry.enabled === false) return false;
+  return typeof entry.projectId === 'string' && entry.projectId.length > 0 && cfg.plugins?.[pluginName]?.enabled !== false;
+}
+
 function updateWake(enabled) {
   return withDirLock(`${configPath}.bswarm.lock`, () => {
     const { config, exists } = readConfig();
@@ -81,7 +89,8 @@ function updateWake(enabled) {
       if (config.sidecars?.[sidecarKey]?.enabled === true && !config.sidecars?.[legacyWakeKey]) return;
       config.sidecars ??= {};
       delete config.sidecars[legacyWakeKey];
-      config.sidecars[sidecarKey] = { enabled: true };
+      const existing = object(config.sidecars[sidecarKey]) ? config.sidecars[sidecarKey] : {};
+      config.sidecars[sidecarKey] = { ...existing, enabled: true };
     } else {
       const hadKey = config.sidecars && (Object.hasOwn(config.sidecars, sidecarKey) || Object.hasOwn(config.sidecars, legacyWakeKey));
       if (!hadKey) return;
@@ -130,13 +139,13 @@ function status(pluginPath, repoRoot) {
   const installed = Boolean(mode) && hasManifest(pluginPath);
   const boardUiBytes = installed ? boardBytes(pluginPath) : 0;
   const cfg = readConfig().config;
-  const sidecarEnabled = cfg.sidecars?.[sidecarKey]?.enabled === true;
+  const sidecarEnabled = isSidecarEntryEnabled(cfg, sidecarKey);
   return {
     installed, mode, pluginPath, targetPath,
     boardUiReady: boardUiBytes > 0,
     boardUiBytes,
     sidecarEnabled,
-    wakeSidecarEnabled: sidecarEnabled || cfg.sidecars?.[legacyWakeKey]?.enabled === true,
+    wakeSidecarEnabled: sidecarEnabled || isSidecarEntryEnabled(cfg, legacyWakeKey),
     dataDir: getDataRoot(),
     detectedProviders: detectProviders({ repoRoot, env: { ...process.env, HOME: home } }),
   };
@@ -262,7 +271,7 @@ async function main() {
   await withDirLock(`${pluginPath}.install.lock`, async () => {
     if (flags.uninstall) {
       uninstall(pluginPath);
-      if (ifPresent(() => lstatSync(configPath))) await updateWake(false);
+      if (!workspace && ifPresent(() => lstatSync(configPath))) await updateWake(false);
     } else {
       install(pluginPath, copy);
       if (flags['enable-wake']) await updateWake(true);

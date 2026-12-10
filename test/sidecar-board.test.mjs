@@ -814,3 +814,50 @@ test('Sidecar single source of truth reconciles resolvePlan, zero-post delta acc
   assert.match(liveEnd.get('w1').className, /\bwait\b/);
   assert.match(liveEnd.get('w1').title, /等待 @w3/);
 });
+
+test('audit regressions: no-store headers, Sec-Fetch-Site rejection, delta overview/ETag stability, disabled provider workerDetail & cleared error', async t => {
+  const f = fixture(t);
+  const { env, api } = f;
+  const srv = createStandaloneServer({ env });
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => srv.close(resolve)));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+
+  // 1. Static UI assets & root HTML send Cache-Control: no-store and nosniff.
+  for (const p of ['/', '/app.js', '/styles.css', '/logo.svg']) {
+    const res = await fetch(base + p);
+    assert.equal(res.status, 200, p);
+    assert.equal(res.headers.get('cache-control'), 'no-store', p);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff', p);
+  }
+
+  // 2. Standalone Sec-Fetch-Site blocks same-site cross-origin requests.
+  const blocked = await fetch(base + '/api/swarm', { headers: { 'Sec-Fetch-Site': 'same-site' } });
+  assert.equal(blocked.status, 403);
+
+  // 3. Delta snapshot keeps overview milestones & stable ETag on unchanged polls.
+  const swarmId = 'audit-sidecar';
+  await board.createSwarm({ swarmId, title: 'Sidecar Audit', repoRoot: f.repo, conversationId: 'conv-audit-sc', env });
+  await api.addWorker({ swarmId, name: 'w1', brief: 'Work', engine: 'codex', no_spawn: '1' });
+  await board.postMessage(swarmId, { sender: 'w1', text: '@coordinator [done] delivered', env });
+  const full = api.getSwarm({ conversationId: 'conv-audit-sc' });
+  assert.ok(full.overview.milestones.length >= 1);
+  assert.equal(api.getSwarm({ conversationId: 'conv-audit-sc', since_seq: full.head, etag: full.etag }).unchanged, true);
+  const delta = api.getSwarm({ conversationId: 'conv-audit-sc', since_seq: full.head });
+  assert.equal(delta.overview.milestones.length, full.overview.milestones.length);
+
+  // 4. Stale summary.json error does not resurrect after switch/retry when member is waiting.
+  const logDir = path.join(env.BSWARM_DATA_DIR, 'swarms', swarmId, 'logs');
+  mkdirSync(logDir, { recursive: true });
+  writeFileSync(path.join(logDir, 'w1.summary.json'), JSON.stringify({ error: 'old failure', steps: [] }));
+  await api.workerAction({ swarmId, action: 'switch', name: 'w1', engine: 'codex', resetSession: true });
+  const afterSwitch = api.getSwarm({ conversationId: 'conv-audit-sc' }).members.find(m => m.name === 'w1');
+  assert.equal(afterSwitch.errorSummary, null);
+
+  // 5. Disabling the worker provider must not crash getWorkerDetail.
+  const cfgPath = providerConfigPath({ env });
+  mkdirSync(path.dirname(cfgPath), { recursive: true });
+  writeFileSync(cfgPath, JSON.stringify({ providers: { codex: { enabled: false } } }));
+  const detail = await api.getWorkerDetail({ swarmId, name: 'w1', include_diff: '0' });
+  assert.equal(detail.member.name, 'w1');
+});

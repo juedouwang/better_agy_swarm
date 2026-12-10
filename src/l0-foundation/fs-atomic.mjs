@@ -31,9 +31,34 @@ export function writeJsonAtomic(filePath, data, { mode = 0o600 } = {}) {
   }
 }
 
+function rmDirSafe(target) {
+  rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+}
+
 export function appendJsonl(filePath, obj) {
   mkdirSync(path.dirname(filePath), { recursive: true });
-  appendFileSync(filePath, `${JSON.stringify(obj)}\n`, { mode: 0o600 });
+  const line = `${JSON.stringify(obj)}\n`;
+  for (let attempt = 0; ; attempt++) {
+    try { appendFileSync(filePath, line, { mode: 0o600 }); return; }
+    catch (error) {
+      if (!isTransientWinError(error) || attempt >= 8) throw error;
+      sleepSync(5 * (attempt + 1));
+    }
+  }
+}
+
+export function readTextSafe(filePath, fallback = '') {
+  for (let attempt = 0; ; attempt++) {
+    try { return readFileSync(filePath, 'utf8'); }
+    catch (error) {
+      if (error.code === 'ENOENT') return fallback;
+      if (isTransientWinError(error) && attempt < 6) {
+        sleepSync(5 * (attempt + 1));
+        continue;
+      }
+      throw error;
+    }
+  }
 }
 
 export function readJsonSafe(filePath, fallback = null) {
@@ -77,7 +102,7 @@ function canRecover(lockDir, staleMs) {
     if (owner && Number.isInteger(owner.pid) && owner.pid > 0) {
       try { process.kill(owner.pid, 0); return false; }
       catch (error) { if (error.code !== 'ESRCH') return false; }
-      return Date.now() - owner.timestamp >= staleMs;
+      return true;
     }
     return Date.now() - statSync(lockDir).mtimeMs >= staleMs;
   } catch (error) {
@@ -91,11 +116,13 @@ export function clearStaleRecovery(claimDir, maxAgeMs = 5000) {
   try {
     const st = statSync(claimDir);
     if (Date.now() - st.mtimeMs >= maxAgeMs) {
-      rmSync(claimDir, { recursive: true, force: true });
+      rmDirSafe(claimDir);
+      return true;
     }
   } catch (error) {
     if (error.code !== 'ENOENT' && !isTransientWinError(error)) throw error;
   }
+  return false;
 }
 
 export async function withDirLock(lockDir, fn, { timeoutMs = 10000, staleMs = 30000, retryMs = 20 } = {}) {
@@ -106,20 +133,20 @@ export async function withDirLock(lockDir, fn, { timeoutMs = 10000, staleMs = 30
     try {
       mkdirSync(lockDir);
       try { writeJsonAtomic(path.join(lockDir, 'owner.json'), { pid: process.pid, timestamp: Date.now(), token }); }
-      catch (error) { rmSync(lockDir, { recursive: true, force: true }); throw error; }
+      catch (error) { rmDirSafe(lockDir); throw error; }
       break;
     } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      if (canRecover(lockDir, staleMs)) {
+      if (error.code !== 'EEXIST' && !isTransientWinError(error)) throw error;
+      if (error.code === 'EEXIST' && canRecover(lockDir, staleMs)) {
         // An exclusive recovery claim prevents competing reclaimers deleting a new lock.
         const claim = `${lockDir}.recovery`;
         try {
           mkdirSync(claim);
-          try { if (canRecover(lockDir, staleMs)) rmSync(lockDir, { recursive: true, force: true }); }
-          finally { rmSync(claim, { recursive: true, force: true }); }
+          try { if (canRecover(lockDir, staleMs)) rmDirSafe(lockDir); }
+          finally { rmDirSafe(claim); }
         } catch (claimError) {
-          if (claimError.code !== 'EEXIST') throw claimError;
-          clearStaleRecovery(claim);
+          if (claimError.code !== 'EEXIST' && !isTransientWinError(claimError)) throw claimError;
+          if (claimError.code === 'EEXIST') clearStaleRecovery(claim);
         }
       }
       if (Date.now() - start >= timeoutMs) throw new Error(`Timed out acquiring lock: ${lockDir}`);
@@ -128,6 +155,6 @@ export async function withDirLock(lockDir, fn, { timeoutMs = 10000, staleMs = 30
   }
   try { return await fn(); }
   finally {
-    if (readJsonSafe(path.join(lockDir, 'owner.json'))?.token === token) rmSync(lockDir, { recursive: true, force: true });
+    if (readJsonSafe(path.join(lockDir, 'owner.json'))?.token === token) rmDirSafe(lockDir);
   }
 }

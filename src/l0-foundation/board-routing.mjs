@@ -1,4 +1,10 @@
 // Shared pure routing primitives keep every L1 module dependent on L0 only.
+function isFenceOpener(line, marker) {
+  if (!marker) return false;
+  if (marker[1][0] === '`' && line.slice(marker[0].length).includes('`')) return false;
+  return true;
+}
+
 function prose(text) {
   let fence = null;
   let inline = null;
@@ -11,7 +17,7 @@ function prose(text) {
       output.push('');
       continue;
     }
-    if (marker && !inline) { fence = marker[1]; output.push(''); continue; }
+    if (isFenceOpener(line, marker) && !inline) { fence = marker[1]; output.push(''); continue; }
     let result = '';
     let start = 0;
     for (const token of line.matchAll(/`+/g)) {
@@ -27,9 +33,10 @@ function prose(text) {
 export function extractMentions(text) {
   const names = new Set();
   const channels = new Set();
-  for (const match of prose(text).matchAll(/(?:^|[^\w@])@(#[a-z0-9][a-z0-9_-]{0,31}|[a-z0-9][a-z0-9_-]{0,31})(?![\w-])/g)) {
-    if (match[1].startsWith('#')) channels.add(match[1].slice(1));
-    else names.add(match[1]);
+  for (const match of prose(text).matchAll(/(?:^|[^\w@])@(#[a-z0-9][a-z0-9_-]{0,31}|[a-z0-9][a-z0-9_-]{0,31})(?![\w-])/gi)) {
+    const token = match[1].toLowerCase();
+    if (token.startsWith('#')) channels.add(token.slice(1));
+    else names.add(token);
   }
   return { names: [...names], channels: [...channels] };
 }
@@ -110,7 +117,7 @@ function lastUnfencedNonEmptyLine(text) {
           && line.slice(marker[0].length).trim() === '') fence = null;
       continue;
     }
-    if (marker) { fence = marker[1]; continue; }
+    if (isFenceOpener(line, marker)) { fence = marker[1]; continue; }
     if (line.trim()) last = line;
   }
   return last;
@@ -190,6 +197,9 @@ export function resolveRecipients(text, members, channels = {}, sender) {
 }
 export function isMessageVisibleTo(msg, memberName, members, channels = {}) {
   if (msg.sender === memberName || msg.recipients?.includes(memberName)) return true;
+  if (msg.channel && msg.channel !== 'main') {
+    return Boolean(channels[msg.channel]?.members?.includes(memberName));
+  }
   if (msg.channels?.some(name => channels[name]?.members?.includes(memberName))) return true;
   const mentions = extractMentions(msg.text || '');
   return mentions.names.length === 0 && mentions.channels.length === 0;

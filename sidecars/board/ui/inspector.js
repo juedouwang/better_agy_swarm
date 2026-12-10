@@ -175,6 +175,8 @@
     const directTxt = $('bs-direct-text');
     const directHist = $('bs-direct-history');
     const switchForm = $('bs-switch-form');
+    const slotWrap = $('bs-switch-slot-wrap');
+    const slotSel = $('bs-switch-slot');
     const engSel = $('bs-switch-engine');
     const varSel = $('bs-switch-variant');
     const capSel = $('bs-switch-cap');
@@ -203,9 +205,13 @@
     let gen = 0;
     let inFlight = false;
     let dirtySwitch = false;
+    let switching = false;
 
+    const CAP_RANK = { readonly: 0, workspace: 1, full: 2 };
     const providers = () => host.getProviders() || [];
     const providerOf = (id) => providers().find((p) => p.id === id);
+    const divisionFor = (m) => (m?.department ? (getSnap()?.divisions || []).find((d) => d.id === m.department) || null : null);
+    const isDeptLocked = (div) => Boolean(div && ((div.slots?.length > 0) || div.effectiveMode !== 'queen'));
     const currentMember = () => {
       const snapM = getMember(workerName);
       const detM = detail?.member;
@@ -410,10 +416,41 @@
     }
 
     function renderSwitchPreview() {
+      const m = currentMember();
+      const div = divisionFor(m);
+      if (isDeptLocked(div)) {
+        const slots = div.slots || [];
+        const slot = slots.length ? (slots.find((s) => s.id === slotSel?.value) || null) : null;
+        const src = slot || div.resolved || null;
+        const eng = src?.engine || '';
+        if (!eng) { switchPrev.innerHTML = ''; return; }
+        const prov = providerOf(eng);
+        const vid = src.variant || '';
+        const vObj = prov?.variants?.find((v) => v.id === vid);
+        const label = slot?.label
+          ? `${slot.label} · ${slot.modelLabel || slot.variantLabel || slot.model || vid || engineLabel(eng)}`
+          : (src.modelLabel || src.variantLabel || src.model || vid || engineLabel(eng));
+        const same = slots.length
+          ? Boolean(m && slot && m.slotId === slot.id)
+          : Boolean(m && m.engine === eng && (!vid || m.variant === vid));
+        const meta = [
+          slot?.ready === false ? '当前蜂位不可用' : '受部门分工锁定',
+          src.model && `Model: ${src.model}`,
+          src.profile && `Profile: ${src.profile}`,
+          src.reasoningEffort && `Effort: ${src.reasoningEffort}`,
+          div.recommendedCapability && `上限: ${CAP_LABEL[div.recommendedCapability] || div.recommendedCapability}`,
+        ].filter(Boolean).join(' · ');
+        const ac = safeHex(vObj?.accent || prov?.visual?.color, '#6ba3f7');
+        switchPrev.innerHTML = `${beeTileHtml('', eng, prov?.visual?.color, 'sm')}
+          <div class="bs-swprev-info">
+            <div class="bs-swprev-top"><span class="bs-vdot" style="background:${ac}"></span><strong class="mono">${esc(label)}</strong>${same ? '<span class="bs-tag">当前</span>' : ''}</div>
+            <small class="bs-muted mono">${esc(meta)}</small>
+          </div>`;
+        return;
+      }
       const eng = engSel.value;
       const vid = varSel.value;
       if (!eng) { switchPrev.innerHTML = ''; return; }
-      const m = currentMember();
       const prov = providerOf(eng);
       const vObj = prov?.variants?.find((v) => v.id === vid);
       const same = Boolean(m && m.engine === eng && (!vid || m.variant === vid));
@@ -434,6 +471,57 @@
     function updateChoices() {
       const m = currentMember();
       if (!m) return;
+      const div = divisionFor(m);
+      const locked = isDeptLocked(div);
+      const maxCapRank = locked && div.recommendedCapability && Object.hasOwn(CAP_RANK, div.recommendedCapability)
+        ? CAP_RANK[div.recommendedCapability]
+        : 2;
+      if (capSel) {
+        for (const opt of capSel.options) {
+          opt.disabled = Boolean(opt.value && Object.hasOwn(CAP_RANK, opt.value) && CAP_RANK[opt.value] > maxCapRank);
+        }
+        if (!dirtySwitch || (capSel.value && Object.hasOwn(CAP_RANK, capSel.value) && CAP_RANK[capSel.value] > maxCapRank)) {
+          capSel.value = '';
+        }
+      }
+      if (locked) {
+        const slots = div.slots || [];
+        if (slotWrap && slotSel) {
+          slotWrap.classList.toggle('hidden', !slots.length);
+          if (slots.length) {
+            const prevSlot = dirtySwitch ? slotSel.value : (m.slotId || '');
+            slotSel.innerHTML = slots.map((s) => {
+              const title = `${s.label || s.id}${s.isDefault ? ' · 默认' : ''}${s.ready === false ? ' (不可用)' : ''}`;
+              return `<option value="${esc(s.id)}"${s.ready === false ? ' disabled' : ''}>${esc(title)}</option>`;
+            }).join('');
+            const preferred = slots.find((s) => s.id === prevSlot && s.ready !== false)
+              || slots.find((s) => s.isDefault && s.ready !== false)
+              || slots.find((s) => s.ready !== false)
+              || slots.find((s) => s.id === prevSlot)
+              || slots[0];
+            slotSel.value = preferred?.id || '';
+          } else {
+            slotSel.innerHTML = '';
+          }
+        }
+        const chosen = slots.length ? (slots.find((s) => s.id === slotSel?.value) || null) : div.resolved;
+        const eng = chosen?.engine || '';
+        const modLbl = chosen?.modelLabel || chosen?.variantLabel || chosen?.model || chosen?.variant || '默认';
+        engSel.innerHTML = `<option value="${esc(eng)}">${esc(eng ? `${engineLabel(eng)} (分工锁定)` : '分工未就绪')}</option>`;
+        engSel.value = eng;
+        engSel.disabled = true;
+        varSel.innerHTML = `<option value="${esc(chosen?.variant || '')}">${esc(modLbl)}</option>`;
+        varSel.value = chosen?.variant || '';
+        varSel.disabled = true;
+        const ready = slots.length ? Boolean(chosen && chosen.ready !== false) : (div.effectiveMode === 'assigned');
+        if (switchBtn) switchBtn.disabled = switching || !ready;
+        renderSwitchPreview();
+        return;
+      }
+
+      slotWrap?.classList.add('hidden');
+      engSel.disabled = false;
+      varSel.disabled = false;
       const list = providers();
       const selEng = dirtySwitch ? engSel.value : (m.engine || 'codex');
       const health = host.getEngineHealth?.() || {};
@@ -461,8 +549,7 @@
         : '<option value="">无已启用品系</option>';
       varSel.value = vs.find((v) => v.id === selVar)?.id || vs[0]?.id || '';
 
-      if (!dirtySwitch && capSel) capSel.value = '';
-      if (switchBtn) switchBtn.disabled = !prov || !prov.enabled || !prov.available || !varSel.value;
+      if (switchBtn) switchBtn.disabled = switching || !prov || !prov.enabled || !prov.available || !varSel.value;
       renderSwitchPreview();
     }
 
@@ -554,6 +641,7 @@
           log_limit: wantDiff ? '0' : '120',
         })));
         if (token !== gen) return;
+        const logsJustLoaded = !wantDiff && !logsLoaded;
         if (wantDiff && logsLoaded && detail) {
           res.logs = detail.logs;
           res.directMessages = detail.directMessages;
@@ -563,7 +651,7 @@
           if (detail?.diff) res.diff = detail.diff;
         }
         const hadLoadErr = !errEl.classList.contains('hidden') && errEl.textContent.includes('加载失败');
-        if (JSON.stringify(detail) !== JSON.stringify(res) || hadLoadErr) {
+        if (logsJustLoaded || JSON.stringify(detail) !== JSON.stringify(res) || hadLoadErr) {
           detail = res;
           render();
         }
@@ -613,11 +701,11 @@
       if (restoreFocus && opener?.isConnected) opener.focus({ preventScroll: true });
     }
 
-    async function doAction(action, payload = {}) {
-      if (!workerName) return;
-      const res = await request('/api/worker/action', 'POST', scoped({ name: workerName, action, ...payload }));
+    async function doAction(action, payload = {}, target = workerName) {
+      if (!target) return;
+      const res = await request('/api/worker/action', 'POST', scoped({ name: target, action, ...payload }));
       await host.forcePoll();
-      await refresh({ force: true });
+      if (workerName === target) await refresh({ force: true });
       return res;
     }
 
@@ -662,6 +750,7 @@
       setTimeout(() => match.classList.remove('bs-diff-flash'), 900);
     });
 
+    slotSel?.addEventListener('change', () => { dirtySwitch = true; updateChoices(); });
     engSel.addEventListener('change', () => { dirtySwitch = true; updateChoices(); });
     varSel.addEventListener('change', () => { dirtySwitch = true; renderSwitchPreview(); });
     capSel?.addEventListener('change', () => { dirtySwitch = true; });
@@ -675,18 +764,19 @@
 
     directForm.addEventListener('submit', async (ev) => {
       ev.preventDefault();
+      const target = workerName;
       const text = directTxt.value.trim();
-      if (!text || !workerName) return;
+      if (!text || !target) return;
       const btn = directForm.querySelector('[type="submit"]');
       if (btn.disabled) return;
       btn.disabled = true;
       try {
-        const res = await request('/api/direct', 'POST', scoped({ name: workerName, text }));
+        const res = await request('/api/direct', 'POST', scoped({ name: target, text }));
         if (!res.queued) throw new Error(`私聊暂不可用：${res.reason || 'Worker 未激活'}`);
-        directTxt.value = '';
-        toast(`已发送私聊追问给 @${workerName}`);
+        if (workerName === target && directTxt.value.trim() === text) directTxt.value = '';
+        toast(`已发送私聊追问给 @${target}`);
         void host.forcePoll?.();
-        await refresh({ force: true });
+        if (workerName === target) await refresh({ force: true });
       } catch (err) {
         toast(err.message);
       } finally {
@@ -696,33 +786,48 @@
 
     switchForm.addEventListener('submit', async (ev) => {
       ev.preventDefault();
-      if (!varSel.value || !workerName) return;
-      if (switchBtn.disabled) return;
-      switchBtn.disabled = true;
+      const target = workerName;
+      const m = currentMember();
+      const div = divisionFor(m);
+      const locked = isDeptLocked(div);
+      if (!target || switching || switchBtn?.disabled) return;
+      if (!locked && !varSel.value) return;
+      switching = true;
+      if (switchBtn) switchBtn.disabled = true;
       try {
-        const payload = {
-          engine: engSel.value,
-          variant: varSel.value,
-          resetSession: resetChk.checked,
-        };
-        if (capSel?.value) payload.capability = capSel.value;
-        await doAction('switch', payload);
-        dirtySwitch = false;
-        resetChk.checked = false;
-        toast(`已切换 @${workerName} 的模型与配置`);
+        const payload = locked
+          ? {
+              ...(slotSel?.value ? { role_slot: slotSel.value } : {}),
+              resetSession: resetChk.checked,
+              ...(capSel?.value ? { capability: capSel.value } : {}),
+            }
+          : {
+              engine: engSel.value,
+              variant: varSel.value,
+              resetSession: resetChk.checked,
+              ...(capSel?.value ? { capability: capSel.value } : {}),
+            };
+        await doAction('switch', payload, target);
+        if (workerName === target) {
+          dirtySwitch = false;
+          resetChk.checked = false;
+        }
+        toast(`已切换 @${target} 的模型与配置`);
       } catch (err) {
         toast(err.message);
       } finally {
-        switchBtn.disabled = false;
+        switching = false;
+        updateChoices();
       }
     });
 
     acceptBtn?.addEventListener('click', async () => {
-      if (acceptBtn.disabled || !workerName) return;
+      const target = workerName;
+      if (acceptBtn.disabled || !target) return;
       acceptBtn.disabled = true;
       try {
-        await doAction('task', { task_state: 'done' });
-        toast(`已验收完成 @${workerName}`);
+        await doAction('task', { task_state: 'done' }, target);
+        toast(`已验收完成 @${target}`);
       } catch (err) {
         toast(err.message);
       } finally {
@@ -731,11 +836,12 @@
     });
 
     retryBtn.addEventListener('click', async () => {
-      if (retryBtn.disabled) return;
+      const target = workerName;
+      if (retryBtn.disabled || !target) return;
       retryBtn.disabled = true;
       try {
-        await doAction('retry');
-        toast(`已重新触发 @${workerName}`);
+        await doAction('retry', {}, target);
+        toast(`已重新触发 @${target}`);
       } catch (err) {
         toast(err.message);
       } finally {
@@ -751,14 +857,17 @@
 
     killBtn.addEventListener('click', async () => {
       const target = workerName;
-      if (!target) return;
+      if (!target || killBtn.disabled) return;
       const ok = await ask(`终止 @${target}？`, '将停止该 Worker 进程并清理其临时 Worktree（已提交的 Board 消息会保留）。', '确认终止');
-      if (!ok || target !== workerName) return;
+      if (!ok || target !== workerName || killBtn.disabled) return;
+      killBtn.disabled = true;
       try {
-        await doAction('kill');
+        await doAction('kill', {}, target);
         toast(`已终止 @${target}`);
       } catch (err) {
         toast(err.message);
+      } finally {
+        killBtn.disabled = false;
       }
     });
 

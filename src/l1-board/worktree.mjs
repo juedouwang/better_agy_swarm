@@ -2,7 +2,7 @@ import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { assertSafeId, isSafeMemberName, getWorktreesRoot, isPathInside } from '../l0-foundation/paths.mjs';
+import { assertSafeId, isSafeMemberName, getWorktreesRoot, isPathInside, canonicalPath } from '../l0-foundation/paths.mjs';
 import { writeJsonAtomic, readJsonSafe } from '../l0-foundation/fs-atomic.mjs';
 
 function gitEnv() {
@@ -95,9 +95,17 @@ function directMarkerPath(workspace) {
 function branchExists(root, branch) {
   const ref = `refs/heads/${branch}`;
   const fast = readGitHeadFast(root);
-  if (!fast) return true;
-  try { statSync(path.join(fast.gitDir, ...ref.split('/'))); return true; } catch {}
-  return Boolean(packedRef(fast.gitDir, ref));
+  if (fast) {
+    const commonDir = commonGitDir(fast.gitDir);
+    for (const base of new Set([fast.gitDir, commonDir])) {
+      try { statSync(path.join(base, ...ref.split('/'))); return true; } catch {}
+      if (packedRef(base, ref)) return true;
+    }
+  }
+  const verify = spawnSync('git', ['--literal-pathspecs', '-C', root, 'show-ref', '--verify', '--quiet', '--', ref], {
+    env: gitEnv(), stdio: 'ignore', windowsHide: true,
+  });
+  return verify.status === 0;
 }
 
 function assertWorkspaceTarget({ root, mode, swarmId, memberName, env }) {
@@ -130,7 +138,7 @@ export function provisionWorkspace({ mode = 'inherit', repoRoot, swarmId, member
   if (!isSafeMemberName(memberName)) throw new Error('Unsafe member name');
   const root = realpathSync(repoRoot);
   const fast = readGitHeadFast(root);
-  const baseCommit = fast?.head || (isGitRepo(root) ? getHeadCommit(root) : null);
+  const baseCommit = fast?.head || null;
   if (mode === 'inherit') return { workspace: root, mode, branch: null, managed: false, baseCommit };
   if (!['share', 'branch'].includes(mode)) throw new Error('Unknown workspace mode');
   exactRepo(root);
@@ -138,9 +146,11 @@ export function provisionWorkspace({ mode = 'inherit', repoRoot, swarmId, member
   const { worktreesRoot, workspace, branch } = assertWorkspaceTarget({ root, mode, swarmId, memberName, env });
   if (mode === 'share' && branchExists(root, branch)) throw new Error('Workspace branch already exists or cannot be checked');
   mkdirSync(workspace);
+  let branchCreated = false;
   try {
     if (mode === 'share') {
       git(root, ['worktree', 'add', '-b', branch, '--', workspace, 'HEAD']);
+      branchCreated = true;
     } else {
       git(root, ['clone', '--no-hardlinks', '--', root, workspace]);
       git(workspace, ['checkout', '-b', branch]);
@@ -151,7 +161,7 @@ export function provisionWorkspace({ mode = 'inherit', repoRoot, swarmId, member
   } catch (error) {
     if (mode === 'share' && isPathInside(worktreesRoot, workspace)) {
       try { git(root, ['worktree', 'remove', '--force', '--', workspace]); } catch {}
-      try { git(root, ['branch', '-D', '--', branch]); } catch {}
+      if (branchCreated) { try { git(root, ['branch', '-D', '--', branch]); } catch {} }
       try { rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }); } catch {}
     } else if (isPathInside(worktreesRoot, workspace)) rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
     throw error;
@@ -163,7 +173,7 @@ export async function provisionWorkspaceAsync({ mode = 'inherit', repoRoot, swar
   if (!isSafeMemberName(memberName)) throw new Error('Unsafe member name');
   const root = realpathSync(repoRoot);
   const fast = readGitHeadFast(root);
-  const baseCommit = fast?.head || (isGitRepo(root) ? getHeadCommit(root) : null);
+  const baseCommit = fast?.head || null;
   if (mode === 'inherit') return { workspace: root, mode, branch: null, managed: false, baseCommit };
   if (!['share', 'branch'].includes(mode)) throw new Error('Unknown workspace mode');
   exactRepo(root);
@@ -171,11 +181,13 @@ export async function provisionWorkspaceAsync({ mode = 'inherit', repoRoot, swar
   const { worktreesRoot, workspace, branch } = assertWorkspaceTarget({ root, mode, swarmId, memberName, env });
   if (mode === 'share' && branchExists(root, branch)) throw new Error('Workspace branch already exists or cannot be checked');
   mkdirSync(workspace);
+  let branchCreated = false;
   try {
     if (mode === 'share') {
       await execFileAsync('git', ['--literal-pathspecs', '-C', root, 'worktree', 'add', '-b', branch, '--', workspace, 'HEAD'], {
         env: gitEnv(), windowsHide: true, maxBuffer: 64 * 1024 * 1024,
       });
+      branchCreated = true;
     } else {
       await execFileAsync('git', ['--literal-pathspecs', '-C', root, 'clone', '--no-hardlinks', '--', root, workspace], {
         env: gitEnv(), windowsHide: true, maxBuffer: 64 * 1024 * 1024,
@@ -190,7 +202,7 @@ export async function provisionWorkspaceAsync({ mode = 'inherit', repoRoot, swar
   } catch (error) {
     if (mode === 'share' && isPathInside(worktreesRoot, workspace)) {
       await execFileAsync('git', ['--literal-pathspecs', '-C', root, 'worktree', 'remove', '--force', '--', workspace], { env: gitEnv(), windowsHide: true }).catch(() => {});
-      await execFileAsync('git', ['--literal-pathspecs', '-C', root, 'branch', '-D', '--', branch], { env: gitEnv(), windowsHide: true }).catch(() => {});
+      if (branchCreated) await execFileAsync('git', ['--literal-pathspecs', '-C', root, 'branch', '-D', '--', branch], { env: gitEnv(), windowsHide: true }).catch(() => {});
       try { rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }); } catch {}
     } else if (isPathInside(worktreesRoot, workspace)) rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
     throw error;
@@ -243,11 +255,36 @@ export function getWorkspaceDiff(workspace, { baseRef = 'HEAD', maxChars = 20000
   const changedFiles = [...new Set([...git(root, ['diff', '--name-only', '-z', base, '--']).split('\0').filter(Boolean), ...untracked])];
   return { statusShort, diffStat, diff: diff.slice(0, maxChars), truncated: diff.length > maxChars, changedFiles };
 }
+export function isWorkspaceCleanForClose(workspace, { repoRoot, baseCommit } = {}) {
+  if (getWorkspaceChangeCount(workspace, { baseRef: 'HEAD' }) !== 0) return false;
+  const fast = readGitHeadFast(workspace);
+  const wsHead = fast?.head || getHeadCommit(exactRepo(workspace));
+  if (!baseCommit || wsHead === baseCommit) return true;
+  if (!repoRoot) return false;
+  const check = spawnSync('git', ['--literal-pathspecs', '-C', exactRepo(repoRoot), 'merge-base', '--is-ancestor', wsHead, 'HEAD'], {
+    env: gitEnv(), stdio: 'ignore', windowsHide: true,
+  });
+  return check.status === 0;
+}
+
+function pruneEmptyParentDir(worktreesRoot, targetPath) {
+  const parentDir = path.dirname(targetPath);
+  if (isPathInside(worktreesRoot, parentDir)) {
+    try {
+      if (readdirSync(parentDir).length === 0) rmSync(parentDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    } catch {}
+  }
+}
+
 export function cleanupWorkspace({ workspace, mode, repoRoot, branch, managed, env = process.env }) {
   if (!managed) return false;
   if (!['share', 'branch'].includes(mode)) throw new Error('Invalid managed workspace mode');
-  if (!isPathInside(getWorktreesRoot(env), workspace)) throw new Error('Refusing cleanup outside worktrees root');
-  if (!existsSync(workspace)) return false;
+  const worktreesRoot = getWorktreesRoot(env);
+  if (!isPathInside(worktreesRoot, workspace)) throw new Error('Refusing cleanup outside worktrees root');
+  if (!existsSync(workspace)) {
+    pruneEmptyParentDir(worktreesRoot, workspace);
+    return false;
+  }
   const root = exactRepo(workspace);
   const origin = exactRepo(repoRoot);
   if (normPath(root) === normPath(origin) || isPathInside(root, origin)) throw new Error('Refusing cleanup of source repository');
@@ -258,19 +295,20 @@ export function cleanupWorkspace({ workspace, mode, repoRoot, branch, managed, e
     const registered = git(origin, ['worktree', 'list', '--porcelain', '-z'])
       .split('\0')
       .filter(entry => entry.startsWith('worktree '))
-      .some(entry => normPath(entry.slice('worktree '.length)) === normPath(root));
+      .some(entry => {
+        const rawEntry = entry.slice('worktree '.length);
+        try { return normPath(canonicalPath(rawEntry)) === normPath(root); }
+        catch { return normPath(rawEntry) === normPath(root); }
+      });
     if (!registered) throw new Error('Worktree does not belong to repository');
     git(origin, ['worktree', 'remove', '--force', '--', root]);
-    git(origin, ['branch', '-D', '--', branch]);
+    if (branchExists(origin, branch)) {
+      try { git(origin, ['branch', '-D', '--', branch]); } catch {}
+    }
   } else {
     if (normPath(realpathSync(git(root, ['remote', 'get-url', 'origin']))) !== normPath(origin)) throw new Error('Clone origin does not match repository');
     rmSync(root, { recursive: true, maxRetries: 5, retryDelay: 20 });
   }
-  const parentDir = path.dirname(root);
-  if (isPathInside(getWorktreesRoot(env), parentDir)) {
-    try {
-      if (readdirSync(parentDir).length === 0) rmSync(parentDir, { recursive: true, force: true });
-    } catch {}
-  }
+  pruneEmptyParentDir(worktreesRoot, root);
   return true;
 }

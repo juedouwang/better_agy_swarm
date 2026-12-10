@@ -27,7 +27,7 @@ export function buildTurnCommand({
   const args = ['-p'];
   if (sessionId) args.push('--resume', sessionId);
   args.push('--output-format', 'stream-json', '--verbose');
-  if (model) args.push('--model', model);
+  if (model && !hasFlag(extraArgs, '--model')) args.push('--model', model);
   if (reasoningEffort && CLAUDE_EFFORTS.has(reasoningEffort) && !hasFlag(extraArgs, '--effort')) {
     args.push('--effort', reasoningEffort);
   }
@@ -66,7 +66,7 @@ export function parseStreamLine(line, state) {
     for (const block of blocks) {
       if (!block || typeof block !== 'object') continue;
       recordStep(state, block);
-      if (block.type === 'text' && typeof block.text === 'string') state.finalText = block.text;
+      if (event.type === 'assistant' && block.type === 'text' && typeof block.text === 'string' && block.text.trim()) state.finalText = block.text;
       if (event.type === 'user' && block.type === 'tool_result') {
         const text = textContent(block.content);
         if (block.is_error && /approval|permission|denied|not allowed/i.test(text)) {
@@ -80,10 +80,16 @@ export function parseStreamLine(line, state) {
   }
   if (event.type === 'result') {
     const hasDenials = Array.isArray(event.permission_denials) && event.permission_denials.length > 0;
-    if (event.is_error !== true && !hasDenials) state.error = null;
+    if (event.is_error !== true && !hasDenials) {
+      state.error = null;
+      if (!state.abortedLoop) state.permissionDenied = false;
+    }
     if (typeof event.result === 'string' && event.result) state.finalText = event.result;
     if (event.usage && typeof event.usage === 'object') state.usage = event.usage;
-    if (event.is_error) recordError(state, event.result || event.errors || event.subtype || 'Claude turn failed');
+    if (event.is_error) {
+      const errList = Array.isArray(event.errors) && event.errors.length ? event.errors : null;
+      recordError(state, event.result || errList || event.subtype || 'Claude turn failed');
+    }
     if (hasDenials) {
       state.permissionDenied = true;
       state.permissionDenials = [...(state.permissionDenials || []), ...event.permission_denials];

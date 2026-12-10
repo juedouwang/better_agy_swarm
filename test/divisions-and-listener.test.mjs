@@ -17,7 +17,7 @@ import {
   readListenerChat, stopWorkerProcess, stopTranslatorProcess, parseListenerChatEntries,
 } from '../src/l2-providers/runner.mjs';
 import { createMcpHandler } from '../src/l3-surfaces/mcp-server.mjs';
-import { createBoardApiHandler, createWakeWatcher } from '../sidecars/board/main.mjs';
+import { createBoardApiHandler, createWakeWatcher, createStandaloneServer } from '../sidecars/board/main.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
@@ -761,4 +761,54 @@ test('locked division guardrails block escalation on add and switch across polic
   const okBld = await f.api.addWorker({ swarmId, name: 'ok-sidecar-bld', department: 'builder', workspace: 'inherit', brief: 'Build API', no_spawn: true });
   assert.equal(okBld.member.capability, 'workspace');
   await assert.rejects(() => f.api.workerAction({ swarmId, action: 'switch', name: 'ok-sidecar-bld', capability: 'full' }), /guardrail/);
+});
+
+test('audit regressions: POST /api/divisions accepts keywords array, empty slotId remove guard, model-only engine preserve, null effort & listener JSON extraction', async t => {
+  const f = makeFixture(t);
+  const srv = createStandaloneServer({ env: f.env });
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => srv.close(resolve)));
+  const port = srv.address().port;
+
+  // 1. HTTP POST /api/divisions with keywords array must succeed (arrayFields validator fix).
+  const res = await fetch(`http://127.0.0.1:${port}/api/divisions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      department: 'builder',
+      slotId: 'backend',
+      slotLabel: '后端施工',
+      keywords: ['api', 'backend'],
+      engine: 'codex',
+      variant: 'codex-default',
+    }),
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  const slot = body.divisions.find(d => d.id === 'builder').slots.find(s => s.id === 'backend');
+  assert.deepEqual(slot.keywords, ['api', 'backend']);
+
+  // 2. Empty slotId removal must reject without wiping the department.
+  await assert.rejects(() => removeDivisionSlot('builder', '', { repoRoot: f.repo, env: f.env }), /Invalid division slot/);
+  assert.equal(divisionSummary({ repoRoot: f.repo, env: f.env }).find(d => d.id === 'builder').slots.length, 1);
+
+  // 3. Updating model/reasoningEffort without engine preserves existing slot engine.
+  await saveDivisionAssignment('builder', { slotId: 'backend', model: 'gpt-6.2-sol', reasoningEffort: 'xhigh' }, { repoRoot: f.repo, env: f.env });
+  const updatedSlot = divisionSummary({ repoRoot: f.repo, env: f.env }).find(d => d.id === 'builder').slots.find(s => s.id === 'backend');
+  assert.equal(updatedSlot.engine, 'codex');
+  assert.equal(updatedSlot.model, 'gpt-6.2-sol');
+  assert.equal(updatedSlot.reasoningEffort, 'xhigh');
+
+  // 4. Null/empty reasoningEffort must not falsely conflict with slot reasoningEffort.
+  const picked = selectDivisionSlot(
+    { id: 'builder', slots: [{ id: 'backend', label: 'API', keywords: ['api'], engine: 'codex', model: 'gpt-6.2-sol', reasoningEffort: 'xhigh', ready: true, isDefault: true }] },
+    { roleSlot: 'backend', reasoningEffort: null },
+  );
+  assert.equal(picked.id, 'backend');
+
+  // 5. parseListenerChatEntries extracts JSON array even when prose contains brackets like [done].
+  const parsed = parseListenerChatEntries('Here is the [done] digest:\n[{"seq":1,"text":"后端搞定了","to":"coordinator","mood":"done"}]', [{ seq: 1 }]);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].seq, 1);
+  assert.equal(parsed[0].text, '后端搞定了');
 });

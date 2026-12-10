@@ -184,6 +184,10 @@
 
         <form id="bs-switch-form" class="bs-ctrl-card">
           <h3>切换模型</h3>
+          <div class="bs-field hidden" id="bs-switch-slot-wrap">
+            <label for="bs-switch-slot">专长蜂位</label>
+            <div class="bs-select"><select id="bs-switch-slot"></select></div>
+          </div>
           <div class="bs-field">
             <label for="bs-switch-engine">引擎</label>
             <div class="bs-select"><select id="bs-switch-engine"></select></div>
@@ -208,7 +212,7 @@
             <span class="switch-track" aria-hidden="true"></span>
             <span>切换时重置会话</span>
           </label>
-          <div id="bs-switch-preview"></div>
+          <div id="bs-switch-preview" class="bs-swprev"></div>
           <div class="bs-btn-row"><button type="submit" class="bs-primary-btn">应用切换</button></div>
         </form>
 

@@ -263,3 +263,34 @@ test('in-place copy sync updates files, prunes obsolete entries, and upgrades lo
     assert.equal(report.boardUiReady, true);
   }
 });
+
+test('audit regressions: Antigravity projectId sidecar schema detection, --enable-wake preserves fields, --uninstall --workspace keeps global config', async t => {
+  const { workspace, config, run, status } = fixture(t);
+  const readConfig = () => JSON.parse(readFileSync(config, 'utf8'));
+  mkdirSync(path.dirname(config), { recursive: true });
+  writeFileSync(config, JSON.stringify({
+    sidecars: {
+      [wakeKey]: { projectId: 'proj-live-1', resolvedPermissions: { fs: true }, schemaVersion: 1 },
+    },
+  }, null, 2));
+
+  // Antigravity's real schema (projectId without explicit enabled:true) counts as enabled.
+  const preStatus = await status();
+  assert.equal(preStatus.sidecarEnabled, true);
+  assert.equal(preStatus.wakeSidecarEnabled, true);
+
+  // --enable-wake must merge instead of clobbering projectId / resolvedPermissions / schemaVersion.
+  await run(['--copy', '--enable-wake']);
+  const afterWake = readConfig();
+  assert.equal(afterWake.sidecars[wakeKey].enabled, true);
+  assert.equal(afterWake.sidecars[wakeKey].projectId, 'proj-live-1');
+  assert.deepEqual(afterWake.sidecars[wakeKey].resolvedPermissions, { fs: true });
+  assert.equal(afterWake.sidecars[wakeKey].schemaVersion, 1);
+
+  // Workspace uninstall must leave global config.json sidecar untouched.
+  await run(['--copy', '--workspace', workspace]);
+  await run(['--uninstall', '--workspace', workspace]);
+  const afterWsUninstall = readConfig();
+  assert.equal(afterWsUninstall.sidecars[wakeKey].projectId, 'proj-live-1');
+  assert.equal(afterWsUninstall.sidecars[wakeKey].enabled, true);
+});

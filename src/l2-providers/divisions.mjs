@@ -7,6 +7,7 @@ import { providerSummary, resolveEngineAndVariant } from './registry.mjs';
 const VALID_DEPARTMENTS = new Set(DEPARTMENTS);
 const BUSINESS_DEPARTMENTS = ['idea', 'builder', 'inspector'];
 const CAPABILITY_RANK = Object.freeze({ readonly: 0, workspace: 1, full: 2 });
+const VALID_WORKSPACES = new Set(['inherit', 'share', 'branch']);
 
 export const SLOT_PRESETS = Object.freeze({
   idea: [
@@ -29,18 +30,30 @@ export const SLOT_PRESETS = Object.freeze({
 function normalizeDivision(spec) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return null;
   const legacy = !Array.isArray(spec.slots);
-  const slots = (legacy ? [spec] : spec.slots).map(slot => {
+  const seen = new Set();
+  const slots = [];
+  for (const slot of (legacy ? [spec] : spec.slots)) {
     const assignment = normalizeAssignmentSpec(slot);
-    if (!assignment) return null;
-    return {
+    if (!assignment) continue;
+    const id = legacy ? 'default' : (typeof slot.id === 'string' && slot.id.trim() ? slot.id.trim() : 'default');
+    if (seen.has(id)) continue;
+    seen.add(id);
+    slots.push({
       ...assignment,
-      id: legacy ? 'default' : String(slot.id || 'default'),
-      label: legacy ? '默认蜂位' : String(slot.label || slot.id || '默认蜂位'),
+      id,
+      label: legacy ? '默认蜂位' : String((typeof slot.label === 'string' && slot.label.trim()) || id || '默认蜂位'),
       keywords: Array.isArray(slot.keywords) ? slot.keywords.filter(k => typeof k === 'string' && k.trim()).map(k => k.trim()) : [],
       isDefault: legacy || slot.isDefault === true,
-    };
-  }).filter(Boolean);
-  return slots.length ? { slots } : null;
+    });
+  }
+  if (!slots.length) return null;
+  let foundDefault = false;
+  for (const slot of slots) {
+    if (slot.isDefault && !foundDefault) foundDefault = true;
+    else slot.isDefault = false;
+  }
+  if (!foundDefault) slots[0].isDefault = true;
+  return { slots };
 }
 
 export const BUILTIN_TRANSLATOR = Object.freeze({
@@ -143,8 +156,32 @@ function readUserAssignments(options) {
     if (!VALID_DEPARTMENTS.has(dept)) continue;
     const normalized = normalizeDivision(spec);
     if (normalized) out[dept] = normalized;
+    else if (spec && typeof spec === 'object' && !Array.isArray(spec) && Array.isArray(spec.slots) && spec.slots.length === 0) {
+      out[dept] = { slots: [] };
+    }
   }
   return out;
+}
+
+function readLowerLayerAssignments({ repoRoot, env = process.env } = {}) {
+  const userPath = path.resolve(divisionConfigPath({ env }));
+  const files = [
+    repoRoot && path.join(repoRoot, '.agents/bswarm-divisions.json'),
+    env.PLUGIN_DATA && path.join(env.PLUGIN_DATA, 'divisions.json'),
+  ].filter(file => file && path.resolve(file) !== userPath);
+  const assignments = {};
+  for (const file of files) {
+    const raw = readJsonSafe(file, null);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const src = raw.assignments && typeof raw.assignments === 'object' && !Array.isArray(raw.assignments) ? raw.assignments : {};
+    for (const [dept, spec] of Object.entries(src)) {
+      if (!VALID_DEPARTMENTS.has(dept)) continue;
+      const normalized = normalizeDivision(spec);
+      if (normalized) assignments[dept] = normalized;
+      else if (spec && typeof spec === 'object' && Array.isArray(spec.slots)) delete assignments[dept];
+    }
+  }
+  return assignments;
 }
 
 export function readDivisionConfig({ repoRoot, env = process.env } = {}) {
@@ -189,7 +226,9 @@ export function divisionSummary({ repoRoot, env = process.env, providers: suppli
       const provEnabled = Boolean(prov && prov.enabled !== false);
       const provAvailable = Boolean(prov && (prov.native || prov.available));
       const variantExists = !assigned.variant || Boolean(variantObj);
-      const varEnabled = assigned.variant ? Boolean(variantObj && variantObj.enabled !== false) : true;
+      const varEnabled = assigned.variant
+        ? Boolean(variantObj && variantObj.enabled !== false)
+        : Boolean(prov?.variants?.some(v => v.enabled !== false));
       const ready = provEnabled && provAvailable && varEnabled && variantExists;
       const resolvedModel = assigned.model || variantObj?.model || null;
       const resolvedVariant = assigned.variant || (assigned.model ? null : (variantObj?.id || null));
@@ -270,21 +309,34 @@ export async function saveDivisionAssignment(department, assignment, { repoRoot,
   const filePath = divisionConfigPath({ env });
   return withDirLock(`${filePath}.lock`, () => {
     const assignments = readUserAssignments({ env });
-    if (!assignment || (!assignment.engine && !assignment.variant && !assignment.model && !assignment.slotId)) {
-      delete assignments[department];
+    const lowerLayers = readLowerLayerAssignments({ repoRoot, env });
+    const clearDepartment = () => {
+      if (Object.hasOwn(lowerLayers, department)) assignments[department] = { slots: [] };
+      else delete assignments[department];
+    };
+    const isEmptyPlain = assignment && typeof assignment === 'object' && !Array.isArray(assignment) && Object.keys(assignment).length === 0;
+    if (assignment === null || assignment === undefined || isEmptyPlain) {
+      clearDepartment();
     } else {
       if (typeof assignment !== 'object' || Array.isArray(assignment)) throw new Error('Invalid division assignment');
-      const slotId = String(assignment.slotId || 'default').trim();
+      const hasAnyModelInput = Boolean(assignment.engine || assignment.variant || assignment.model);
+      const rawSlotId = typeof assignment.slotId === 'string' ? assignment.slotId.trim() : '';
+      if (assignment.removeSlot) {
+        if (!rawSlotId || /[\0\r\n]/.test(rawSlotId)) throw new Error('Invalid division slot');
+      } else if (!hasAnyModelInput && !rawSlotId) {
+        throw new Error('Invalid division slot');
+      }
+      const slotId = rawSlotId || 'default';
       if (!slotId || /[\0\r\n]/.test(slotId)) throw new Error('Invalid division slot');
-      const slots = assignments[department]?.slots || [];
+      const slots = [...(assignments[department]?.slots || [])];
       const index = slots.findIndex(slot => slot.id === slotId);
       if (assignment.removeSlot) {
         if (index < 0) throw new Error(`Unknown division slot: ${slotId}`);
         slots.splice(index, 1);
         if (slots.length && !slots.some(slot => slot.isDefault)) slots[0].isDefault = true;
       } else {
-        const hasModel = Boolean(assignment.engine || assignment.variant || assignment.model);
-        if (!hasModel && index < 0) throw new Error(`Unknown division slot: ${slotId}`);
+        const hasModel = hasAnyModelInput || assignment.profile !== undefined || assignment.reasoningEffort !== undefined;
+        if (!hasAnyModelInput && index < 0) throw new Error(`Unknown division slot: ${slotId}`);
         const previous = slots[index] || {};
         const preset = SLOT_PRESETS[department]?.find(item => item.id === slotId);
         const label = String(assignment.slotLabel ?? assignment.label ?? previous.label ?? preset?.label ?? (slotId === 'default' ? '默认蜂位' : slotId)).trim();
@@ -293,22 +345,37 @@ export async function saveDivisionAssignment(department, assignment, { repoRoot,
         if (!Array.isArray(keywords) || keywords.some(k => typeof k !== 'string')) throw new Error('Invalid division keywords');
         let modelSpec = previous;
         if (hasModel) {
-          const explicitVariant = Boolean(assignment.variant);
-          const sel = resolveEngineAndVariant({ engine: assignment.engine || undefined, variant: assignment.variant || undefined,
-            model: assignment.model || undefined, profile: assignment.profile || undefined,
-            reasoningEffort: assignment.reasoningEffort || undefined }, { repoRoot, env });
+          const sameEngine = !assignment.engine || assignment.engine === previous.engine;
+          const effEngine = assignment.engine || (assignment.variant ? undefined : previous.engine) || undefined;
+          const effVariant = assignment.variant !== undefined
+            ? (assignment.variant || undefined)
+            : (sameEngine && !assignment.model ? (previous.variant || undefined) : undefined);
+          const effModel = assignment.model !== undefined
+            ? (assignment.model || undefined)
+            : (sameEngine && !assignment.variant ? (previous.model || undefined) : undefined);
+          const effProfile = assignment.profile !== undefined ? (assignment.profile || undefined) : (sameEngine ? (previous.profile || undefined) : undefined);
+          const effEffort = assignment.reasoningEffort !== undefined ? (assignment.reasoningEffort || undefined) : (sameEngine ? (previous.reasoningEffort || undefined) : undefined);
+          const explicitVariant = Boolean(effVariant);
+          const sel = resolveEngineAndVariant({
+            engine: effEngine,
+            variant: effVariant,
+            model: effModel,
+            profile: effProfile,
+            reasoningEffort: effEffort,
+          }, { repoRoot, env });
           modelSpec = { engine: sel.engine, variant: explicitVariant ? sel.variant : null,
-            ...(!explicitVariant || assignment.model ? (sel.model ? { model: sel.model } : {}) : {}),
-            ...(!explicitVariant || assignment.profile ? (sel.profile ? { profile: sel.profile } : {}) : {}),
-            ...(!explicitVariant || assignment.reasoningEffort ? (sel.reasoningEffort ? { reasoningEffort: sel.reasoningEffort } : {}) : {}) };
+            ...(!explicitVariant || effModel ? (sel.model ? { model: sel.model } : {}) : {}),
+            ...(!explicitVariant || effProfile ? (sel.profile ? { profile: sel.profile } : {}) : {}),
+            ...(!explicitVariant || effEffort ? (sel.reasoningEffort ? { reasoningEffort: sel.reasoningEffort } : {}) : {}) };
         }
         const isDefault = assignment.isDefault === undefined ? (previous.isDefault ?? slots.length === 0) : Boolean(assignment.isDefault);
         if (isDefault) slots.forEach(slot => { slot.isDefault = false; });
         const next = { ...modelSpec, id: slotId, label, keywords: [...keywords], isDefault };
         if (index < 0) slots.push(next); else slots[index] = next;
+        if (slots.length && !slots.some(slot => slot.isDefault)) slots[0].isDefault = true;
       }
       if (slots.length) assignments[department] = { slots };
-      else delete assignments[department];
+      else clearDepartment();
     }
     const prevRaw = readJsonSafe(filePath, null);
     const translator = prevRaw?.translator && typeof prevRaw.translator === 'object' && !Array.isArray(prevRaw.translator)
@@ -330,7 +397,9 @@ export async function resetDivisionAssignments({ repoRoot, env = process.env } =
     const translator = prevRaw?.translator && typeof prevRaw.translator === 'object' && !Array.isArray(prevRaw.translator)
       ? { translator: { ...prevRaw.translator } }
       : {};
-    writeJsonAtomic(filePath, { assignments: {}, ...translator }, { mode: 0o600 });
+    const lowerLayers = readLowerLayerAssignments({ repoRoot, env });
+    const assignments = Object.fromEntries(Object.keys(lowerLayers).map(dept => [dept, { slots: [] }]));
+    writeJsonAtomic(filePath, { assignments, ...translator }, { mode: 0o600 });
     return divisionSummary({ repoRoot, env });
   });
 }
@@ -343,11 +412,16 @@ export function selectDivisionSlot(item, request = {}) {
   const slots = item.slots || [];
   const ready = slots.filter(slot => slot.ready);
   const roleSlot = normOpt(request.roleSlot || request.role_slot);
-  const matches = slot => (!normOpt(request.engine) || request.engine === slot.engine)
-    && (!normOpt(request.variant) || request.variant === slot.variant)
-    && (!normOpt(request.model) || request.model === slot.model)
-    && (request.profile === undefined || (normOpt(request.profile) || null) === (slot.profile || null))
-    && (request.reasoningEffort === undefined || (normOpt(request.reasoningEffort) || null) === (slot.reasoningEffort || null));
+  const reqEng = normOpt(request.engine);
+  const reqVar = normOpt(request.variant);
+  const reqModel = normOpt(request.model);
+  const reqProf = normOpt(request.profile);
+  const reqEffort = normOpt(request.reasoningEffort);
+  const matches = slot => (!reqEng || reqEng === slot.engine)
+    && (!reqVar || reqVar === slot.variant)
+    && (!reqModel || reqModel === slot.model)
+    && (!reqProf || reqProf === (slot.profile || null))
+    && (!reqEffort || reqEffort === (slot.reasoningEffort || null));
   if (roleSlot) {
     const slot = slots.find(s => s.id === roleSlot || s.label === roleSlot);
     if (!slot) throw new Error(`Division lock: unknown slot "${roleSlot}" in ${item.id}. Available slots: ${slots.map(s => s.id).join(', ')}`);
@@ -355,7 +429,7 @@ export function selectDivisionSlot(item, request = {}) {
     if (!matches(slot)) throw new Error(`Division lock: requested model conflicts with slot "${roleSlot}" in ${item.id}`);
     return slot;
   }
-  const explicit = ['engine', 'variant', 'model', 'profile', 'reasoningEffort'].some(key => normOpt(request[key]));
+  const explicit = Boolean(reqEng || reqVar || reqModel || reqProf || reqEffort);
   const candidates = explicit ? ready.filter(matches) : ready;
   if (explicit && !candidates.length) throw new Error(`Division lock: requested model conflicts with all slots in ${item.id}`);
   if (candidates.length === 1) return candidates[0];
@@ -363,13 +437,18 @@ export function selectDivisionSlot(item, request = {}) {
   let best = null;
   let bestScore = 0;
   for (const slot of candidates) {
-    const words = new Set([slot.id, slot.label, ...(slot.keywords || [])].map(word => word.toLowerCase()).filter(Boolean));
+    const words = new Set([slot.id, slot.label, ...(slot.keywords || [])]
+      .filter(word => typeof word === 'string' && word.trim())
+      .map(word => word.trim().toLowerCase()));
     const score = [...words].filter(word => {
       if (!/^[a-z0-9_-]+$/i.test(word)) return text.includes(word);
       const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       return new RegExp(`(^|[^a-z0-9])${escaped}($|[^a-z0-9])`, 'i').test(text);
     }).length;
-    if (score > bestScore) { best = slot; bestScore = score; }
+    if (score > bestScore || (score === bestScore && score > 0 && slot.isDefault && !best?.isDefault)) {
+      best = slot;
+      bestScore = score;
+    }
   }
   return best || candidates.find(slot => slot.isDefault) || candidates[0] || null;
 }
@@ -390,10 +469,12 @@ export function enforceDivisionPolicy(request = {}, { repoRoot, env = process.en
   const item = summary.find(d => d.id === department);
   const reqCap = normOpt(request.capability);
   const reqWs = normOpt(request.workspace);
+  if (reqCap && !Object.hasOwn(CAPABILITY_RANK, reqCap)) throw new Error(`Invalid capability: ${reqCap}`);
+  if (reqWs && !VALID_WORKSPACES.has(reqWs)) throw new Error(`Invalid workspace: ${reqWs}`);
   const defaults = { capability: reqCap || item.recommendedCapability, workspace: reqWs || item.recommendedWorkspace };
   if (item.effectiveMode === 'unavailable') throw new Error(`Division lock: department "${item.id}" (${item.name}) is currently unavailable. Ask the user to update or reset it in the 分工 tab.`);
   if (item.effectiveMode === 'assigned') {
-    if (reqCap && Object.hasOwn(CAPABILITY_RANK, reqCap) && CAPABILITY_RANK[reqCap] > CAPABILITY_RANK[item.recommendedCapability]) {
+    if (reqCap && CAPABILITY_RANK[reqCap] > CAPABILITY_RANK[item.recommendedCapability]) {
       throw new Error(`Division lock: capability "${reqCap}" exceeds department "${item.id}" guardrail (${item.recommendedCapability})`);
     }
     if (item.recommendedCapability === 'readonly' && reqWs && reqWs !== item.recommendedWorkspace) {
@@ -415,7 +496,7 @@ export function resolveDepartmentDefaults(department, explicitArgs = {}, { repoR
   const item = summary.find(d => d.id === department);
   if (!item) return {};
   const hasExplicitModelSpec = Boolean(
-    explicitArgs.engine || explicitArgs.variant || explicitArgs.model || explicitArgs.profile,
+    explicitArgs.engine || explicitArgs.variant || explicitArgs.model || explicitArgs.profile || explicitArgs.reasoningEffort,
   );
   const out = {
     capability: explicitArgs.capability || item.recommendedCapability,

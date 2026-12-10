@@ -26,7 +26,7 @@ function parse(args) {
     if (flags.has(key) && separator < 0) options[key] = true;
     else if (values.has(key)) {
       const value = separator < 0 ? args[++index] : arg.slice(separator + 1);
-      if (value === undefined || (key !== 'extra-arg' && value.startsWith('--'))) throw new Error(`Missing value for --${key}`);
+      if (value === undefined || (separator < 0 && key !== 'extra-arg' && value.startsWith('--'))) throw new Error(`Missing value for --${key}`);
       if (key === 'extra-arg') (options[key] ||= []).push(value);
       else options[key] = value;
     } else throw new Error(`Unknown option: --${key}`);
@@ -44,9 +44,23 @@ async function main({ options: o, positional: p }) {
   const envAgent = typeof process.env.BSWARM_AGENT === 'string' ? process.env.BSWARM_AGENT.trim() : '';
   const cliIsWorker = process.env.BSWARM_WORKER === '1' || (Boolean(envAgent) && envAgent !== 'coordinator');
   if (cliIsWorker && ['init', 'title', 'add', 'kill', 'close', 'switch', 'plan', 'task'].includes(command)) throw new Error(`Workers cannot run ${command} or create nested swarms`);
+  if (process.env.BSWARM_WORKER === '1' && command === 'join') throw new Error('External CLI workers cannot run bswarm join');
   if (process.env.BSWARM_WORKER === '1' && command === 'wait') throw new Error('External CLI workers must not call bswarm wait; exit cleanly and the runner will resume your session on the next @mention.');
   if (command === 'providers') return detectProviders({ repoRoot: o.repo || process.cwd(), env: dataEnv });
   const caller = o.as || process.env.BSWARM_AGENT || 'coordinator';
+  const cleanEnvAgent = envAgent && envAgent !== 'coordinator' ? envAgent : '';
+  function resolveEffectiveSender() {
+    if (process.env.BSWARM_WORKER === '1' || cleanEnvAgent) {
+      if (o.as === 'coordinator' || (cleanEnvAgent && o.as && o.as !== cleanEnvAgent)) {
+        throw new Error('Workers cannot spoof coordinator or another sender');
+      }
+      if (!cleanEnvAgent && (!o.as || o.as === 'coordinator')) {
+        throw new Error('Workers must act as their assigned member');
+      }
+      return cleanEnvAgent || o.as;
+    }
+    return caller;
+  }
   if (command === 'init') {
     if (process.env.BSWARM_WORKER === '1') throw new Error('Workers cannot create nested swarms');
     return board.createSwarm({ swarmId: o.swarm, title: o.title || p.join(' '), repoRoot: o.repo || process.cwd(),
@@ -119,24 +133,21 @@ async function main({ options: o, positional: p }) {
       await maybeTriggerTranslator(id, dataEnv).catch(() => {});
       return result;
     }
-    case 'join': return board.joinMember(id, { name: o.name || p[0] || caller, conversationId: o.conversation || process.env.ANTIGRAVITY_CONVERSATION_ID, env: dataEnv });
+    case 'join': {
+      const targetName = o.name || p[0] || resolveEffectiveSender();
+      if (cliIsWorker && (targetName === 'coordinator' || (cleanEnvAgent && targetName !== cleanEnvAgent))) {
+        throw new Error('Workers cannot join as coordinator or another member');
+      }
+      return board.joinMember(id, { name: targetName, conversationId: o.conversation || process.env.ANTIGRAVITY_CONVERSATION_ID, env: dataEnv });
+    }
     case 'post': {
-      const envIsWorker = process.env.BSWARM_WORKER === '1';
-      const cleanEnvAgent = envAgent && envAgent !== 'coordinator' ? envAgent : '';
-      let effectiveSender = caller;
-      if (envIsWorker || cleanEnvAgent) {
-        if (o.as === 'coordinator' || (cleanEnvAgent && o.as && o.as !== cleanEnvAgent)) {
-          throw new Error('Workers cannot spoof coordinator or another sender');
-        }
-        if (!cleanEnvAgent && (!o.as || o.as === 'coordinator')) {
-          throw new Error('Workers must post as their assigned member');
-        }
-        effectiveSender = cleanEnvAgent || o.as;
-        if (o['task-state'] === 'cancelled') throw new Error('Workers cannot cancel tasks');
+      const effectiveSender = resolveEffectiveSender();
+      if ((process.env.BSWARM_WORKER === '1' || cleanEnvAgent) && o['task-state'] === 'cancelled') {
+        throw new Error('Workers cannot cancel tasks');
       } else if (effectiveSender !== 'coordinator' && o['task-state'] === 'cancelled') {
         throw new Error('Only coordinator may cancel tasks');
       }
-      const cleanTurnId = (envIsWorker || cleanEnvAgent) && typeof process.env.BSWARM_TURN_ID === 'string' && process.env.BSWARM_TURN_ID.trim()
+      const cleanTurnId = (process.env.BSWARM_WORKER === '1' || cleanEnvAgent) && typeof process.env.BSWARM_TURN_ID === 'string' && process.env.BSWARM_TURN_ID.trim()
         ? process.env.BSWARM_TURN_ID.trim()
         : undefined;
       const message = await board.postMessage(id, {
@@ -175,7 +186,8 @@ async function main({ options: o, positional: p }) {
       if (!Object.hasOwn(state.members, name) || name === 'coordinator') throw new Error('Unknown worker');
       const member = state.members[name];
       const hasModelSwitch = o.engine !== undefined || o.variant !== undefined || o.model !== undefined
-        || o.profile !== undefined || o['reasoning-effort'] !== undefined || o['role-slot'] !== undefined || o.specialty !== undefined;
+        || o.profile !== undefined || o['reasoning-effort'] !== undefined || o['role-slot'] !== undefined || o.specialty !== undefined || o['extra-arg'] !== undefined;
+      const effectiveCap = o.capability || member.capability;
       const switchPolicy = member.department && (hasModelSwitch || o.capability !== undefined)
         ? enforceDivisionPolicy({
             department: member.department, roleSlot: o['role-slot'], specialty: o.specialty, name: member.name, brief: member.brief,
@@ -184,21 +196,24 @@ async function main({ options: o, positional: p }) {
             model: o.model,
             profile: o.profile,
             reasoningEffort: o['reasoning-effort'],
-            capability: o.capability,
+            capability: effectiveCap,
           }, { repoRoot: state.repoRoot, env: dataEnv })
         : null;
       const patch = {};
       if (hasModelSwitch) {
+        const sameEngine = o.engine === undefined || o.engine === member.engine;
+        const sameVariant = o.variant === undefined || o.variant === member.variant;
         const { visual, ...selection } = resolveEngineAndVariant(
           switchPolicy?.locked
-            ? { ...switchPolicy.enforced, capability: switchPolicy.defaults.capability }
+            ? { ...switchPolicy.enforced, capability: switchPolicy.defaults.capability, extraArgs: o['extra-arg'] ?? member.extraArgs }
             : {
                 engine: o.engine || (o.variant ? undefined : member.engine),
-                variant: o.variant || (o.engine === undefined || o.engine === member.engine ? member.variant : undefined),
-                model: o.model,
-                profile: o.profile,
-                reasoningEffort: o['reasoning-effort'],
-                capability: o.capability,
+                variant: o.variant || (sameEngine ? member.variant : undefined),
+                model: o.model !== undefined ? o.model : (sameEngine && sameVariant ? member.model : undefined),
+                profile: o.profile !== undefined ? o.profile : (sameEngine && sameVariant ? member.profile : undefined),
+                reasoningEffort: o['reasoning-effort'] !== undefined ? o['reasoning-effort'] : (sameEngine && sameVariant ? member.reasoningEffort : undefined),
+                capability: effectiveCap,
+                extraArgs: o['extra-arg'] ?? member.extraArgs,
               },
           { repoRoot: state.repoRoot, env: dataEnv },
         );
@@ -218,7 +233,7 @@ async function main({ options: o, positional: p }) {
         patch.blockedOn = null;
         patch.taskNote = null;
       }
-      return board.updateMember(id, { name, patch: { ...patch, status: 'waiting', activeTurnId: null }, eventReason: 'switch', eventActor: 'coordinator', env: dataEnv });
+      return board.updateMember(id, { name, patch: { ...patch, status: 'waiting', error: null, stopReason: null, errorSummary: null, activeTurnId: null }, eventReason: 'switch', eventActor: 'coordinator', env: dataEnv });
     }
     case 'read': return board.readMessages(id, { sinceSeq: number(o.since, 0), memberName: caller, all: o.all, channel: o.channel, env: dataEnv });
     case 'wait': return waitForBoardEvent({ swarmDir: getSwarmDir(id, dataEnv), agentName: caller, sinceSeq: number(o.since, 0), all: o.all, timeoutMs: number(o.timeout, 30000) });
@@ -233,10 +248,12 @@ async function main({ options: o, positional: p }) {
       return closeSwarmAndCleanup(id, { env: dataEnv });
     }
     case 'channel': {
+      const sub = p[0];
+      if (cliIsWorker && ['create', 'archive'].includes(sub)) throw new Error(`Workers cannot run channel ${sub}`);
       const actions = { create: board.createChannel, join: board.subscribeChannel, leave: board.unsubscribeChannel, archive: board.archiveChannel };
-      const action = actions[p[0]];
+      const action = actions[sub];
       if (!action) throw new Error('Expected channel create/join/leave/archive');
-      return action(id, { name: o.channel || p[1], memberName: caller, env: dataEnv });
+      return action(id, { name: o.channel || p[1], memberName: resolveEffectiveSender(), env: dataEnv });
     }
     case 'diff': {
       const state = board.getSwarmState(id, { env: dataEnv });

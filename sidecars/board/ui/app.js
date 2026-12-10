@@ -59,7 +59,7 @@
   let snap = null, tab = initTab, hiveLinkMode = 'all', feedFilter = 'all', feedLang = 'translated', replay = null;
   let providers = [], offset = 0, polling = null, paging = null, rawVersion = 0;
   let pollTimer = null, fastUntil = Date.now() + 12000;
-  let initialError = '', preparingReplay = false, translatorBusy = false;
+  let initialError = '', preparingReplay = false, replayTicket = 0, translatorBusy = false;
   let hiveFocus = { mode: 'swarm' }, pinCacheKey = '';
   const swarmId = () => snap?.activeSwarmId || snap?.id || snap?.swarm || '';
   const getMember = name => snap?.members.find(member => member.name === name);
@@ -132,7 +132,7 @@
     fastUntil = Math.max(fastUntil, Date.now() + 12000);
   }
   function nextPollDelay() {
-    const trBusy = Boolean(snap?.translator?.enabled && (snap.translator.running || snap.translator.pendingCount > 0));
+    const trBusy = Boolean(snap?.translator?.enabled && (snap.translator.running || (!snap.closed && !snap.translator.error && snap.translator.pendingCount > 0)));
     if (!swarmId() || snap?.closed) return trBusy ? 1200 : 8000;
     if (snap?.members?.some(m => m.status === 'working') || trBusy || Date.now() < fastUntil) return 1200;
     return 3000;
@@ -180,21 +180,23 @@
     return getMember(name) && name !== 'coordinator' ? `<button type="button" class="member-link" data-worker="${esc(name)}">@${esc(name)}</button>` : `<strong>@${esc(name)}</strong>`;
   }
   function formatFeedBody(rawText) {
-    const pres = [], codes = [], links = [];
-    let src = String(rawText || '').replace(/\r\n/g, '\n');
+    const pres = [], codes = [], rawCodes = [], links = [];
+    let src = String(rawText || '').replace(/\x00/g, '').replace(/\r\n/g, '\n');
     src = src.replace(/```[^\n]*\n([\s\S]*?)```/g, (_, body) => {
       const idx = pres.push(`<pre class="msg-pre"><code>${esc(body.replace(/\n$/, ''))}</code></pre>`) - 1;
       return `\x00PRE${idx}\x00`;
     });
     src = src.replace(/`([^`\n]+)`/g, (_, code) => {
       const idx = codes.push(`<code class="msg-code">${esc(code)}</code>`) - 1;
+      rawCodes[idx] = code;
       return `\x00CODE${idx}\x00`;
     });
     src = src.replace(/\[([^\]\n]+)\]\(\s*<?([^)\s>]+)>?\s*\)/g, (_, label, url) => {
-      const safeHref = /^https?:\/\/\S+$/i.test(url) ? esc(url) : '';
+      const rawUrl = url.replace(/\x00CODE(\d+)\x00/g, (__, i) => rawCodes[Number(i)] ?? '');
+      const safeHref = /^https?:\/\/\S+$/i.test(rawUrl) ? esc(rawUrl) : '';
       const rendered = safeHref
         ? `<a class="msg-ext-link" href="${safeHref}" target="_blank" rel="noopener noreferrer" title="${safeHref}">${esc(label)}</a>`
-        : `<span class="msg-ref-link" title="${esc(url)}">${esc(label)}</span>`;
+        : `<span class="msg-ref-link" title="${esc(rawUrl)}">${esc(label)}</span>`;
       const idx = links.push(rendered) - 1;
       return `\x00LINK${idx}\x00`;
     });
@@ -204,9 +206,11 @@
       return meta ? `<span class="bs-tag ${meta[1]}">${meta[0]}</span>` : _;
     });
     safe = safe.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-    safe = safe.replace(/(^|[\s(（，、：；。"'`])@([a-zA-Z0-9_-]{2,32})/g, (full, pre, name) => {
-      if (getMember(name) && name !== 'coordinator') return `${pre}<button type="button" class="mention-pill" data-worker="${esc(name)}">@${esc(name)}</button>`;
-      if (name === 'coordinator' || getMember(name)) return `${pre}<span class="mention-pill">@${esc(name)}</span>`;
+    safe = safe.replace(/(^|[\s(（，、：；。>]|&quot;|&#39;)@([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})/g, (full, pre, name) => {
+      const found = getMember(name) || getMember(name.toLowerCase());
+      const canon = found?.name || (name.toLowerCase() === 'coordinator' ? 'coordinator' : '');
+      if (found && canon !== 'coordinator') return `${pre}<button type="button" class="mention-pill" data-worker="${esc(canon)}">@${esc(canon)}</button>`;
+      if (canon) return `${pre}<span class="mention-pill">@${esc(canon)}</span>`;
       return full;
     });
     safe = safe.replace(/(^|[\s(（])#(\d{1,5})\b/g, '$1<button type="button" class="seq-pill" data-jump="$2">#$2</button>');
@@ -308,7 +312,7 @@
     const allMsgs = snap.messages || [];
     const trState = snap.translator || { enabled: false, running: false, pendingCount: 0, translatedCount: 0, error: null };
     const trEnabled = Boolean(trState.enabled);
-    const trRunning = Boolean(trEnabled && (trState.running || (trState.pendingCount > 0 && !trState.error)));
+    const trRunning = Boolean(trEnabled && (trState.running || (!snap.closed && trState.pendingCount > 0 && !trState.error)));
     const filterBar = $('feed-filter-bar');
     const filterSegs = $('feed-filter-segs');
     if (filterBar) {
@@ -375,7 +379,7 @@
       const langCtrl = trEnabled
         ? (hasTr
           ? `<button type="button" class="msg-lang-btn" data-toggle-orig="${seq}">${showTr ? '看原文' : (feedLang === 'translated' ? '返回译文' : '看译文')}</button>`
-          : (!m.control ? (trState.error ? `<span class="bs-tag warn" title="${esc(trState.error)}">译文待重试</span>` : '<span class="msg-translating">翻译中…</span>') : ''))
+          : (!m.control ? (trState.error ? `<span class="bs-tag warn" title="${esc(trState.error)}">译文待重试</span>` : (trRunning ? '<span class="msg-translating">翻译中…</span>' : '')) : ''))
         : '';
       const lineCount = rawBody.split(/\r?\n/).length;
       const isLong = rawBody.length > 320 || lineCount > 6;
@@ -531,7 +535,6 @@
   function chooseTab(next) {
     tab = next === 'agents' ? 'divisions' : next;
     render();
-    if (tab === 'divisions') divisions.open();
   }
   function merge(messages, extra) {
     const bySeq = new Map(messages.map(m => [m.seq, m]));
@@ -543,8 +546,8 @@
     const cursor = !full && snap ? { etag: snap.etag, since_seq: snap.head, known: snap.totalMessages, rosterKey: snap.rosterKey } : {};
     let next = await request(query('/api/swarm', { ...base, ...cursor }));
     if (!next.unchanged) {
-      if (next.delta && next.activeSwarmId !== swarmId()) next = await request(query('/api/swarm', base));
-      const same = next.activeSwarmId === swarmId();
+      if (next.delta && (next.activeSwarmId || '') !== swarmId()) next = await request(query('/api/swarm', base));
+      const same = (next.activeSwarmId || '') === swarmId();
       if (!same) {
         inspector.close({ restoreFocus: false });
         $('add-dialog').close();
@@ -553,6 +556,8 @@
         expandedMsgs.clear();
         origToggleSeqs.clear();
         feedFilter = 'all';
+        ++replayTicket;
+        preparingReplay = false;
         replay = null;
         hiveFocus = { mode: 'swarm' };
         pinCacheKey = '';
@@ -702,7 +707,6 @@
   $('hive-links-all').onclick = () => { hiveLinkMode = 'all'; renderGraph(); };
   $('hive-links-peer').onclick = () => { hiveLinkMode = 'peer'; renderGraph(); };
   if ($('hive-links-issues')) $('hive-links-issues').onclick = () => { hiveLinkMode = 'issues'; renderGraph(); };
-  let replayTicket = 0;
   function scrubToSeq(seq) {
     return run(async () => {
       const target = Math.max(0, Math.min(Number(snap?.head) || 0, Number(seq) || 0));
@@ -789,6 +793,7 @@
     fields.variant.disabled = false;
     if (!deptVal && list.some(item => item.slots?.length || item.effectiveMode !== 'queen')) {
       fields.engine.disabled = true;
+      fields.variant.replaceChildren(new Option('请先选择部门', ''));
       fields.variant.disabled = true;
       submit.disabled = true;
       note.textContent = '🔒 已配置部门分工，请先选择部门。';
@@ -844,7 +849,17 @@
         $('add-dialog').close(); toast(`已添加 @${payload.name}`);
         bumpFastPoll();
         await poll(true);
-      } finally { submit.disabled = false; }
+      } catch (err) {
+        if ($('add-dialog').open) $('add-note').textContent = `⚠ ${err.message}`;
+        else throw err;
+      } finally {
+        submit.disabled = false;
+        if ($('add-dialog').open) {
+          const prevErr = $('add-note').textContent;
+          syncAddDepartmentLock({ refreshSlots: false });
+          if (prevErr.startsWith('⚠ ') && !submit.disabled) $('add-note').textContent = prevErr;
+        }
+      }
     });
   };
   void poll();

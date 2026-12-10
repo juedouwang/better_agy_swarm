@@ -11,7 +11,8 @@ function hasCapabilityOverride(args) {
     || arg === '-a'
     || arg === '--ask-for-approval'
     || arg.startsWith('--ask-for-approval=')
-    || /^sandbox_mode\s*=/.test(arg));
+    || /^sandbox_mode\s*=/.test(arg)
+    || /^approval_policy\s*=/.test(arg));
 }
 
 export function buildTurnCommand({
@@ -57,7 +58,7 @@ export function parseStreamLine(line, state) {
   if (event.type === 'item.started' || event.type === 'item.completed') {
     const item = event.item && typeof event.item === 'object' ? event.item : {};
     recordStep(state, { ...item, event: event.type });
-    if (item.type === 'agent_message' && event.type === 'item.completed' && typeof item.text === 'string') {
+    if (item.type === 'agent_message' && event.type === 'item.completed' && typeof item.text === 'string' && item.text.trim()) {
       state.finalText = item.text;
     }
     if (event.type === 'item.completed' && item.type === 'command_execution') {
@@ -67,6 +68,7 @@ export function parseStreamLine(line, state) {
         recordPermissionDenial(state, output);
       } else if (item.status === 'completed' || item.exit_code === 0) {
         resetPermissionStreak(state);
+        if (!state._topLevelPermissionDenied && !state.abortedLoop) state.permissionDenied = false;
       }
     }
   }
@@ -75,6 +77,7 @@ export function parseStreamLine(line, state) {
     const msg = event.error?.message || event.message || event.error || 'Codex turn failed';
     recordError(state, msg);
     if (/approval|permission|denied|not allowed|sandbox/i.test(typeof msg === 'string' ? msg : JSON.stringify(msg))) {
+      state._topLevelPermissionDenied = true;
       recordPermissionDenial(state, msg);
     }
   }

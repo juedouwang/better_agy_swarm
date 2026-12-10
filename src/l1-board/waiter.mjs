@@ -7,6 +7,7 @@ export function waitForBoardEvent({ swarmDir, agentName = 'coordinator', sinceSe
     let watcher;
     let poll;
     let timeout;
+    let pendingCheck = false;
     let settled = false;
     function finish(result, error) {
       if (settled) return;
@@ -19,6 +20,16 @@ export function waitForBoardEvent({ swarmDir, agentName = 'coordinator', sinceSe
       else resolve(result);
     }
     function abort() { finish(null, signal.reason || new Error('Aborted')); }
+    function scheduleCheck(_eventType, filename) {
+      if (settled) return;
+      if (filename && filename !== 'members.json' && filename !== 'board.jsonl') return;
+      if (pendingCheck) return;
+      pendingCheck = true;
+      setImmediate(() => {
+        pendingCheck = false;
+        if (!settled) check();
+      });
+    }
     function check() {
       try {
         const state = readJsonSafe(path.join(swarmDir, 'members.json'));
@@ -36,8 +47,15 @@ export function waitForBoardEvent({ swarmDir, agentName = 'coordinator', sinceSe
     signal?.addEventListener('abort', abort, { once: true });
     check();
     if (settled) return;
-    try { watcher = watch(swarmDir, check); watcher.on('error', error => finish(null, error)); }
-    catch (error) { return finish(null, error); }
+    try {
+      watcher = watch(swarmDir, scheduleCheck);
+      watcher.on('error', () => {
+        try { watcher?.close(); } catch {}
+        watcher = null;
+      });
+    } catch {
+      watcher = null;
+    }
     poll = setInterval(check, 500);
     timeout = setTimeout(() => finish({ reason: 'timeout', messages: [] }), timeoutMs);
     check();

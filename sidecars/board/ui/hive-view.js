@@ -916,7 +916,7 @@
       <div class="ov-threads">${threadBlocks.join('') || '<p class="bs-muted">暂无工作流任务，请添加成员开始协作。</p>'}</div>
     </section>
     <section aria-label="团队成员">
-      <div class="ov-sec-head"><h3>团队成员</h3><span class="ov-sec-cnt">${members.length}</span></div>
+      <div class="ov-sec-head"><h3>团队成员</h3><span class="ov-sec-cnt">${workerMembers.length}</span></div>
       <div class="ov-team-wrap">
         ${workersHtml ? `<div class="ov-team o2-crew">${workersHtml}</div>` : ''}
       </div>
@@ -953,6 +953,7 @@
     const rowStart = narrow ? (tier === 1 ? 142 : tier === 2 ? 128 : 116) : (tier === 1 ? 182 : tier === 2 ? 160 : 144);
     const rowStep = narrow ? (tier === 1 ? 86 : tier === 2 ? 74 : 56) : (tier === 1 ? 108 : tier === 2 ? 86 : 64);
     const cardHalfH = narrow ? (tier === 1 ? 25 : tier === 2 ? 23 : 19) : (tier === 1 ? 29 : tier === 2 ? 24 : 20);
+    const cardHalfW = narrow ? (tier === 1 ? 74 : tier === 2 ? 66 : 56) : (tier === 1 ? 82 : tier === 2 ? 70 : 58);
     const totalRows = workerCount ? Math.ceil(workerCount / maxCols) : 0;
     const bottomPad = narrow ? (tier === 3 ? 40 : 58) : (tier === 3 ? 44 : 78);
     const h = totalRows ? (rowStart + (totalRows - 1) * rowStep + bottomPad) : (narrow ? 138 : 160);
@@ -988,7 +989,7 @@
         ? { peerCap: 4, labelCap: narrow ? 2 : 4, stripCap: 6, depCap: 4, selectedOnly: false }
         : { peerCap: 3, labelCap: narrow ? 2 : 3, stripCap: 4, depCap: 3, selectedOnly: true };
 
-    return { w, h, cx, coordY, cardHalfH, tier, narrow, totalRows, rowSlices, pos, rowOf, colOf, budgets };
+    return { w, h, cx, coordY, cardHalfH, cardHalfW, tier, narrow, totalRows, rowSlices, pos, rowOf, colOf, budgets };
   }
 
   function edgeCounts(snap, opts = {}) {
@@ -1121,7 +1122,12 @@
       const applyZoom = next => {
         state.zoom = Math.max(0.7, Math.min(1.5, Math.round(next * 100) / 100));
         const stEl = root.querySelector('.hv-stage');
-        if (stEl) stEl.style.transform = `scale(${state.zoom})`;
+        const vEl = root.querySelector('.hv-view');
+        if (stEl) {
+          stEl.style.transformOrigin = state.zoom > 1 ? 'top left' : 'top center';
+          stEl.style.transform = state.zoom === 1 ? '' : `scale(${state.zoom})`;
+        }
+        if (vEl) vEl.classList?.toggle?.('is-zoomed', state.zoom > 1);
         if (zoomBtns[1]) zoomBtns[1].textContent = `${Math.round(state.zoom * 100)}%`;
       };
       if (zoomBtns[0]) zoomBtns[0].addEventListener('click', () => applyZoom(state.zoom - 0.15));
@@ -1264,6 +1270,7 @@
 
     if (viewEl) {
       viewEl.classList?.toggle?.('is-scrollable', dims.tier >= 2);
+      viewEl.classList?.toggle?.('is-zoomed', state.zoom > 1);
     }
     if (stageEl) {
       stageEl.classList?.toggle?.('is-narrow', narrow);
@@ -1525,10 +1532,12 @@
       depList.sort((a, b) => b.prio - a.prio || a.from.localeCompare(b.from));
       const depArrows = isPeerMode ? [] : depList.slice(0, budgets.depCap).map(dep => {
         const mx = (dep.pFrom.x + dep.pTo.x) / 2;
-        const my = Math.min(dep.pFrom.y, dep.pTo.y) - 32;
+        const my = Math.max(20, Math.min(dep.pFrom.y, dep.pTo.y) - 32);
+        const endPt = clipToNodeBox({ x: mx, y: my }, dep.pTo, dims.cardHalfW || 58, cardHalfH);
+        const labelY = Math.max(14, my - 4);
         return `<g class="hv-dep">
-          <path d="M${dep.pFrom.x},${dep.pFrom.y - cardHalfH} Q${mx.toFixed(1)},${my.toFixed(1)} ${dep.pTo.x},${dep.pTo.y}" fill="none" stroke="var(--sw-honey)" stroke-width="1.65" stroke-dasharray="5 3" marker-end="url(#hv-arrow-wait)"/>
-          <text x="${mx.toFixed(1)}" y="${(my - 4).toFixed(1)}" text-anchor="middle" fill="var(--sw-honey)" font-size="9.5" font-weight="600">等待 @${esc(dep.to)}</text>
+          <path d="M${dep.pFrom.x},${dep.pFrom.y - cardHalfH} Q${mx.toFixed(1)},${my.toFixed(1)} ${endPt.x.toFixed(1)},${endPt.y.toFixed(1)}" fill="none" stroke="var(--sw-honey)" stroke-width="1.65" stroke-dasharray="5 3" marker-end="url(#hv-arrow-wait)"/>
+          <text x="${mx.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" fill="var(--sw-honey)" font-size="9.5" font-weight="600">等待 @${esc(dep.to)}</text>
         </g>`;
       });
 
@@ -1710,7 +1719,7 @@
       const rec = stInfo.members[name] || {};
       const st = rec.visualState || 'idle';
       const stLbl = st === 'wait' && rec.blockedOn ? `等待 @${rec.blockedOn}` : (isCoord ? '协调中枢' : (BEE_LABEL[st] || st));
-      const canAccept = !isCoord && !snap?.closed && ['review', 'blocked'].includes(rec.taskState);
+      const canAccept = !isCoord && stInfo.live && !m.killed && !snap?.closed && ['review', 'blocked'].includes(rec.taskState);
       const stripEvents = evidence.stripMap.get(name) || [];
 
       const memberEntries = evidence.timeline.filter(item => {
@@ -1823,7 +1832,7 @@
       const stMem = stInfo.members[sdr]?.taskState;
       const tagMeta = item.msgSignal === 'failed'
         ? ['异常', 'bad']
-        : (item.msgSignal === 'done' || stMem === 'done')
+        : (item.msgSignal === 'done' || ((m.done || item.msgSignal === 'review') && stMem === 'done'))
           ? ['已完成', 'ok']
           : (m.done || item.msgSignal === 'review')
             ? ['待审查', 'warn']

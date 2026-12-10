@@ -1191,6 +1191,10 @@ button.primary:disabled, .bs-primary-btn:disabled {
   overflow-y: auto;
   overflow-x: hidden;
 }
+.hv-view.is-zoomed,
+.hv-view.is-scrollable.is-zoomed {
+  overflow: auto;
+}
 .hv-stage {
   position: relative;
   width: 100%;

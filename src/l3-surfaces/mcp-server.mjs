@@ -222,6 +222,7 @@ export function createMcpHandler({ env = process.env } = {}) {
     }
     const hasModelSwitch = args.engine !== undefined || args.variant !== undefined || args.model !== undefined
       || args.profile !== undefined || args.reasoning_effort !== undefined || args.role_slot !== undefined || args.specialty !== undefined;
+    const effectiveCap = args.capability ?? member.capability;
     const switchPolicy = member.department && (hasModelSwitch || args.capability !== undefined)
       ? enforceDivisionPolicy({
           department: member.department, roleSlot: args.role_slot, specialty: args.specialty, name: member.name, brief: member.brief,
@@ -230,20 +231,22 @@ export function createMcpHandler({ env = process.env } = {}) {
           model: args.model,
           profile: args.profile,
           reasoningEffort: args.reasoning_effort,
-          capability: args.capability,
+          capability: effectiveCap,
         }, { repoRoot: state.repoRoot, env })
       : null;
+    const sameEngine = args.engine === undefined || args.engine === member.engine;
+    const sameVariant = args.variant === undefined || args.variant === member.variant;
     const selection = hasModelSwitch
       ? resolveEngineAndVariant(
           switchPolicy?.locked
             ? { ...switchPolicy.enforced, capability: switchPolicy.defaults.capability }
             : {
                 engine: args.engine || (args.variant && args.engine === undefined ? undefined : member.engine),
-                variant: args.variant || (args.engine === undefined || args.engine === member.engine ? member.variant : undefined),
-                model: args.model,
-                profile: args.profile,
-                reasoningEffort: args.reasoning_effort,
-                capability: args.capability,
+                variant: args.variant || (sameEngine ? member.variant : undefined),
+                model: args.model !== undefined ? args.model : (sameEngine && sameVariant ? member.model : undefined),
+                profile: args.profile !== undefined ? args.profile : (sameEngine && sameVariant ? member.profile : undefined),
+                reasoningEffort: args.reasoning_effort !== undefined ? args.reasoning_effort : (sameEngine && sameVariant ? member.reasoningEffort : undefined),
+                capability: effectiveCap,
               },
           { repoRoot: state.repoRoot, env },
         )
@@ -276,7 +279,7 @@ export function createMcpHandler({ env = process.env } = {}) {
     if (['bswarm_init', 'bswarm_add'].includes(name)
       || (name === 'bswarm_manage' && !['diff', 'export'].includes(args.action))) guard();
     if (name === 'bswarm_init') {
-      if (args.title === undefined && args.repo_root === undefined && args.swarm_id === undefined) {
+      if (args.title === undefined && args.repo_root === undefined && args.swarm_id === undefined && args.plan === undefined) {
         const conv = args.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID || '';
         const snap = snapshot({ conversationId: conv || undefined }, env);
         const divisions = snap.divisions || divisionSummary({ repoRoot: snap.swarm?.repoRoot, env });
@@ -299,9 +302,16 @@ export function createMcpHandler({ env = process.env } = {}) {
         id = undefined;
         existing = null;
       }
-      const swarm = existing ? (args.title !== undefined ? await board.setTitle(id, { title: args.title, env }) : existing)
+      if (!existing && !args.swarm_id && !conversationId) {
+        throw new Error('conversation_id is required when creating a new swarm without swarm_id (pass your current conversation ID so the Sidecar board and wakeups stay bound to this conversation).');
+      }
+      let swarm = existing ? (args.title !== undefined ? await board.setTitle(id, { title: args.title, env }) : existing)
         : await board.createSwarm({ swarmId: id, title: args.title, repoRoot: args.repo_root, conversationId, env });
-      if (args.plan && !swarm.closed) board.writePlan(swarm.swarmId, { plan: args.plan, env });
+      if (existing && conversationId && !existing.conversationId && !existing.closed) {
+        await board.joinMember(swarm.swarmId, { name: 'coordinator', conversationId, env });
+        swarm = board.getSwarmState(swarm.swarmId, { env });
+      }
+      if (args.plan && !swarm.closed) await board.writePlan(swarm.swarmId, { plan: args.plan, env });
       const providers = providerSummary({ repoRoot: swarm.repoRoot, env, includeUnavailable: true });
       const latestSwarm = board.getSwarmState(swarm.swarmId, { env });
       return {
@@ -315,6 +325,30 @@ export function createMcpHandler({ env = process.env } = {}) {
     }
     if (name === 'bswarm_join') {
       const id = resolve(args, { ignoreArgConversation: true });
+      const joinState = board.getSwarmState(id, { env });
+      const envId = resolveEnvIdentity();
+      const envConv = env.ANTIGRAVITY_CONVERSATION_ID || '';
+      const boundMember = envConv
+        ? Object.values(joinState.members).find(m => m.name !== 'coordinator' && m.conversationId === envConv)
+        : null;
+      if (args.name === 'coordinator') {
+        if (envId.isWorker || boundMember) throw new Error('Recursion guard: workers cannot join as coordinator');
+        if (joinState.conversationId && joinState.conversationId !== args.conversation_id) {
+          throw new Error('Coordinator conversation is already bound to another conversation');
+        }
+      } else {
+        const existingTarget = Object.hasOwn(joinState.members, args.name) ? joinState.members[args.name] : null;
+        if (envId.envIsWorker && existingTarget && !isNativeAntigravityMember(existingTarget)) {
+          throw new Error('Recursion guard: external workers cannot run bswarm_join');
+        }
+        if ((envId.envAgent && envId.envAgent !== 'coordinator' && args.name !== envId.envAgent)
+          || (boundMember && boundMember.name !== args.name)) {
+          throw new Error('Worker identity mismatch: cannot join as another member');
+        }
+        if (existingTarget?.conversationId && existingTarget.conversationId !== args.conversation_id && (envId.isWorker || boundMember)) {
+          throw new Error('Member conversation is already bound to another conversation');
+        }
+      }
       return board.joinMember(id, { name: args.name, conversationId: args.conversation_id, env });
     }
     const id = resolve(args);
@@ -362,13 +396,35 @@ export function createMcpHandler({ env = process.env } = {}) {
       await maybeTriggerTranslator(id, env).catch(() => {});
       return message;
     }
-    if (name === 'bswarm_read') return { messages: board.readMessages(id, { sinceSeq: args.since_seq || 0, all: args.all ?? true, memberName: env.BSWARM_AGENT || 'coordinator', env }) };
-    if (name === 'bswarm_wait') return waitForBoardEvent({ swarmDir: getSwarmDir(id, env), agentName: env.BSWARM_AGENT || 'coordinator', sinceSeq: args.since_seq || 0, all: args.all || false, timeoutMs: Math.max(1000, Math.min(90000, args.timeout_ms ?? 30000)) });
+    if (name === 'bswarm_read') {
+      const caller = resolveCallerTrust(state, args).lockedMember || env.BSWARM_AGENT || 'coordinator';
+      return { messages: board.readMessages(id, { sinceSeq: args.since_seq || 0, all: args.all ?? (caller === 'coordinator'), memberName: caller, env }) };
+    }
+    if (name === 'bswarm_wait') {
+      const caller = resolveCallerTrust(state, args).lockedMember || env.BSWARM_AGENT || 'coordinator';
+      return waitForBoardEvent({ swarmDir: getSwarmDir(id, env), agentName: caller, sinceSeq: args.since_seq || 0, all: args.all || false, timeoutMs: Math.max(1000, Math.min(90000, args.timeout_ms ?? 30000)) });
+    }
     if (name === 'bswarm_status') {
-      const roster = Object.values(state.members);
       const providers = args.include_providers === false ? undefined : providerSummary({ repoRoot: state.repoRoot, env });
       const messages = board.readMessages(id, { all: true, env });
-      const enriched = enrichMembers(state, { head: state.lastSeq || 0, messages, providers: providers || [], env });
+      const postStats = new Map();
+      for (const msg of messages) {
+        if (!msg || (msg.control && typeof msg.control === 'object')) continue;
+        const sender = String(msg.sender ?? msg.agent ?? '');
+        if (!sender) continue;
+        const stat = postStats.get(sender) || { posts: 0, lastPostSeq: 0, lastPostTime: '', lastPostTs: null };
+        stat.posts++;
+        stat.lastPostSeq = Number(msg.seq) || stat.lastPostSeq;
+        postStats.set(sender, stat);
+      }
+      const enriched = enrichMembers(state, { head: state.lastSeq || 0, postStats, messages, providers: providers || [], env });
+      const enrichedByName = new Map(enriched.map(member => [member.name, member]));
+      const roster = Object.values(state.members).map(member => {
+        const info = enrichedByName.get(member.name);
+        return info
+          ? { ...member, status: info.status, rawStatus: info.rawStatus, taskState: info.taskState, stopReason: info.stopReason, errorSummary: info.errorSummary }
+          : member;
+      });
       const workers = enriched.filter(member => member.name !== 'coordinator');
       const counts = {
         active: workers.filter(member => member.status === 'working').length,
@@ -475,26 +531,36 @@ export function createMcpHandler({ env = process.env } = {}) {
       throw failed.error;
     }
     const members = [];
+    const committed = new Set();
     try {
       for (const item of provisioning) {
         const { plan, department, slotId, slotLabel, selection, capability, workspace, channel, noSpawn } = item.value;
-        let result = await board.addMember(id, {
+        const result = await board.addMember(id, {
           name: plan.name, brief: plan.brief, ...selection, role: 'worker',
           department: department || null, slotId, slotLabel, capability, channel, ...workspace, env,
         });
+        committed.add(item);
         if (isNativeAntigravityMember(result.member)) {
           result.nativePrompt = buildNativeWorkerPrompt({ swarmId: id, ...plan, ...workspace, briefSeq: result.briefPost?.seq || 0, channels: channel ? [channel] : [], capability });
-        } else if (!noSpawn) {
-          result.wakeup = triggerWorkerWakeup({ swarmId: id, memberName: plan.name, env });
         }
-        members.push(result);
+        members.push({ result, plan, noSpawn });
       }
     } catch (error) {
-      for (const item of provisioning) cleanupWorkspace({ ...item.value.workspace, repoRoot: state.repoRoot, env });
+      for (const item of provisioning) {
+        if (!committed.has(item)) {
+          try { cleanupWorkspace({ ...item.value.workspace, repoRoot: state.repoRoot, env }); } catch {}
+        }
+      }
       throw error;
     }
+    for (const entry of members) {
+      if (!isNativeAntigravityMember(entry.result.member) && !entry.noSpawn) {
+        entry.result.wakeup = triggerWorkerWakeup({ swarmId: id, memberName: entry.plan.name, env });
+      }
+    }
+    const results = members.map(entry => entry.result);
     await maybeTriggerTranslator(id, env).catch(() => {});
-    return (args.workers || args.tasks || args.n !== undefined) ? { members } : members[0];
+    return (args.workers || args.tasks || args.n !== undefined) ? { members: results } : results[0];
   }
 
   return async function handle(request) {

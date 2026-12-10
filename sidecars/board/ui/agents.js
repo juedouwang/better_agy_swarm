@@ -92,15 +92,32 @@
       docListenerBound = true;
       document.addEventListener('click', (ev) => {
         if (!openDept || ev.target?.isConnected === false) return;
-        if (ev.target?.closest?.('.bs-div-shelf, [data-div-toggle], [data-div-reset], [data-div-remove], #bs-refresh-divisions, #bs-reset-divisions')) return;
+        if (ev.target?.closest?.('dialog, .bs-div-shelf, [data-div-toggle], [data-div-reset], [data-div-remove], #bs-refresh-divisions, #bs-reset-divisions')) return;
         closeShelf();
       });
       document.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Escape' && openDept) {
+        if (ev.key === 'Escape' && openDept && !$('confirm')?.open && !$('add-dialog')?.open) {
           ev.preventDefault();
           closeShelf();
         }
       });
+    }
+
+    function syncSlotDraft() {
+      if (!openDept || !slotDraft?.slot?.id) return;
+      const dept = divisions.find((d) => d.id === openDept);
+      const updated = dept?.slots?.find((s) => s.id === slotDraft.slot.id) || null;
+      if (!updated) {
+        openDept = '';
+        slotDraft = null;
+        engineFilter = '';
+        stripScrollLeft = 0;
+        return;
+      }
+      if (Boolean(updated.isDefault) !== Boolean(slotDraft.slot.isDefault)) {
+        slotDraft.isDefault = Boolean(updated.isDefault);
+      }
+      slotDraft.slot = updated;
     }
 
     async function load() {
@@ -108,6 +125,7 @@
         const res = await request(host.query('/api/divisions', scoped()));
         if (Array.isArray(res?.divisions)) {
           divisions = res.divisions;
+          syncSlotDraft();
           render();
         }
       } catch (err) {
@@ -514,6 +532,7 @@
         openDept,
         slotEdit: slotDraft ? slotDraft.slot?.id ?? null : false,
         strain: slotDraft?.strain,
+        reasoningEffort: slotDraft?.reasoningEffort ?? '',
         engineFilter,
         savingDept,
         activeSwarmId: snap?.activeSwarmId || '',
@@ -569,7 +588,10 @@
       render();
       try {
         const res = await request('/api/divisions', 'POST', scoped({ department: dept, ...fields }));
-        if (Array.isArray(res?.divisions)) divisions = res.divisions;
+        if (Array.isArray(res?.divisions)) {
+          divisions = res.divisions;
+          syncSlotDraft();
+        }
         if (closeDraft?.()) closeShelf();
         toast(success);
         await host.forcePoll();
@@ -786,7 +808,10 @@
     }
 
     function update(divList, provList) {
-      if (Array.isArray(divList)) divisions = divList;
+      if (Array.isArray(divList)) {
+        divisions = divList;
+        syncSlotDraft();
+      }
       if (Array.isArray(provList)) {
         providers = provList;
         cachedProviders = provList;

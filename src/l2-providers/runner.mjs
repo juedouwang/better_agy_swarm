@@ -12,7 +12,7 @@ import { redactSecrets, stripHostInternalEnv } from '../l0-foundation/redact.mjs
 import { summarizeError } from '../l0-foundation/error-summary.mjs';
 import { TERMINAL_TURN_STATES } from '../l0-foundation/board-routing.mjs';
 import * as board from '../l1-board/board.mjs';
-import { cleanupWorkspace, getWorkspaceChangeCount } from '../l1-board/worktree.mjs';
+import { cleanupWorkspace, isWorkspaceCleanForClose } from '../l1-board/worktree.mjs';
 import { BUILTIN_TRANSLATOR, readTranslatorConfig } from './divisions.mjs';
 import { resolveAdapter } from './registry.mjs';
 import { isNativeAntigravityMember } from './adapters/antigravity.mjs';
@@ -70,7 +70,7 @@ function tryAcquireDir(lockDir) {
       try { mkdirSync(claim); }
       catch (error) {
         if (error.code === 'EEXIST') {
-          clearStaleRecovery(claim);
+          if (clearStaleRecovery(claim)) continue;
           return null;
         }
         throw error;
@@ -200,9 +200,11 @@ export function buildListenerPrompt({ swarm, unreadMessages = [], existingChat =
     })
     .join('\n');
   const recentLines = existingChat.slice(-3).map(it => `#${it.seq} @${it.speaker}: ${it.text}`).join('\n');
+  const maxBatchChars = process.platform === 'win32' ? 20000 : 38000;
+  const perMessageMax = Math.max(240, Math.min(1400, Math.floor(maxBatchChars / Math.max(1, unreadMessages.length))));
   const batch = unreadMessages.map(m => {
     const rec = Array.isArray(m.recipients) && m.recipients.length ? m.recipients.join(',') : 'all';
-    const snippet = String(m.text || '').replace(/\r\n/g, '\n').slice(0, 1400);
+    const snippet = String(m.text || '').replace(/\r\n/g, '\n').slice(0, perMessageMax);
     return `--- 消息 #${m.seq} ---\nsender: @${m.sender}\ntarget: ${rec}\ntime: ${m.timestamp || ''}\ntext:\n${snippet}`;
   }).join('\n\n');
 
@@ -219,19 +221,46 @@ export function buildListenerPrompt({ swarm, unreadMessages = [], existingChat =
   ].filter(Boolean).join('\n\n');
 }
 
+function extractJsonArrayFromText(candidate) {
+  const text = String(candidate || '');
+  let idx = text.indexOf('[');
+  while (idx >= 0) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = idx; i < text.length; i++) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') { inString = true; continue; }
+      if (ch === '[') depth++;
+      else if (ch === ']') {
+        depth--;
+        if (depth === 0) {
+          try {
+            const parsed = JSON.parse(text.slice(idx, i + 1));
+            if (Array.isArray(parsed)) return parsed;
+          } catch {}
+          break;
+        }
+      }
+    }
+    idx = text.indexOf('[', idx + 1);
+  }
+  return null;
+}
+
 export function parseListenerChatEntries(finalText, unreadMessages = [], swarmMembers = {}) {
   const raw = String(finalText || '').trim();
   let parsed = null;
   const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
   const candidate = fenced ? fenced[1].trim() : raw;
-  const arrStart = candidate.indexOf('[');
-  const arrEnd = candidate.lastIndexOf(']');
-  if (arrStart >= 0 && arrEnd > arrStart) {
-    try {
-      const json = JSON.parse(candidate.slice(arrStart, arrEnd + 1));
-      if (Array.isArray(json)) parsed = json;
-    } catch {}
-  }
+  parsed = extractJsonArrayFromText(candidate);
+  if (!parsed && fenced) parsed = extractJsonArrayFromText(raw);
   if (!parsed) {
     const lineItems = [];
     for (const line of candidate.split(/\r?\n/)) {
@@ -241,6 +270,7 @@ export function parseListenerChatEntries(finalText, unreadMessages = [], swarmMe
     if (lineItems.length) parsed = lineItems;
   }
 
+  const batchSeqs = new Set(unreadMessages.map(msg => Number(msg.seq)).filter(n => n > 0));
   const bySeq = new Map();
   if (Array.isArray(parsed)) {
     for (const item of parsed) {
@@ -255,8 +285,12 @@ export function parseListenerChatEntries(finalText, unreadMessages = [], swarmMe
     const s = Number(msg.seq) || 0;
     const sender = String(msg.sender || msg.agent || 'coordinator');
     const member = swarmMembers?.[sender] || null;
-    const matched = bySeq.get(s)
-      || (Array.isArray(parsed) && parsed.length === unreadMessages.length ? parsed[idx] : null);
+    const positional = Array.isArray(parsed) && parsed.length === unreadMessages.length ? parsed[idx] : null;
+    const positionalSeq = Number(positional?.seq);
+    const safePositional = positional && (!Number.isInteger(positionalSeq) || positionalSeq <= 0 || !batchSeqs.has(positionalSeq))
+      ? positional
+      : null;
+    const matched = bySeq.get(s) || safePositional;
     const cleanText = typeof matched?.text === 'string' && matched.text.trim()
       ? matched.text.trim().slice(0, 320)
       : listenerCleanFallback(msg.text);
@@ -307,7 +341,13 @@ export function buildTurnPrompt({ swarmId, member, unreadMessages = [], directMe
       'For mid-turn `[checkpoint]` posts or reading earlier `#seq` posts, use your `bswarm` MCP tools (`read_board`, `post_message`, `swarm_status`). `post_message` also accepts optional `task_state` (`active|review|blocked|failed`) and `blocked_on`.',
     );
   }
-  return `${lines.join('\n')}\n${isFirstTurn ? `Your brief: ${member.brief}\n` : ''}Unread board messages:\n${unreadMessages.map(message => `#${message.seq} @${message.sender}: ${message.text}`).join('\n')}`;
+  const header = `${lines.join('\n')}\n${isFirstTurn ? `Your brief: ${member.brief}\n` : ''}Unread board messages:\n`;
+  let body = unreadMessages.map(message => `#${message.seq} @${message.sender}: ${message.text}`).join('\n');
+  if (process.platform === 'win32' && header.length + body.length > 24000) {
+    const budget = Math.max(2000, 24000 - header.length - 80);
+    body = `... (truncated for Windows CLI limit)\n${body.slice(-budget)}`;
+  }
+  return `${header}${body}`;
 }
 
 export function triggerWorkerWakeup({ swarmId, memberName, env = process.env, detached = true, directMessage = null }) {
@@ -347,6 +387,24 @@ export function wakeMentionedWorkers(swarmId, messages, env = process.env) {
   for (const name of names) if (isAutoWakeEligible(state.members[name])) triggerWorkerWakeup({ swarmId, memberName: name, env });
 }
 
+function cleanStateForSummary(state) {
+  const out = {};
+  for (const [key, value] of Object.entries(state || {})) {
+    if (!key.startsWith('_')) out[key] = value;
+  }
+  return redactSecrets(out);
+}
+
+function recordLockChildPid(lockDir, pid) {
+  if (!lockDir || !Number.isInteger(pid) || pid <= 0) return;
+  try { writeJsonAtomic(path.join(lockDir, 'child.json'), { pid }); } catch {}
+}
+
+function clearLockChildPid(lockDir) {
+  if (!lockDir) return;
+  try { unlinkSync(path.join(lockDir, 'child.json')); } catch {}
+}
+
 async function executeTurn({ command, adapter, childEnv, loc, state, patch, timeoutMs, permissionAbortStreak = 3, signal }) {
   return new Promise(resolve => {
     let prepared;
@@ -363,6 +421,7 @@ async function executeTurn({ command, adapter, childEnv, loc, state, patch, time
       stdio: ['pipe', 'pipe', 'pipe'],
       ...prepared.options,
     });
+    if (child.pid) recordLockChildPid(loc.lock, child.pid);
     let pending = Promise.resolve();
     let stderr = '';
     let escalation;
@@ -378,7 +437,7 @@ async function executeTurn({ command, adapter, childEnv, loc, state, patch, time
       clearTimeout(summaryTimer);
       summaryTimer = null;
       lastSummaryFlush = Date.now();
-      try { writeJsonAtomic(loc.summary, redactSecrets(state)); } catch {}
+      try { writeJsonAtomic(loc.summary, cleanStateForSummary(state)); } catch {}
       const update = {
         sessionId: state.sessionId,
         lastActivity: state.lastActivity,
@@ -442,13 +501,16 @@ async function executeTurn({ command, adapter, childEnv, loc, state, patch, time
       clearTimeout(closeGrace);
       clearTimeout(summaryTimer);
       summaryTimer = null;
+      clearLockChildPid(loc.lock);
       signal.removeEventListener('abort', onAbort);
       for (const stream of streams) stream.close();
       child.stdout?.destroy();
       child.stderr?.destroy();
       pending.then(() => {
-        if ((code !== 0 || exitSignal) && !state.error) state.error = stderr.trim() || `Provider exited ${code ?? exitSignal}`;
-        if (/permission|denied|approval required|not allowed/i.test(`${state.error || ''}\n${stderr}`)) {
+        const exitedBad = code !== 0 || Boolean(exitSignal);
+        if (exitedBad && !state.error) state.error = stderr.trim() || `Provider exited ${code ?? exitSignal}`;
+        const permSource = exitedBad || Boolean(state.error) ? `${state.error || ''}\n${stderr}` : '';
+        if (permSource && /permission[ _-]?denied|approval required|not allowed|permission_denials/i.test(permSource)) {
           state.permissionDenied = true;
           state.error ||= stderr.trim();
         }
@@ -563,7 +625,7 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
           errorSummary: null,
           activeTurnId: turnId,
           ...(!direct && !isListener ? { taskState: 'active', blockedOn: null } : {}),
-        }, { eventReason: 'turn_start', eventActor: 'runner' });
+        }, { eventReason: direct ? 'direct_turn_start' : 'turn_start', eventActor: 'runner' });
         const checkedStart = board.getSwarmState(swarmId, { env }).members[memberName];
         if (!direct && checkedStart?.taskState === 'cancelled') {
           for (const request of consumed) try { unlinkSync(request.file); } catch {}
@@ -688,9 +750,12 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
         let errorSummary = null;
         let rawDetail = null;
         if (failed) {
+          const fallbackDenial = Array.isArray(state.permissionDenials) && state.permissionDenials.length
+            ? state.permissionDenials[state.permissionDenials.length - 1]
+            : null;
           rawDetail = hasStructuredDenials(state.permissionDenials)
             ? state.permissionDenials
-            : (state.error || (state.abortedLoop ? `Aborted after ${state.permissionDenialStreak || permissionAbortStreak} consecutive permission denials` : null));
+            : (state.error || fallbackDenial || (state.abortedLoop ? `Aborted after ${state.permissionDenialStreak || permissionAbortStreak} consecutive permission denials` : null));
           const summarized = summarizeError(rawDetail, {
             permissionDenied: state.permissionDenied,
             code: turnResult.code,
@@ -718,6 +783,19 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
         const stillThisTurn = !current.closed
           && currentMember?.status !== 'killed'
           && currentMember?.activeTurnId === turnId;
+        if (controller.signal.aborted) {
+          if (stillThisTurn) {
+            await patch({
+              pid: null,
+              activeTurnId: null,
+              ...(currentMember?.status === 'working' ? { status: 'waiting' } : {}),
+            }, { expectedTurnId: turnId }).catch(() => {});
+          }
+          if (current.closed || currentMember?.status === 'killed' || currentMember?.taskState === 'cancelled') {
+            for (const request of consumed) try { unlinkSync(request.file); } catch {}
+          }
+          break;
+        }
         if (direct) {
           appendJsonl(loc.direct, {
             timestamp: new Date().toISOString(),
@@ -762,7 +840,7 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
           ? redactSecrets(typeof rawDetail === 'string' ? rawDetail : JSON.stringify(rawDetail))
           : null;
         state.error = errorSummary;
-        writeJsonAtomic(loc.summary, redactSecrets(state));
+        writeJsonAtomic(loc.summary, cleanStateForSummary(state));
         await patch({
           lastReadSeq: direct ? (member.lastReadSeq || 0) : (isListener && failed ? (member.lastReadSeq || 0) : readSeq),
           pid: null,
@@ -828,22 +906,29 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
   return { acquired, completed };
 }
 
-export async function stopWorkerProcess({ swarmId, memberName, env = process.env }) {
+export async function stopWorkerProcess({ swarmId, memberName, env = process.env, fallbackPid = null }) {
   const loc = locations(swarmId, memberName, env);
   const owner = readJsonSafe(path.join(loc.lock, 'owner.json'));
+  const childInfo = readJsonSafe(path.join(loc.lock, 'child.json'));
   const member = board.getSwarmState(swarmId, { env }).members[memberName];
   if (!member) throw new Error('Unknown member');
-  const pid = owner?.pid || member.pid;
+  const pid = owner?.pid || member.pid || fallbackPid;
+  const childPid = childInfo?.pid;
   if (pid && pid !== process.pid && alive(pid)) {
     terminatePid(pid, 'SIGTERM');
     for (let count = 0; count < 20 && alive(pid); count++) await delay(25);
     if (alive(pid)) terminatePid(pid, 'SIGKILL');
   }
+  if (childPid && childPid !== process.pid && childPid !== pid && alive(childPid)) {
+    terminatePid(childPid, 'SIGTERM');
+    for (let count = 0; count < 10 && alive(childPid); count++) await delay(25);
+    if (alive(childPid)) terminatePid(childPid, 'SIGKILL');
+  }
   if (!alive(pid)) {
     const currentOwner = readJsonSafe(path.join(loc.lock, 'owner.json'));
     const sameToken = owner?.token && currentOwner?.token === owner.token;
     const staleSamePid = !owner?.token && currentOwner?.pid === owner?.pid && !alive(currentOwner?.pid);
-    if (sameToken || staleSamePid || (!currentOwner && owner)) {
+    if (sameToken || staleSamePid || (!currentOwner && existsSync(loc.lock))) {
       rmSync(loc.lock, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
     }
   }
@@ -909,18 +994,25 @@ export function readTranslatorStatus(swarmId, { env = process.env } = {}) {
 export async function stopTranslatorProcess(swarmId, { env = process.env } = {}) {
   const loc = translatorLocations(swarmId, env);
   const owner = readJsonSafe(path.join(loc.lock, 'owner.json'));
+  const childInfo = readJsonSafe(path.join(loc.lock, 'child.json'));
   const state = readJsonSafe(loc.state, null);
   const pid = owner?.pid || state?.pid;
+  const childPid = childInfo?.pid;
   if (pid && pid !== process.pid && alive(pid)) {
     terminatePid(pid, 'SIGTERM');
     for (let count = 0; count < 20 && alive(pid); count++) await delay(25);
     if (alive(pid)) terminatePid(pid, 'SIGKILL');
   }
+  if (childPid && childPid !== process.pid && childPid !== pid && alive(childPid)) {
+    terminatePid(childPid, 'SIGTERM');
+    for (let count = 0; count < 10 && alive(childPid); count++) await delay(25);
+    if (alive(childPid)) terminatePid(childPid, 'SIGKILL');
+  }
   if (!alive(pid)) {
     const currentOwner = readJsonSafe(path.join(loc.lock, 'owner.json'));
     const sameToken = owner?.token && currentOwner?.token === owner.token;
     const staleSamePid = !owner?.token && currentOwner?.pid === owner?.pid && !alive(currentOwner?.pid);
-    if (sameToken || staleSamePid || (!currentOwner && owner)) {
+    if (sameToken || staleSamePid || (!currentOwner && existsSync(loc.lock))) {
       rmSync(loc.lock, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
     }
   }
@@ -942,7 +1034,10 @@ function untranslatedMessages(swarmId, env, seenSeqs) {
 
 export async function runTranslatorLoop({ swarmId, env = process.env, force = false } = {}) {
   const loc = translatorLocations(swarmId, env);
-  const timeoutMs = Number(env.BSWARM_LISTENER_TIMEOUT_MS ?? 60000);
+  const rawTimeout = env.BSWARM_LISTENER_TIMEOUT_MS !== undefined && String(env.BSWARM_LISTENER_TIMEOUT_MS).trim() !== ''
+    ? Number(env.BSWARM_LISTENER_TIMEOUT_MS)
+    : 60000;
+  const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 60000;
   const controller = new AbortController();
   const stop = () => controller.abort();
   let acquired = false;
@@ -972,104 +1067,119 @@ export async function runTranslatorLoop({ swarmId, env = process.env, force = fa
       acquired = true;
       process.on('SIGTERM', stop);
       process.on('SIGINT', stop);
-      while (!controller.signal.aborted) {
-        if (!force && !readTranslatorConfig({ env }).enabled) break;
-        const swarm = board.getSwarmState(swarmId, { env });
-        const existing = readJsonl(loc.chat);
-        total = existing.length;
-        const seenSeqs = new Set(existing.map(item => Number(item.seq)).filter(n => n > 0));
-        const pending = untranslatedMessages(swarmId, env, seenSeqs);
-        if (!pending.length) break;
+      try {
+        while (!controller.signal.aborted) {
+          if (!force && !readTranslatorConfig({ env }).enabled) break;
+          const swarm = board.getSwarmState(swarmId, { env });
+          const existing = readJsonl(loc.chat);
+          total = existing.length;
+          const seenSeqs = new Set(existing.map(item => Number(item.seq)).filter(n => n > 0));
+          const pending = untranslatedMessages(swarmId, env, seenSeqs);
+          if (!pending.length) break;
 
-        const chunk = pending.slice(0, 25);
-        lastError = null;
-        writeState({ running: true, pid: process.pid, error: null });
+          const chunk = pending.slice(0, 25);
+          lastError = null;
+          writeState({ running: true, pid: process.pid, error: null });
 
-        const turnState = {
-          sessionId,
-          steps: [],
-          lastActivity: null,
-          finalText: '',
-          usage: null,
-          error: null,
-          rawError: null,
-          stopReason: null,
-          errorSummary: null,
-          permissionDenied: false,
-          permissionDenialStreak: 0,
-          permissionDenialCount: 0,
-          permissionDenials: [],
-          abortedLoop: false,
-          turnFailed: false,
-        };
-        let failedMsg = null;
-        try {
-          await withConcurrencySlot(env, controller.signal, async () => {
-            const adapter = resolveAdapter(BUILTIN_TRANSLATOR.engine, { repoRoot: swarm.repoRoot, env });
-            const prompt = buildListenerPrompt({ swarm, unreadMessages: chunk, existingChat: existing.slice(-3) });
-            const command = adapter.buildTurnCommand({
-              prompt,
-              cwd: swarm.repoRoot,
-              sessionId,
-              model: BUILTIN_TRANSLATOR.model,
-              reasoningEffort: BUILTIN_TRANSLATOR.reasoningEffort,
-              capability: 'readonly',
-              extraArgs: ['--disable-slash-commands'],
-              bin: adapter.provider.bin,
-              workerName: 'listener',
-              swarmId,
-              bswarmBin,
+          const turnState = {
+            sessionId,
+            steps: [],
+            lastActivity: null,
+            finalText: '',
+            usage: null,
+            error: null,
+            rawError: null,
+            stopReason: null,
+            errorSummary: null,
+            permissionDenied: false,
+            permissionDenialStreak: 0,
+            permissionDenialCount: 0,
+            permissionDenials: [],
+            abortedLoop: false,
+            turnFailed: false,
+          };
+          let failedMsg = null;
+          try {
+            await withConcurrencySlot(env, controller.signal, async () => {
+              const adapter = resolveAdapter(BUILTIN_TRANSLATOR.engine, { repoRoot: swarm.repoRoot, env });
+              const prompt = buildListenerPrompt({ swarm, unreadMessages: chunk, existingChat: existing.slice(-3) });
+              const command = adapter.buildTurnCommand({
+                prompt,
+                cwd: swarm.repoRoot,
+                sessionId,
+                model: BUILTIN_TRANSLATOR.model,
+                reasoningEffort: BUILTIN_TRANSLATOR.reasoningEffort,
+                capability: 'readonly',
+                extraArgs: ['--disable-slash-commands'],
+                bin: adapter.provider.bin,
+                workerName: 'listener',
+                swarmId,
+                bswarmBin,
+              });
+              const childEnv = {
+                ...withPrependedPath(stripHostInternalEnv(env), repoBin),
+                BSWARM_SWARM_ID: swarmId,
+                BSWARM_AGENT: 'translator',
+                BSWARM_DATA_DIR: getDataRoot(env),
+                BSWARM_WORKER: '1',
+              };
+              const res = await executeTurn({
+                command,
+                adapter,
+                childEnv,
+                loc,
+                state: turnState,
+                patch: async () => {},
+                timeoutMs,
+                signal: controller.signal,
+              });
+              if (turnState.sessionId) sessionId = turnState.sessionId;
+              if (res.timedOut || Boolean(res.exitSignal) || Boolean(turnState.error) || controller.signal.aborted
+                || turnState.turnFailed || (typeof res.code === 'number' && res.code !== 0) || !String(turnState.finalText || '').trim()) {
+                failedMsg = turnState.errorSummary || turnState.error || `监听蜂翻译失败 (${res.code ?? res.exitSignal ?? (res.timedOut ? 'timeout' : 'empty')})`;
+              }
             });
-            const childEnv = {
-              ...withPrependedPath(stripHostInternalEnv(env), repoBin),
-              BSWARM_SWARM_ID: swarmId,
-              BSWARM_AGENT: 'translator',
-              BSWARM_DATA_DIR: getDataRoot(env),
-              BSWARM_WORKER: '1',
-            };
-            const res = await executeTurn({
-              command,
-              adapter,
-              childEnv,
-              loc,
-              state: turnState,
-              patch: async () => {},
-              timeoutMs,
-              signal: controller.signal,
-            });
-            if (turnState.sessionId) sessionId = turnState.sessionId;
-            if (res.timedOut || turnState.turnFailed || (typeof res.code === 'number' && res.code !== 0) || !String(turnState.finalText || '').trim()) {
-              failedMsg = turnState.errorSummary || turnState.error || `监听蜂翻译失败 (${res.code ?? (res.timedOut ? 'timeout' : 'empty')})`;
-            }
-          });
-        } catch (error) {
-          failedMsg = error.message;
+          } catch (error) {
+            failedMsg = error.message;
+          }
+          if (failedMsg) {
+            lastError = redactSecrets(String(failedMsg));
+            writeState({ running: false, pid: null, error: lastError });
+            break;
+          }
+          const entries = parseListenerChatEntries(turnState.finalText, chunk, swarm.members);
+          for (const entry of entries) {
+            const clean = redactSecrets(entry);
+            const s = Number(clean.seq);
+            if (seenSeqs.has(s)) continue;
+            seenSeqs.add(s);
+            appendJsonl(loc.chat, clean);
+            added++;
+            total++;
+            if (s > lastTranslatedSeq) lastTranslatedSeq = s;
+          }
+          writeState({ running: true, pid: process.pid, error: null });
         }
-        if (failedMsg) {
-          lastError = redactSecrets(String(failedMsg));
-          writeState({ running: false, pid: null, error: lastError });
-          break;
-        }
-        const entries = parseListenerChatEntries(turnState.finalText, chunk, swarm.members);
-        for (const entry of entries) {
-          const clean = redactSecrets(entry);
-          const s = Number(clean.seq);
-          if (seenSeqs.has(s)) continue;
-          seenSeqs.add(s);
-          appendJsonl(loc.chat, clean);
-          added++;
-          total++;
-          if (s > lastTranslatedSeq) lastTranslatedSeq = s;
-        }
-        writeState({ running: true, pid: process.pid, error: null });
+      } finally {
+        writeState({ running: false, pid: null });
       }
     });
   } finally {
     if (acquired) {
       process.removeListener('SIGTERM', stop);
       process.removeListener('SIGINT', stop);
-      writeState({ running: false, pid: null });
     }
+  }
+  if (acquired && !controller.signal.aborted && !lastError) {
+    try {
+      const swarm = board.getSwarmState(swarmId, { env });
+      if (!swarm.closed && (force || readTranslatorConfig({ env }).enabled)) {
+        const seenSeqs = new Set(readJsonl(loc.chat).map(item => Number(item.seq)).filter(n => n > 0));
+        if (untranslatedMessages(swarmId, env, seenSeqs).length) {
+          await maybeTriggerTranslator(swarmId, env, { force });
+        }
+      }
+    } catch {}
   }
   return { acquired, added, total, error: lastError };
 }
@@ -1100,10 +1210,11 @@ export async function translateSwarmNow(swarmId, { env = process.env, forceRebui
   const swarm = board.getSwarmState(swarmId, { env });
   const loc = translatorLocations(swarmId, env);
   if (forceRebuild) {
+    await stopTranslatorProcess(swarmId, { env }).catch(() => {});
     mkdirSync(path.dirname(loc.chat), { recursive: true });
     writeFileSync(loc.chat, '', 'utf8');
     const prevState = readJsonSafe(loc.state, null);
-    if (prevState) writeJsonAtomic(loc.state, { ...prevState, sessionId: null, lastTranslatedSeq: 0, error: null });
+    if (prevState) writeJsonAtomic(loc.state, { ...prevState, running: false, pid: null, sessionId: null, lastTranslatedSeq: 0, error: null });
   }
   const existing = forceRebuild ? [] : readJsonl(loc.chat);
   const seenSeqs = new Set(existing.map(item => Number(item.seq)).filter(n => n > 0));
@@ -1116,6 +1227,7 @@ export async function translateSwarmNow(swarmId, { env = process.env, forceRebui
     return { ...wake, mode: 'async' };
   }
   const res = await runTranslatorLoop({ swarmId, env, force: true });
+  if (!res.acquired) return { translated: 0, total: existing.length, mode: 'sync', alreadyRunning: true };
   if (res.error && res.added === 0) throw new Error(res.error);
   return { translated: res.added, total: res.total, mode: 'sync' };
 }
@@ -1149,17 +1261,22 @@ export function pruneClosedSwarmLogs(swarmId, { env = process.env, maxLogBytes =
 }
 
 export async function closeSwarmAndCleanup(swarmId, { env = process.env } = {}) {
+  let preClosePids = {};
+  try {
+    const pre = board.getSwarmState(swarmId, { env });
+    preClosePids = Object.fromEntries(Object.values(pre.members || {}).map(m => [m.name, m.pid || null]));
+  } catch {}
   const closed = await board.closeSwarm(swarmId, { env });
   await stopTranslatorProcess(swarmId, { env }).catch(() => {});
   const cleanedWorktrees = [];
   const preservedWorktrees = [];
   for (const member of Object.values(closed.members || {})) {
     if (member.name === 'coordinator') continue;
-    await stopWorkerProcess({ swarmId, memberName: member.name, env }).catch(() => {});
+    await stopWorkerProcess({ swarmId, memberName: member.name, env, fallbackPid: preClosePids[member.name] || null }).catch(() => {});
     if (!member.managed || !member.workspace || !existsSync(member.workspace)) continue;
-    let changes = null;
-    try { changes = getWorkspaceChangeCount(member.workspace, { baseRef: member.baseCommit || 'HEAD' }); } catch {}
-    if (changes === 0) {
+    let clean = false;
+    try { clean = isWorkspaceCleanForClose(member.workspace, { repoRoot: closed.repoRoot, baseCommit: member.baseCommit }); } catch {}
+    if (clean) {
       try {
         if (cleanupWorkspace({ ...member, repoRoot: closed.repoRoot, env })) cleanedWorktrees.push(member.name);
       } catch {

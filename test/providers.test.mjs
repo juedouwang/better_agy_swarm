@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import * as board from '../src/l1-board/board.mjs';
 import { getSwarmDir, getConcurrencyRoot } from '../src/l0-foundation/paths.mjs';
 import { writeJsonAtomic, readJsonl } from '../src/l0-foundation/fs-atomic.mjs';
-import { discoverModelCatalog } from '../src/l2-providers/discover.mjs';
+import { discoverModelCatalog, parseAgyModelsOutput } from '../src/l2-providers/discover.mjs';
 import { detectProviders, getProvider, resolveAdapter, resolveEngineAndVariant, upsertVariant, providerModelCatalog } from '../src/l2-providers/registry.mjs';
 import * as claude from '../src/l2-providers/adapters/claude.mjs';
 import * as codex from '../src/l2-providers/adapters/codex.mjs';
@@ -906,4 +906,44 @@ test('#17 cancel-then-reopen race prevents stale turn auto-post and activeTurnId
   assert.equal(m.taskState, 'active');
   assert.equal(m.activeTurnId, 'reopened-turn');
   assert.equal(board.readMessages(f.id, { env: f.env }).filter(p => p.sender === 'codex-dev').length, 0);
+});
+
+test('audit regressions: benign stderr on exit 0, recovered permission denial, null sessionId takeover & tabless agy model output', async t => {
+  const f = await fixture(t);
+  // 1. Claude adapter resets streak after clean tool_result and clears permissionDenied on clean result.
+  const cState = {};
+  claude.parseStreamLine(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', is_error: true, content: 'Permission denied' }] } }), cState);
+  assert.equal(cState.permissionDenied, true);
+  claude.parseStreamLine(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', is_error: false, content: 'ok' }] } }), cState);
+  assert.equal(cState.permissionDenialStreak, 0);
+  claude.parseStreamLine(JSON.stringify({ type: 'result', is_error: false, result: 'Done cleanly' }), cState);
+  assert.equal(cState.permissionDenied, false);
+
+  // 2. Generic adapter buildTakeoverCommand omits empty --session-id when sessionId is null.
+  const dshAdapter = resolveAdapter('dsh', { env: f.env });
+  assert.equal(dshAdapter.buildTakeoverCommand({ cwd: '/tmp', sessionId: null }), "cd '/tmp' && 'dsh'");
+
+  // 3. parseAgyModelsOutput groups tabless effort lines and skips prose with spaces.
+  const parsed = parseAgyModelsOutput('Available models:\ngemini-4-neon-low\ngemini-4-neon-high\n');
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].id, 'gemini-4-neon');
+  assert.deepEqual(parsed[0].supportedEfforts, ['low', 'high']);
+
+  // 4. Exit-0 worker emitting benign stderr mentioning "permission" succeeds without failing turn.
+  const benignStub = `const fs = require('node:fs');
+fs.readFileSync(0, 'utf8');
+process.stderr.write('notice: permission cache initialized\\n');
+for (const e of [{type:'thread.started',thread_id:'ok-1'}, {type:'item.completed',item:{type:'agent_message',text:'[done] clean output'}}, {type:'turn.completed'}]) fs.writeSync(1, JSON.stringify(e)+'\\n');
+`;
+  if (process.platform === 'win32') {
+    writeFileSync(path.join(f.bin, 'codex.cjs'), benignStub);
+    writeFileSync(path.join(f.bin, 'codex.cmd'), `@echo off\r\n"${process.execPath}" "%~dp0codex.cjs" %*\r\n`);
+  } else {
+    writeFileSync(path.join(f.bin, 'codex'), `#!${process.execPath}\n${benignStub}`, { mode: 0o755 });
+  }
+  await add(f, 'codex');
+  await runWorkerLoop({ swarmId: f.id, memberName: 'codex-dev', env: f.env });
+  const m = member(f, 'codex-dev');
+  assert.equal(m.status, 'waiting');
+  assert.equal(m.error, null);
 });

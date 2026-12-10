@@ -63,8 +63,13 @@ export function parseStreamLine(line, state) {
     const step = event.step_update;
     recordStep(state, step);
     if (step.step_type === 'agent_response' && typeof step.text_delta === 'string') {
+      const stepKey = String(step.step_id ?? step.id ?? step.index ?? '');
+      if (stepKey && state._lastStepKey && state._lastStepKey !== stepKey && state._textBuf) {
+        state._textBuf += '\n';
+      }
+      if (stepKey) state._lastStepKey = stepKey;
       state._textBuf = (state._textBuf || '') + step.text_delta;
-      state.finalText = state._textBuf.trim();
+      if (state._textBuf.trim()) state.finalText = state._textBuf.trim();
     }
     if (step.usage && typeof step.usage === 'object') state.usage = step.usage;
     if (step.error) {
@@ -81,6 +86,7 @@ export function parseStreamLine(line, state) {
     const status = String(res.status || '').toUpperCase();
     if (!status || status === 'SUCCESS' || status === 'OK') {
       state.error = null;
+      if (!state.abortedLoop) state.permissionDenied = false;
       if (typeof res.response === 'string' && res.response.trim()) state.finalText = res.response.trim();
     } else {
       state.turnFailed = true;

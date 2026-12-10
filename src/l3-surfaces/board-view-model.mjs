@@ -6,7 +6,7 @@ import * as board from '../l1-board/board.mjs';
 import { getWorkspaceDiff, getWorkspaceChangeCount } from '../l1-board/worktree.mjs';
 import { getSwarmDir } from '../l0-foundation/paths.mjs';
 import { readJsonl } from '../l0-foundation/fs-atomic.mjs';
-import { inferPostTaskState, resolveEffectiveTaskState } from '../l0-foundation/board-routing.mjs';
+import { extractMentions, inferPostTaskState, resolveEffectiveTaskState } from '../l0-foundation/board-routing.mjs';
 import { summarizeError } from '../l0-foundation/error-summary.mjs';
 import { providerSummary, resolveAdapter } from '../l2-providers/registry.mjs';
 import { divisionSummary, readTranslatorConfig } from '../l2-providers/divisions.mjs';
@@ -169,7 +169,7 @@ export function buildWorkstreams(swarm, enrichedMembers = [], plan = null, head 
       rawState,
       blocked_on: rawState === 'blocked' ? (m.blockedOn || m.waitingOn || 'coordinator') : null,
       note: m.taskNote || m.errorSummary || m.failure?.text || '',
-      seq: m.lastPostSeq || m.taskSeq || head || 0,
+      seq: m.lastPostSeq || m.taskSeq || 0,
     });
   }
   return list;
@@ -353,16 +353,18 @@ function looksRawJsonError(text) {
   return /^\s*[\[{]/.test(t) || /^Permission denied:\s*\[/i.test(t) || /"(?:name|tool_name|statusCode)"\s*:/.test(t);
 }
 
-export function resolveMemberError(m, summary = null) {
+export function resolveMemberError(m, summary = null, { rawStatus } = {}) {
   const errorText = typeof m?.error === 'string' ? m.error : (m?.error ? JSON.stringify(m.error) : '');
-  const summaryRaw = typeof summary?.rawError === 'string'
-    ? summary.rawError
-    : (summary?.rawError ? JSON.stringify(summary.rawError) : '');
-  const summaryErr = typeof summary?.error === 'string'
-    ? summary.error
-    : (summary?.error ? JSON.stringify(summary.error) : '');
-  const rawDetail = (summaryRaw || errorText || summaryErr || '').trim();
   const storedSummary = typeof m?.errorSummary === 'string' ? m.errorSummary.trim() : '';
+  const hasStoredError = (rawStatus ?? m?.status) === 'error'
+    || Boolean(errorText.trim() || storedSummary || (m?.stopReason && m.stopReason !== 'completed'));
+  const summaryRaw = hasStoredError
+    ? (typeof summary?.rawError === 'string' ? summary.rawError : (summary?.rawError ? JSON.stringify(summary.rawError) : ''))
+    : '';
+  const summaryErr = hasStoredError
+    ? (typeof summary?.error === 'string' ? summary.error : (summary?.error ? JSON.stringify(summary.error) : ''))
+    : '';
+  const rawDetail = (summaryRaw || errorText || summaryErr || '').trim();
 
   if (storedSummary && !looksRawJsonError(storedSummary)) {
     return {
@@ -452,6 +454,9 @@ export function enrichMembers(swarm, { head = 0, postStats = new Map(), messages
             rawStatus = 'waiting';
           }
         }
+      } else if (!external && name !== 'coordinator' && nativeTr) {
+        if (nativeTr.failure) rawStatus = 'error';
+        else if (nativeTr.idle === false) rawStatus = 'working';
       }
     }
 
@@ -470,7 +475,7 @@ export function enrichMembers(swarm, { head = 0, postStats = new Map(), messages
       : Math.max(0, head - lastRead);
     const provider = providers.find(p => p.id === engine);
     const variant = provider?.variants?.find(v => v.id === m.variant);
-    const resolvedErr = resolveMemberError(m, summary);
+    const resolvedErr = resolveMemberError(m, summary, { rawStatus });
     const stopReason = resolvedErr.stopReason || nativeTr?.failure?.stopReason || null;
     const errorSummary = resolvedErr.errorSummary || (rawStatus === 'error' ? nativeTr?.failure?.text || null : null);
     const failure = rawStatus === 'error'
@@ -667,7 +672,7 @@ function normalizeMessages(rawMessages, membersMap, translationMap = new Map()) 
     }
     nonControlCount++;
     if (firstPostTs === null && Number.isFinite(ts)) firstPostTs = ts;
-    const all = /(?:^|[^\p{L}\p{N}_-])@all(?![\p{L}\p{N}_-])/iu.test(text);
+    const all = extractMentions(text).names.includes('all');
     const recipients = Array.isArray(m.recipients) ? m.recipients : [];
     const mentions = Array.isArray(m.mentions) ? m.mentions : recipients.filter(n => names.includes(n));
     const stat = postStats.get(agent) || { posts: 0, lastPostSeq: 0, lastPostTime: '', lastPostTs: null };
@@ -752,12 +757,17 @@ export function snapshot({ swarm_id, conversationId, since_seq = 0, etag, comput
       nonControlCount: 0,
       firstPostTs: null,
     };
-    if (computeEtag) empty.etag = createHash('sha256').update(JSON.stringify(empty)).digest('hex').slice(0, 32);
+    if (computeEtag) {
+      empty.etag = createHash('sha256').update(JSON.stringify(empty)).digest('hex').slice(0, 32);
+      if (etag && etag === empty.etag) {
+        return { conversationId: conv || null, swarm: null, id: null, activeSwarmId: null, member: null, unchanged: true, etag: empty.etag };
+      }
+    }
     return empty;
   }
 
   const rawMessages = board.readMessages(swarm.swarmId, { all: true, env: reqEnv });
-  const translationRows = readListenerChat(swarm.swarmId, { limit: 2000, env: reqEnv });
+  const translationRows = readListenerChat(swarm.swarmId, { limit: Math.max(2000, rawMessages.length), env: reqEnv });
   const translationMap = new Map();
   for (const row of translationRows) {
     const seqNum = Number(row?.seq);
@@ -786,7 +796,7 @@ export function snapshot({ swarm_id, conversationId, since_seq = 0, etag, comput
     model: translatorCfg.model,
     running: Boolean(tStatus.running),
     translatedCount,
-    pendingCount,
+    pendingCount: swarm.closed && !tStatus.running ? 0 : pendingCount,
     error: tStatus.error || null,
   };
   const listenerMeta = {
@@ -890,10 +900,13 @@ export function workerDetail({ swarm_id, name, log_limit = 100, include_diff = t
     external: !isNativeAntigravityMember(rawMember),
     visual: { ...provider?.visual, accent: rawMember.variantAccent || variant?.accent },
   };
-  const adapter = resolveAdapter(rawMember.engine, { repoRoot: swarm.repoRoot, env });
+  let adapter = null;
+  if (member.external) {
+    try { adapter = resolveAdapter(rawMember.engine, { repoRoot: swarm.repoRoot, env }); } catch { adapter = null; }
+  }
   let diff = null;
   if (include_diff) {
-    try { diff = getWorkspaceDiff(rawMember.workspace, { baseRef: rawMember.baseCommit || 'HEAD' }); }
+    try { diff = getWorkspaceDiff(rawMember.workspace || swarm.repoRoot, { baseRef: rawMember.baseCommit || 'HEAD' }); }
     catch (error) { diff = { error: error.message }; }
   }
   const enrichedSummary = summary && !summary.rawError && resolvedErr.rawDetail && resolvedErr.rawDetail !== resolvedErr.errorSummary
@@ -906,7 +919,7 @@ export function workerDetail({ swarm_id, name, log_limit = 100, include_diff = t
     listenerChat: [],
     directMessages: log_limit ? readJsonl(path.join(getSwarmDir(swarm_id, env), 'logs', `${name}.direct.jsonl`)).slice(-log_limit) : [],
     diff,
-    takeoverCommand: member.external ? (adapter.buildTakeoverCommand?.({ cwd: rawMember.workspace, sessionId: rawMember.sessionId, bin: adapter.provider.bin }) || null) : null,
+    takeoverCommand: member.external ? (adapter?.buildTakeoverCommand?.({ cwd: rawMember.workspace || swarm.repoRoot, sessionId: rawMember.sessionId, bin: adapter.provider?.bin }) || null) : null,
     nativeTranscript: log_limit ? nativeTranscript(rawMember.conversationId, log_limit, env) : [],
   };
 }
@@ -916,7 +929,7 @@ export function exportArchive(swarmId, env) {
   const roster = Object.values(swarm.members).map(member => `- ${member.name} (${member.engine}, ${member.status})`).join('\n');
   const diffs = Object.values(swarm.members).filter(member => member.name !== 'coordinator').map(member => {
     try {
-      const diff = getWorkspaceDiff(member.workspace, { baseRef: member.baseCommit || 'HEAD' });
+      const diff = getWorkspaceDiff(member.workspace || swarm.repoRoot, { baseRef: member.baseCommit || 'HEAD' });
       return `### ${member.name}\n\n${diff.diffStat || diff.statusShort || 'No changes'}\n`;
     } catch (error) { return `### ${member.name}\n\nDiff unavailable. ${error.message}\n`; }
   }).join('\n');

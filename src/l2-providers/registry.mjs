@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { readFileSync } from 'node:fs';
 import { readJsonSafe, writeJsonAtomic, withDirLock } from '../l0-foundation/fs-atomic.mjs';
 import { isSafeId } from '../l0-foundation/paths.mjs';
-import { resolveExecutable } from '../l0-foundation/process-exec.mjs';
+import { resolveExecutable, clearExecutableCache } from '../l0-foundation/process-exec.mjs';
 import { discoverVariants, discoverModelCatalog, discoverModelCatalogAsync } from './discover.mjs';
 import * as claude from './adapters/claude.mjs';
 import * as codex from './adapters/codex.mjs';
@@ -86,6 +86,7 @@ function validateProvider(id, value) {
   if (Object.keys(value).some(key => !providerFields.includes(key))) throw new Error('Unknown provider field');
   if (value.enabled !== undefined && typeof value.enabled !== 'boolean') throw new Error('Invalid enabled flag');
   for (const key of ['bin', 'sessionIdField', 'sessionIdRegex', 'takeoverTemplate', 'model']) if (value[key] !== undefined && (typeof value[key] !== 'string' || value[key].length > 2048 || /[\0\r\n]/.test(value[key]))) throw new Error('Invalid ' + key);
+  if (value.sessionIdRegex) { try { new RegExp(value.sessionIdRegex); } catch { throw new Error('Invalid sessionIdRegex'); } }
   if (value.adapter !== undefined && !['claude', 'codex', 'generic'].includes(value.adapter)) throw new Error('Invalid adapter');
   if (value.promptMode !== undefined && !['stdin', 'arg'].includes(value.promptMode)) throw new Error('Invalid prompt mode');
   if (value.outputFormat !== undefined && !['text', 'ndjson'].includes(value.outputFormat)) throw new Error('Invalid output format');
@@ -121,8 +122,9 @@ export async function upsertVariant(engine, variant, options = {}) {
   validateVariant(variant);
   return withDirLock(providerConfigPath(options) + '.lock', () => {
     const provider = getProvider(engine, { ...options, includeDisabled: true });
-    if (variant.id === engine || (Object.hasOwn(defaults, variant.id) && variant.id !== engine)) throw new Error('Variant ID conflicts with engine');
-    for (const other of Object.values(catalog(options))) if (other.id !== engine && other.variants.some(item => item.id === variant.id)) throw new Error('Variant ID belongs to another engine');
+    const allProviders = catalog(options);
+    if (variant.id === engine || (Object.hasOwn(allProviders, variant.id) && variant.id !== engine)) throw new Error('Variant ID conflicts with engine');
+    for (const other of Object.values(allProviders)) if (other.id !== engine && other.variants.some(item => item.id === variant.id)) throw new Error('Variant ID belongs to another engine');
     if (variant.profile && (provider.adapter || engine) !== 'codex') throw new Error('Profiles require Codex');
     const config = readConfig(options);
     const entry = config.providers[engine] || {};
@@ -174,24 +176,28 @@ export async function upsertCustomProvider(provider, options = {}) {
   });
 }
 
-function catalog({ repoRoot, env = process.env } = {}) {
+function catalog({ repoRoot, env = process.env, refresh = false } = {}) {
   const providers = structuredClone(defaults);
   const files = [providerConfigPath({ env }), env.PLUGIN_DATA && path.join(env.PLUGIN_DATA, 'providers.json'), repoRoot && path.join(repoRoot, '.agents/bswarm-providers.json')].filter(Boolean);
   for (const file of files) {
     const config = readJsonSafe(file, {});
-    const entries = config.providers || config;
-    for (const [key, value] of Array.isArray(entries) ? entries.map(entry => [entry.id, entry]) : Object.entries(entries)) {
-      if (!safeId(key) || !value || typeof value !== 'object') continue;
+    if (!config || typeof config !== 'object' || Array.isArray(config)) continue;
+    const entries = config.providers && typeof config.providers === 'object' ? config.providers : config;
+    const pairs = Array.isArray(entries)
+      ? entries.filter(entry => entry && typeof entry === 'object' && !Array.isArray(entry)).map(entry => [entry.id, entry])
+      : Object.entries(entries);
+    for (const [key, value] of pairs) {
+      if (!safeId(key) || !value || typeof value !== 'object' || Array.isArray(value)) continue;
       const existing = Object.hasOwn(providers, key) ? providers[key] : {};
       const variants = [...(existing.variants || []), ...(Array.isArray(value.variants) ? value.variants : [])];
       providers[key] = { ...existing, ...pick(value, providerFields), id: key, variants, overridden: true };
     }
   }
-  const discovered = discoverVariants({ env });
+  const discovered = discoverVariants({ env, refresh });
   for (const provider of Object.values(providers)) {
     provider.visual = { ...(visuals[provider.id] || visuals.pi), ...provider.visual };
     const builtin = provider.native ? ['inherit', 'pro', 'flash', 'flash_lite'].map(model => ({ id: provider.id + '-' + model, label: model, model: model === 'inherit' ? null : model, source: 'builtin', enabled: true }))
-      : [{ id: provider.id + '-default', label: 'CLI default', model: null, source: 'builtin', enabled: true }];
+      : [{ id: provider.id + '-default', label: 'CLI default', model: provider.model || null, source: 'builtin', enabled: true }];
     const variants = new Map([...builtin, ...(discovered[provider.id] || [])].map(variant => [variant.id, variant]));
     for (const value of provider.variants || []) {
       try { validateVariant(value); } catch { continue; }
@@ -261,14 +267,16 @@ function buildProviderModelCatalog(providers, discovered) {
 }
 
 export function providerModelCatalog({ repoRoot, env = process.env, refresh = false, engine } = {}) {
-  const providers = detectProviders({ repoRoot, env, includeUnavailable: true })
+  if (refresh) clearExecutableCache();
+  const providers = detectProviders({ repoRoot, env, includeUnavailable: true, refresh })
     .filter(provider => !engine || provider.id === engine);
   return buildProviderModelCatalog(providers, discoverModelCatalog({ env, refresh, engine }));
 }
 
 export async function providerModelCatalogAsync({ repoRoot, env = process.env, refresh = false, engine } = {}) {
+  if (refresh) clearExecutableCache();
   const [providers, discovered] = await Promise.all([
-    Promise.resolve(detectProviders({ repoRoot, env, includeUnavailable: true })
+    Promise.resolve(detectProviders({ repoRoot, env, includeUnavailable: true, refresh })
       .filter(provider => !engine || provider.id === engine)),
     discoverModelCatalogAsync({ env, refresh, engine }),
   ]);
@@ -306,7 +314,7 @@ export function resolveEngineAndVariant(spec, options = {}) {
   return {
     engine: provider.id,
     variant: variant.id,
-    model: request.model !== undefined ? request.model || null : variant.model || null,
+    model: request.model !== undefined ? request.model || null : (variant.model || provider.model || null),
     profile: request.profile !== undefined ? request.profile || null : variant.profile || null,
     reasoningEffort: request.reasoningEffort !== undefined ? request.reasoningEffort || null : variant.reasoningEffort || null,
     capability: request.capability || variant.capability || 'workspace',
@@ -323,9 +331,10 @@ export function resolveAdapter(engine, options = {}) {
   const files = [providerConfigPath({ env }), env.PLUGIN_DATA && path.join(env.PLUGIN_DATA, 'providers.json'), repoRoot && path.join(repoRoot, '.agents/bswarm-providers.json')].filter(Boolean);
   for (const file of files) {
     const config = readJsonSafe(file, {});
-    const entries = config.providers || config;
-    const entry = Array.isArray(entries) ? entries.find(item => item?.id === engine) : entries[engine];
-    if (entry && typeof entry === 'object') provider = { ...provider, ...pick(entry, providerFields), id: engine, overridden: true };
+    if (!config || typeof config !== 'object' || Array.isArray(config)) continue;
+    const entries = config.providers && typeof config.providers === 'object' ? config.providers : config;
+    const entry = Array.isArray(entries) ? entries.find(item => item && typeof item === 'object' && !Array.isArray(item) && item.id === engine) : entries[engine];
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) provider = { ...provider, ...pick(entry, providerFields), id: engine, overridden: true };
   }
   if (!provider.id || provider.enabled === false) throw new Error('Unknown or disabled provider: ' + engine);
   provider.visual = { ...(visuals[engine] || visuals.pi), ...provider.visual };

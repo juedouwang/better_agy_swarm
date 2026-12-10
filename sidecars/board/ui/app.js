@@ -23,6 +23,8 @@
   ];
   let localTheme = 0;
   try { localTheme = Math.max(0, themes.findIndex(([id]) => id === localStorage.getItem(themeKey))); } catch {}
+  const reqTheme = themes.findIndex(([id]) => id === params.get('theme'));
+  if (reqTheme >= 0) localTheme = reqTheme;
   function showTheme(palette, mode, label, vars) {
     for (const key of hostThemeVars) {
       const raw = vars && Object.hasOwn(vars, key) ? vars[key] : null;
@@ -51,7 +53,10 @@
     if (!cssVariables || typeof cssVariables !== 'object' || Array.isArray(cssVariables)) return;
     showTheme('host', themeType, '跟随宿主', cssVariables);
   });
-  let snap = null, tab = 'overview', hiveLinkMode = 'all', feedFilter = 'all', feedLang = 'translated', replay = null;
+  const reqTab = params.get('tab');
+  const normalizedTab = reqTab === 'hive' ? 'graph' : reqTab;
+  const initTab = ['overview', 'feed', 'members', 'graph', 'divisions'].includes(normalizedTab) ? normalizedTab : 'overview';
+  let snap = null, tab = initTab, hiveLinkMode = 'all', feedFilter = 'all', feedLang = 'translated', replay = null;
   let providers = [], offset = 0, polling = null, paging = null, rawVersion = 0;
   let pollTimer = null, fastUntil = Date.now() + 12000;
   let initialError = '', preparingReplay = false, translatorBusy = false;
@@ -199,7 +204,7 @@
       return meta ? `<span class="bs-tag ${meta[1]}">${meta[0]}</span>` : _;
     });
     safe = safe.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-    safe = safe.replace(/(^|[\s(（])@([a-zA-Z0-9_-]{2,32})/g, (full, pre, name) => {
+    safe = safe.replace(/(^|[\s(（，、：；。"'`])@([a-zA-Z0-9_-]{2,32})/g, (full, pre, name) => {
       if (getMember(name) && name !== 'coordinator') return `${pre}<button type="button" class="mention-pill" data-worker="${esc(name)}">@${esc(name)}</button>`;
       if (name === 'coordinator' || getMember(name)) return `${pre}<span class="mention-pill">@${esc(name)}</span>`;
       return full;
@@ -262,13 +267,16 @@
       const metaParts = isCoord
         ? ['协调者', engineLabel(m.engine)]
         : [engineLabel(m.engine), m.variant, capLabels[m.capability]].filter(Boolean);
+      const metaHtml = metaParts.length
+        ? metaParts.map(p => `<span class="member-seg">${esc(p)}</span>`).join('<span class="member-sep" aria-hidden="true">·</span>')
+        : `<span class="member-seg">${esc(m.role)}</span>`;
       const note = m.errorSummary || m.taskNote || '';
       const canAccept = !snap.closed && !m.killed && !isCoord && ['review', 'blocked'].includes(m.taskState);
       return `<article class="member-card"${!isCoord ? ` data-worker="${esc(m.name)}"` : ''}>
         <span class="bs-bee-tile sz-md"${tileBg ? ` style="${esc(tileBg)}"` : ''} aria-hidden="true"><img alt="" width="33" height="27" src="${esc(src)}"></span>
         <div class="member-main">
           <div class="member-top">${memberLink(m.name)}<span class="bs-tag ${cls}">${esc(statusText)}</span></div>
-          <div class="member-sub">${deptPill}${slotPill}<span>${esc(metaParts.join(' · ') || m.role)}</span></div>
+          <div class="member-sub">${deptPill}${slotPill}${metaHtml}</div>
           ${note ? `<div class="member-note" title="${esc(note)}">${esc(note)}</div>` : ''}
         </div>
         ${canAccept ? `<button type="button" class="ov-accept-btn" data-accept="${esc(m.name)}">验收</button>` : ''}
@@ -494,7 +502,7 @@
     $('closed').hidden = !snap?.closed;
     $('add').disabled = !active || snap.closed;
     $('export').disabled = !active;
-    $('composer').hidden = !active || snap.closed || snap.member !== 'coordinator';
+    $('composer').hidden = !active || snap.closed || snap.member !== 'coordinator' || tab !== 'feed';
     if ($('cnt-feed')) {
       const nFeed = active ? (snap.totalMessages ?? snap.messages?.length ?? 0) : 0;
       $('cnt-feed').hidden = !active;
@@ -751,6 +759,11 @@
     form.querySelector('[type="submit"]').disabled = !choices.length;
     $('add-note').textContent = choices.length ? '' : '暂无可用蜂种，请先检查 CLI 安装或授权状态。';
   }
+  function resetEngineOptions() {
+    const options = providers.filter(p => p.enabled !== false && (p.native || p.available));
+    fields.engine.replaceChildren(...options.map(p => new Option(engineLabel(p.id), p.id)));
+    return options;
+  }
   function syncAddDepartmentLock({ refreshSlots = true } = {}) {
     const submit = form.querySelector('[type="submit"]');
     const note = $('add-note');
@@ -769,6 +782,9 @@
       $('add-slot-wrap').hidden = !visible;
       slotSelect.disabled = !visible;
     }
+    const unlockedPrev = !fields.engine.disabled ? fields.engine.value : '';
+    const engineOptions = resetEngineOptions();
+    if (unlockedPrev && engineOptions.some(p => p.id === unlockedPrev)) fields.engine.value = unlockedPrev;
     fields.engine.disabled = false;
     fields.variant.disabled = false;
     if (!deptVal && list.some(item => item.slots?.length || item.effectiveMode !== 'queen')) {
@@ -782,7 +798,14 @@
     const resolved = visible ? selected : d?.resolved;
     const mode = visible ? (selected?.ready === false ? 'unavailable' : 'assigned') : d?.effectiveMode;
     if (visible || mode === 'assigned' || mode === 'unavailable') {
-      fields.engine.value = resolved?.engine || '';
+      const engineId = resolved?.engine || '';
+      if (!engineId && visible) {
+        fields.engine.replaceChildren(new Option('按蜂位自动选择', ''));
+      } else if (engineId && !engineOptions.some(p => p.id === engineId)) {
+        fields.engine.replaceChildren(new Option(engineLabel(engineId), engineId));
+      } else {
+        fields.engine.value = engineId;
+      }
       const modelLabel = resolved?.modelLabel || resolved?.variantLabel || resolved?.model || resolved?.variant;
       fields.variant.replaceChildren(new Option(
         modelLabel || (visible ? '按蜂位自动选择' : '默认'),
@@ -803,8 +826,7 @@
   $('add-slot').onchange = () => syncAddDepartmentLock({ refreshSlots: false });
   $('add').onclick = () => {
     form.reset();
-    const options = providers.filter(p => p.enabled !== false && (p.native || p.available));
-    fields.engine.replaceChildren(...options.map(p => new Option(engineLabel(p.id), p.id)));
+    resetEngineOptions();
     syncAddDepartmentLock();
     $('add-dialog').showModal();
   };

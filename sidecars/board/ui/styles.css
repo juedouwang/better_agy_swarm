@@ -618,6 +618,8 @@ button.primary:disabled, .bs-primary-btn:disabled {
 .ov-seq-link:hover { color: var(--sw-primary); background: var(--sw-fill); }
 
 .ov-accept-btn {
+  flex: none;
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -979,11 +981,12 @@ button.primary:disabled, .bs-primary-btn:disabled {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 4px 5px;
   font-size: var(--text-2xs);
   color: var(--sw-fg-muted);
-  overflow-wrap: anywhere;
 }
+.member-sub .member-seg { white-space: nowrap; }
+.member-sub .member-sep { opacity: .55; }
 .member-chevron {
   flex: none;
   color: var(--sw-fg-faint);
@@ -1229,7 +1232,7 @@ button.primary:disabled, .bs-primary-btn:disabled {
   position: absolute;
   transform: translate(-50%, -50%);
   pointer-events: auto;
-  width: 194px;
+  width: 204px;
   padding: 8px 10px;
   display: flex;
   flex-direction: row;

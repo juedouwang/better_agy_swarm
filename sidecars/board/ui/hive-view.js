@@ -1591,8 +1591,8 @@
           : (m.variant || ENGINE_LABEL[m.engine] || m.engine || 'worker');
         const deptInfo = !isCoord && m.department && DEPT_META[m.department] ? DEPT_META[m.department] : null;
         const specialty = !isCoord ? m.slotLabel : '';
-        const roleLabel = [deptInfo?.short, specialty].filter(Boolean).join(' · ');
-        const deptTagHtml = roleLabel ? `<span class="hv-dept-tag${deptInfo ? ` is-${deptInfo.cls}` : ''}${specialty ? ' has-slot' : ''}">${esc(roleLabel)}</span>` : '';
+        const deptTagHtml = deptInfo ? `<span class="hv-dept-tag is-${deptInfo.cls}">${esc(deptInfo.short)}</span>` : '';
+        const metaLine = [specialty, subText].filter(Boolean).join(' · ');
         const titleParts = [`@${m.name}`, deptInfo?.label, specialty, stText, subText].filter(Boolean);
         if (rec.note) titleParts.push(cleanSnippet(rec.note, 80));
         btn.title = titleParts.join(' · ');
@@ -1600,8 +1600,7 @@
         const tileBg = rootGlobal.SwarmHive?.tileBgForEngine
           ? rootGlobal.SwarmHive.tileBgForEngine(m.engine, isCoord ? '#f5bd38' : (m.variantAccent || m.visual?.color))
           : '';
-        const whisperTxt = !isCoord && !narrow && dims.tier === 1 ? (lastTextByWorker.get(m.name) || cleanSnippet(m.brief, 22)) : '';
-        const whisperHtml = whisperTxt ? `<span class="hv-whisper">${esc(whisperTxt)}</span>` : '';
+        const whisperHtml = '';
 
         // Mini Turn Strip (strictly <span> markers inside <button>, never nested <button>)
         let stripHtml = '';
@@ -1620,7 +1619,7 @@
         const displayName = isCoord ? 'Coordinator' : m.name;
         btn.style.left = `${((p.x / w) * 100).toFixed(2)}%`;
         btn.style.top = `${((p.y / h) * 100).toFixed(2)}%`;
-        btn.innerHTML = `${whisperHtml}<span class="hv-bee-tile"${tileBg ? ` style="${esc(tileBg)}"` : ''}>${spriteHtml(m, st, spriteSz)}</span><span class="hv-bee-meta"><span class="hv-bee-name-row"><span class="hv-bee-name">${esc(displayName)}</span>${deptTagHtml}</span>${dims.tier < 3 ? `<span class="hv-bee-sub">${esc(subText)}</span>` : ''}<span class="hv-bee-st"><i class="hv-st-dot" aria-hidden="true"></i>${esc(stText)}</span>${stripHtml}</span>`;
+        btn.innerHTML = `${whisperHtml}<span class="hv-bee-tile"${tileBg ? ` style="${esc(tileBg)}"` : ''}>${spriteHtml(m, st, spriteSz)}</span><span class="hv-bee-meta"><span class="hv-bee-name-row"><span class="hv-bee-name">${esc(displayName)}</span>${deptTagHtml}</span>${dims.tier < 3 ? `<span class="hv-bee-sub" title="${esc(metaLine)}">${esc(metaLine)}</span>` : ''}<span class="hv-bee-st"><i class="hv-st-dot" aria-hidden="true"></i>${esc(stText)}</span>${stripHtml}</span>`;
         beesEl.appendChild(btn);
       }
     }

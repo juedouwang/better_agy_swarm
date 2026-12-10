@@ -300,6 +300,8 @@
 }
 .select select::-ms-expand,
 .bs-select select::-ms-expand { display: none; }
+.select select::picker-icon,
+.bs-select select::picker-icon { display: none !important; content: none !important; }
 .bs-select::after {
   content: "";
   position: absolute;
@@ -1034,6 +1036,7 @@
   background: var(--sw-card);
   box-shadow: var(--sw-sheen);
   min-width: 0;
+  scroll-margin-top: 96px;
   transition: border-color .14s ease, box-shadow .14s ease, opacity .14s ease;
 }
 .bs-div-card.is-open {
@@ -1079,10 +1082,7 @@
   line-height: 1.5;
   color: var(--sw-fg-2);
   margin: 0;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  text-wrap: pretty;
 }
 .bs-div-meta {
   display: flex;
@@ -1102,6 +1102,7 @@
   font-size: var(--text-2xs);
   line-height: 1.45;
   color: var(--sw-fg-muted);
+  text-wrap: balance;
 }
 .bs-div-picker { position: relative; width: 100%; min-width: 0; }
 .bs-div-picker.is-open { z-index: 50; }
@@ -1201,6 +1202,7 @@
   background: color-mix(in srgb, var(--div-accent, var(--sw-primary)) 4%, var(--sw-card));
   box-shadow: var(--sw-shadow);
   min-width: 0;
+  scroll-margin-top: 96px;
 }
 .bs-div-shelf .bs-shelf-head {
   display: flex;
@@ -1477,9 +1479,10 @@
 .bs-slot-list .bs-slot-add { margin-top: auto; width: 100%; color: var(--sw-link); }
 .bs-slot-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 8px 14px; }
 .bs-slot-fields label, .bs-slot-effort { display: grid; gap: 4px; color: var(--sw-fg-2); font-size: var(--text-xs); }
-.bs-slot-fields input, .bs-slot-effort select {
+.bs-slot-fields input, .bs-slot-effort .bs-select select {
   width: 100%;
   min-width: 0;
+  height: 30px;
   padding: 5px 8px;
   border: 1px solid var(--sw-card-border);
   border-radius: var(--r-sm);
@@ -1487,6 +1490,7 @@
   background: var(--sw-well);
   box-shadow: var(--sw-recess);
 }
+.bs-slot-effort .bs-select select { padding-right: 26px; }
 .bs-slot-presets, .bs-slot-fields > small { grid-column: 1 / -1; }
 .bs-slot-presets { display: flex; flex-wrap: wrap; gap: 4px; }
 .bs-slot-controls { display: flex; align-items: end; flex-wrap: wrap; gap: 8px 14px; }

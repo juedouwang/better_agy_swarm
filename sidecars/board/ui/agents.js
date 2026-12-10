@@ -280,9 +280,9 @@
       const efforts = effortsFor(picked?.engine, picked?.model);
       const options = [...new Set([...efforts, reasoningEffort].filter(Boolean))];
       return `<div class="bs-slot-controls">
-        <label class="bs-slot-effort">思考强度 <select data-slot-field="reasoningEffort"${options.length ? '' : ' disabled'}>
+        <label class="bs-slot-effort">思考强度 <div class="bs-select"><select data-slot-field="reasoningEffort"${options.length ? '' : ' disabled'}>
           <option value="">模型默认</option>${options.map(ef => `<option value="${esc(ef)}"${reasoningEffort === ef ? ' selected' : ''}>${esc(ef)}</option>`).join('')}
-        </select></label>
+        </select></div></label>
         <label class="bs-slot-default"><input type="checkbox" role="switch" data-slot-field="isDefault"${isDefault ? ' checked' : ''}>设为部门默认</label>
         <button type="button" class="bs-primary-btn sm" data-slot-save${savingDept || !picked ? ' disabled' : ''}>${savingDept ? '正在保存…' : '保存蜂位'}</button>
       </div>`;
@@ -706,7 +706,12 @@
           if (!catalogLoaded && !catalogLoading) void loadCatalog();
           render();
           if (typeof requestAnimationFrame === 'function') {
-            requestAnimationFrame(() => gridEl.querySelector?.('.bs-div-shelf')?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' }));
+            requestAnimationFrame(() => {
+              const shelf = gridEl.querySelector?.('.bs-div-shelf');
+              if (shelf && shelf.getBoundingClientRect().top > window.innerHeight - 120) {
+                shelf.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+              }
+            });
           }
         }
         return;

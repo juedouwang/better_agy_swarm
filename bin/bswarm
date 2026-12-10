@@ -16,7 +16,7 @@ function parse(args) {
   const options = {};
   const positional = [];
   const flags = new Set(['json', 'all', 'no-spawn', 'reset-session']);
-  const values = new Set(['swarm', 'as', 'title', 'repo', 'conversation', 'department', 'engine', 'name', 'names', 'brief', 'workspace', 'variant', 'profile', 'model', 'reasoning-effort', 'channel', 'since', 'timeout', 'base', 'max-chars', 'extra-arg', 'data-dir', 'capability', 'file', 'task-state', 'blocked-on', 'note']);
+  const values = new Set(['swarm', 'as', 'title', 'repo', 'conversation', 'department', 'role-slot', 'specialty', 'engine', 'name', 'names', 'brief', 'workspace', 'variant', 'profile', 'model', 'reasoning-effort', 'channel', 'since', 'timeout', 'base', 'max-chars', 'extra-arg', 'data-dir', 'capability', 'file', 'task-state', 'blocked-on', 'note']);
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (arg === '--') { positional.push(...args.slice(index + 1)); break; }

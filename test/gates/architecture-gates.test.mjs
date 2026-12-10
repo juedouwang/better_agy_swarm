@@ -26,10 +26,10 @@ test('Gate 1 — package contract and zero external dependencies', () => {
   const pkg = JSON.parse(readFileSync(path.join(root, 'package.json')));
   assert.equal(pkg.name, 'better-agy-swarm');
   assert.equal(pkg.version, '0.4.0');
-  assert.equal(pkg.private, true);
+  assert.equal(pkg.private, undefined);
   assert.equal(pkg.type, 'module');
-  assert.equal(pkg.license, 'UNLICENSED');
-  assert.equal(existsSync(path.join(root, 'LICENSE')), false);
+  assert.equal(pkg.license, 'MIT');
+  assert.equal(existsSync(path.join(root, 'LICENSE')), true);
   assert.deepEqual(pkg.engines, { node: '>=20.0.0' });
   assert.equal(Object.keys(pkg.dependencies || {}).length, 0);
   assert.equal(Object.keys(pkg.devDependencies || {}).length, 0);

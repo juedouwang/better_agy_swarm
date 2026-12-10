@@ -16,7 +16,10 @@ const legacyWakeKey = `${pluginName}/wake`;
 const sidecarKey = `${pluginName}/board`;
 const home = path.resolve(process.env.HOME || homedir());
 const configPath = path.join(home, '.gemini/config/config.json');
-const boardAssets = ['index.html', 'styles.css', 'app.js', 'graph.js', 'creatures.js', 'agents.js', 'inspector.js'];
+const boardAssets = [
+  'index.html', 'styles.css', 'bswarm-ext.css',
+  'creatures.js', 'hive-view.js', 'agents.js', 'inspector.js', 'app.js',
+];
 const runtimeFiles = [
   'plugin.json', 'mcp_config.json', 'LICENSE', 'README.md', 'assets', 'bin',
   'rules', 'sidecars', 'skills', 'src', 'package.json',

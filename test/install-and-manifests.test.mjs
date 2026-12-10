@@ -18,13 +18,12 @@ const installer = path.join(root, 'scripts/install.mjs');
 const name = 'better-agy-swarm';
 const wakeKey = `${name}/board`;
 const runtime = [
-  'README.md', 'assets', 'bin', 'mcp_config.json',
+  'LICENSE', 'README.md', 'assets', 'bin', 'mcp_config.json',
   'package.json', 'plugin.json', 'rules', 'sidecars', 'skills', 'src',
 ];
 const boardUiFiles = [
-  'index.html', 'styles.css', 'hive.css', 'bswarm-ext.css',
-  'hive.js', 'app.js', 'gif.js', 'narrator_bootstrap.js',
-  'agents.js', 'inspector.js',
+  'index.html', 'styles.css', 'bswarm-ext.css',
+  'creatures.js', 'hive-view.js', 'agents.js', 'inspector.js', 'app.js',
 ];
 
 function fixture(t) {
@@ -224,15 +223,15 @@ test('in-place copy sync updates files, prunes obsolete entries, and upgrades lo
     await run(['--copy']);
     const uiIndex = path.join(pluginPath, 'sidecars/board/ui/index.html');
     const staleFile = path.join(pluginPath, 'sidecars/board/ui/obsolete.js');
-    const staleCreatures = path.join(pluginPath, 'sidecars/board/ui/creatures.js');
+    const staleHive = path.join(pluginPath, 'sidecars/board/ui/hive.js');
     const staleGraph = path.join(pluginPath, 'sidecars/board/ui/graph.js');
     const staleLicense = path.join(pluginPath, 'LICENSE');
     const staleDir = path.join(pluginPath, 'sidecars/wake');
     writeFileSync(uiIndex, '<!-- stale -->');
     writeFileSync(staleFile, '// stale');
-    writeFileSync(staleCreatures, '// legacy creatures');
+    writeFileSync(staleHive, '// legacy hive');
     writeFileSync(staleGraph, '// legacy graph');
-    writeFileSync(staleLicense, 'MIT');
+    writeFileSync(staleLicense, 'OLD LICENSE');
     mkdirSync(staleDir, { recursive: true });
     writeFileSync(path.join(staleDir, 'legacy.mjs'), '// legacy');
 
@@ -252,9 +251,9 @@ test('in-place copy sync updates files, prunes obsolete entries, and upgrades lo
 
     assert.deepEqual(readFileSync(uiIndex), readFileSync(path.join(root, 'sidecars/board/ui/index.html')));
     assert.equal(existsSync(staleFile), false);
-    assert.equal(existsSync(staleCreatures), false);
+    assert.equal(existsSync(staleHive), false);
     assert.equal(existsSync(staleGraph), false);
-    assert.equal(existsSync(staleLicense), false);
+    assert.deepEqual(readFileSync(staleLicense), readFileSync(path.join(root, 'LICENSE')));
     assert.equal(existsSync(staleDir), false);
     assert.deepEqual(readdirSync(pluginPath).sort(), runtime);
     assert.equal(readdirSync(path.dirname(pluginPath)).some(entry => entry.startsWith('.bswarm-install-')), false);

@@ -380,7 +380,7 @@ test('Standalone HTTP serves all v0.4 assets and routes and dispatches actual mo
     assert.equal(response.status, expected, JSON.stringify(body));
     return body;
   }
-  for (const asset of ['/', '/preload.js', '/styles.css', '/hive.css', '/bswarm-ext.css', '/hive.js', '/app.js', '/gif.js', '/narrator_bootstrap.js', '/agents.js', '/inspector.js']) {
+  for (const asset of ['/', '/preload.js', '/styles.css', '/bswarm-ext.css', '/creatures.js', '/hive-view.js', '/agents.js', '/inspector.js', '/app.js']) {
     const res = await fetch(base + asset);
     assert.equal(res.status, 200, asset);
     assert.ok((await res.text()).length > 30, asset);
@@ -621,7 +621,7 @@ test('Standalone server enforces loopback Host, CSP, optional token, and ETag re
   assert.equal(crossSite.status, 403);
 });
 
-test('Sidecar single source of truth reconciles resolvePlan, zero-post delta acceptance, same-seq replay and hive.js without regex fakes', async t => {
+test('Sidecar single source of truth reconciles resolvePlan, zero-post delta acceptance, same-seq replay and hive-view.js without regex fakes', async t => {
   const f = fixture(t);
   const { api, env } = f;
   await board.createSwarm({ swarmId: 'sot', title: 'Single Source', repoRoot: f.repo, conversationId: 'conv-sot', env });
@@ -661,10 +661,11 @@ test('Sidecar single source of truth reconciles resolvePlan, zero-post delta acc
   assert.equal(closedSnap.workstreams.find(w => w.id === 'w2').rawState, 'done');
   assert.equal(closedSnap.workstreams.find(w => w.id === 'w3').rawState, 'cancelled');
 
-  // Verify hive.js removed duplicate regex inference and killed/closed -> done hacks, and renders real live & same-seq replay in VM.
-  const hiveSrc = readFileSync(path.join(root, 'sidecars/board/ui/hive.js'), 'utf8');
+  // Verify hive-view.js removed duplicate regex inference and killed/closed -> done hacks, and renders real live & same-seq replay in VM.
+  const creaturesSrc = readFileSync(path.join(root, 'sidecars/board/ui/creatures.js'), 'utf8');
+  const hiveSrc = readFileSync(path.join(root, 'sidecars/board/ui/hive-view.js'), 'utf8');
   for (const forbidden of ['isDoneText', 'isDonePost', 'fallbackState', 'x.killed ? \'done\'']) {
-    assert.ok(!hiveSrc.includes(forbidden), `hive.js must remove ${forbidden}`);
+    assert.ok(!hiveSrc.includes(forbidden), `hive-view.js must remove ${forbidden}`);
   }
   const makeNode = (tag = 'div') => {
     const subs = new Map();
@@ -747,6 +748,7 @@ test('Sidecar single source of truth reconciles resolvePlan, zero-post delta acc
     },
     console, Date, Math, Array, Object, Map, Set, Number, String, Boolean, JSON, RegExp, encodeURIComponent, URLSearchParams, setTimeout, clearTimeout,
   };
+  vm.runInNewContext(creaturesSrc, ctx);
   vm.runInNewContext(hiveSrc, ctx);
   const ovHost = makeNode('div');
   win.SwarmHive.update(closedSnap, ovHost, { view: 'overview' });

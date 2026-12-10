@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, watch, writeSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, watch, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createServer } from 'node:http';
 import path from 'node:path';
@@ -12,8 +12,8 @@ import { prepareSpawn } from '../../src/l0-foundation/process-exec.mjs';
 import { redactSecrets } from '../../src/l0-foundation/redact.mjs';
 import * as board from '../../src/l1-board/board.mjs';
 import { cleanupWorkspace, provisionWorkspace } from '../../src/l1-board/worktree.mjs';
-import { providerSummary, resolveEngineAndVariant, upsertVariant, deleteVariant, upsertCustomProvider } from '../../src/l2-providers/registry.mjs';
-import { stopWorkerProcess, triggerWorkerWakeup, wakeMentionedWorkers } from '../../src/l2-providers/runner.mjs';
+import { providerSummary, providerModelCatalog, resolveEngineAndVariant, upsertVariant, deleteVariant, upsertCustomProvider, setProviderEnabled } from '../../src/l2-providers/registry.mjs';
+import { closeSwarmAndCleanup, stopWorkerProcess, triggerWorkerWakeup, wakeMentionedWorkers } from '../../src/l2-providers/runner.mjs';
 import { activeSwarmId, exportArchive, readRawFiles, snapshot, workerDetail } from '../../src/l3-surfaces/board-view-model.mjs';
 
 const execute = promisify(execFile);
@@ -22,15 +22,16 @@ const uiDir = path.join(__dirname, 'ui');
 
 const STATIC = {
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
-  '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
-  '/graph.js': ['graph.js', 'application/javascript; charset=utf-8'],
+  '/bswarm-ext.css': ['bswarm-ext.css', 'text/css; charset=utf-8'],
   '/creatures.js': ['creatures.js', 'application/javascript; charset=utf-8'],
+  '/hive-view.js': ['hive-view.js', 'application/javascript; charset=utf-8'],
   '/agents.js': ['agents.js', 'application/javascript; charset=utf-8'],
   '/inspector.js': ['inspector.js', 'application/javascript; charset=utf-8'],
+  '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
 };
 
 function sidecarDataRoot(env) {
-  return env.BSWARM_DATA_DIR || env.PLUGIN_DATA || path.join(env.HOME || homedir(), '.gemini/antigravity/better_agy_swarm');
+  return getDataRoot(env);
 }
 
 function resolveWakeExecutable(agentApiBin, env) {
@@ -42,7 +43,7 @@ function resolveWakeExecutable(agentApiBin, env) {
 
 export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs = 150, pollMs = 1000 } = {}) {
   const dataEnv = { ...env, BSWARM_DATA_DIR: sidecarDataRoot(env) };
-  const stateFile = path.join(env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || getDataRoot(dataEnv), 'wake-state.json');
+  const stateFile = path.resolve(env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || getDataRoot(dataEnv), 'wake-state.json');
   const cursors = readJsonSafe(stateFile, {});
   const watchers = new Map();
   const timers = new Map();
@@ -53,22 +54,28 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
   let rootWatcher;
 
   function candidate(swarm) {
-    const cursor = Object.hasOwn(cursors, swarm.swarmId) ? cursors[swarm.swarmId] : { lastWokenSeq: 0, lastErrorKey: '' };
-    const workers = Object.values(swarm.members).filter(member => member.name !== 'coordinator' && member.status !== 'killed');
-    const external = workers.filter(member => member.engine !== 'antigravity');
-    const errors = workers.filter(member => member.status === 'error')
-      .map(member => [member.name, typeof member.error === 'string' ? member.error : JSON.stringify(member.error || 'Unknown worker error')])
+    const cursor = Object.hasOwn(cursors, swarm.swarmId)
+      ? cursors[swarm.swarmId]
+      : { lastWokenSeq: 0, lastErrorKey: '' };
+    const workers = Object.values(swarm.members).filter(member => member.name !== 'coordinator' && member.status !== 'killed' && (member.role || 'worker') === 'worker');
+    const external = workers.filter(member => member.engine !== 'antigravity' && member.taskState !== 'cancelled');
+    const errors = workers.filter(member => member.status === 'error' && member.taskState !== 'cancelled')
+      .map(member => [member.name, member.errorSummary || (typeof member.error === 'string' ? member.error : JSON.stringify(member.error || 'Unknown worker error'))])
       .sort((a, b) => a[0].localeCompare(b[0]));
     let previousErrors = new Map();
     try { previousErrors = new Map(JSON.parse(cursor.lastErrorKey || '[]')); } catch {}
     const newErrors = errors.filter(([name, error]) => previousErrors.get(name) !== error);
     const errorKey = errors.length ? JSON.stringify(errors) : '';
+    const completed = external.length > 0 && external.every(member =>
+      ['review', 'done', 'failed', 'cancelled'].includes(member.taskState) || member.status === 'error');
+    const cancelled = new Set(workers.filter(member => member.taskState === 'cancelled').map(member => member.name));
     const messages = board.readMessages(swarm.swarmId, { sinceSeq: cursor.lastWokenSeq, all: true, env: dataEnv })
-      .filter(message => message.sender !== 'coordinator'
-        && (message.recipients?.includes('coordinator') || (message.done && external.length > 0 && external.every(member => member.status === 'waiting'))));
+      .filter(message => message.sender !== 'coordinator' && !cancelled.has(message.sender))
+      .filter(message => message.recipients?.includes('coordinator')
+        || ['blocked', 'failed'].includes(message.taskState)
+        || ((message.done || message.taskState === 'review') && completed));
     return { cursor, messages, newErrors, errorKey, needed: messages.length > 0 || newErrors.length > 0 };
   }
-
   async function deliver(id) {
     if (stopped) return;
     const swarm = board.getSwarmState(id, { env: dataEnv });
@@ -152,158 +159,270 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
 }
 
 function buildOverview(snap) {
-  const swarm = snap.swarm;
-  if (!swarm) return null;
-  const members = Object.values(swarm.members || {});
-  const workers = members.filter(m => m.name !== 'coordinator');
-  const attention = [];
-  const workstreams = [];
-  const milestones = [];
-
-  for (const m of workers) {
-    if (m.status === 'error') {
-      attention.push({
-        id: `att-${m.name}-error`,
-        kind: /quota|429|rate.?limit/i.test(m.error || '') ? 'quota' : 'failure',
-        severity: 'high',
-        title: `${m.name}: ${m.error ? String(m.error).slice(0, 120) : 'Worker error'}`,
-        member: m.name,
-        engine: m.engine,
-      });
-    }
-    workstreams.push({
-      id: `ws-${m.name}`,
-      title: m.name,
-      engine: m.engine,
-      model: m.model || null,
-      state: m.status === 'working' ? 'active' : m.status === 'error' ? 'failed' : m.status === 'killed' ? 'killed' : 'done',
-      note: m.activity || (m.brief ? String(m.brief).slice(0, 120) : ''),
-      mode: m.mode,
-      branch: m.branch,
-      steps: m.stepCount || 0,
-      posts: m.posts || 0,
-      lastPostSeq: m.lastPostSeq || 0,
-      usage: m.usage || null,
-    });
-  }
-
-  for (const msg of snap.messages || []) {
-    if (msg.done) {
-      milestones.push({ id: `m-${msg.seq}`, seq: msg.seq, sender: msg.sender, text: String(msg.text || '').replace(/^\s*\[done\]\s*/i, '').slice(0, 140), timestamp: msg.timestamp });
-    }
-  }
-
-  const counts = {
-    active: workers.filter(m => m.status === 'working').length,
-    waiting: workers.filter(m => m.status === 'waiting').length,
-    error: workers.filter(m => m.status === 'error').length,
-    killed: workers.filter(m => m.status === 'killed').length,
-  };
+  const workers = (snap.members || []).filter(member => member.name !== 'coordinator');
+  const attention = [...(snap.systemAttention || [])];
+  const milestones = (snap.messages || []).filter(message => message.done).map(message => ({
+    id: `m-${message.seq}`,
+    seq: message.seq,
+    sender: message.sender,
+    text: String(message.text || '').replace(/^\s*\[done\]\s*/i, '').slice(0, 140),
+    timestamp: message.timestamp,
+  }));
   return {
-    headline: swarm.title || swarm.swarmId,
-    closed: Boolean(swarm.closed),
-    counts,
+    headline: snap.title || snap.swarm || 'Better Swarm',
+    closed: Boolean(snap.closed),
+    counts: snap.taskSummary || { active: 0, review: 0, done: 0, failed: 0, blocked: 0, cancelled: 0 },
     attention,
-    workstreams,
+    workstreams: snap.workstreams || [],
     milestones: milestones.slice(-12),
   };
 }
 
+function booleanValue(value, name) {
+  if ([true, 'true', '1'].includes(value)) return true;
+  if ([false, 'false', '0'].includes(value)) return false;
+  throw new Error(`Invalid ${name}`);
+}
+
+function integerValue(value, name) {
+  const numeric = typeof value === 'number' || (typeof value === 'string' && /^\d+$/.test(value));
+  if (!numeric || !Number.isSafeInteger(Number(value)) || Number(value) < 0) throw new Error(`Invalid ${name}`);
+  return Number(value);
+}
+
+function objectValue(value, name) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Expected ${name} object`);
+  return value;
+}
+
+function emptyRaw() {
+  return { members: '', board: '', view: '', plan: '' };
+}
+
 export function createBoardApiHandler({ env = process.env } = {}) {
   const dataEnv = { ...env, BSWARM_DATA_DIR: sidecarDataRoot(env) };
-  const resolveEnv = (conv) => (conv ? { ...dataEnv, ANTIGRAVITY_CONVERSATION_ID: conv } : dataEnv);
+  const resolveEnv = conversationId => conversationId
+    ? { ...dataEnv, ANTIGRAVITY_CONVERSATION_ID: conversationId }
+    : dataEnv;
 
   const api = {
     getProviders() {
       return { providers: providerSummary({ env: dataEnv, includeUnavailable: true }) };
     },
-    saveVariant(data) { return upsertVariant(data.engine, data.variant, { env: dataEnv }); },
-    removeVariant(data) { return deleteVariant(data.engine, data.id, { env: dataEnv }); },
-    saveCustomProvider(data) { return upsertCustomProvider(data.provider, { env: dataEnv }); },
-    getSwarm(query = {}) {
-      const conv = query.conversationId || dataEnv.ANTIGRAVITY_CONVERSATION_ID || '';
-      const reqEnv = resolveEnv(conv);
-      const sinceSeq = Number(query.since_seq ?? query.since ?? 0);
-      const requestedId = query.swarmId || query.swarm_id || '';
-      const snap = snapshot({ swarm_id: requestedId || undefined, since_seq: 0 }, reqEnv);
-      const etag = createHash('sha256').update(`${conv}|${snap.etag}`).digest('hex').slice(0, 32);
-      if (query.etag && query.etag === etag) {
-        return { conversationId: conv || null, activeSwarmId: snap.activeSwarmId, unchanged: true, etag };
+    getProviderModels(query = {}) {
+      const refresh = query.refresh === undefined ? false : booleanValue(query.refresh, 'refresh');
+      const catalog = providerModelCatalog({ env: dataEnv, refresh, engine: query.engine || undefined });
+      const result = { engines: catalog };
+      if (query.engine) {
+        const selected = catalog[query.engine];
+        result.models = selected?.models || [];
+        result.profiles = selected?.profiles || [];
       }
+      return result;
+    },
+    saveVariant(data) {
+      return upsertVariant(data.engine, data.variant, { env: dataEnv });
+    },
+    removeVariant(data) {
+      return deleteVariant(data.engine, data.id, { env: dataEnv });
+    },
+    toggleProvider(data) {
+      if (data.enabled === undefined) throw new Error('enabled is required');
+      return setProviderEnabled(data.engine, booleanValue(data.enabled, 'enabled'), { env: dataEnv });
+    },
+    saveCustomProvider(data) {
+      return upsertCustomProvider(data.provider, { env: dataEnv });
+    },
+    getSwarm(query = {}) {
+      const conversationId = query.conversationId || query.conversation_id || dataEnv.ANTIGRAVITY_CONVERSATION_ID || '';
+      const requestedId = query.swarmId || query.swarm_id || '';
+      const omitRaw = query.omitRaw === undefined ? false : booleanValue(query.omitRaw, 'omitRaw');
+      const rawTab = query.rawTab === undefined
+        ? (query.raw === undefined ? dataEnv.BSWARM_RAW_TAB === '1' || dataEnv.BSWARM_RAW_TAB === 'true' : booleanValue(query.raw, 'raw'))
+        : booleanValue(query.rawTab, 'rawTab');
+      const hasSince = query.since !== undefined || query.since_seq !== undefined;
+      const since = hasSince ? integerValue(query.since ?? query.since_seq, 'since') : 0;
+      const hasTail = query.tail !== undefined;
+      const tail = hasTail ? integerValue(query.tail, 'tail') : null;
+      const reqEnv = { ...resolveEnv(conversationId), BSWARM_RAW_TAB: rawTab ? '1' : '0' };
+      const snap = snapshot({ swarm_id: requestedId || undefined, conversationId, since_seq: 0 }, reqEnv);
       const allMessages = snap.messages || [];
-      const delta = sinceSeq > 0 ? allMessages.filter(m => m.seq > sinceSeq) : allMessages;
-      const omitRaw = query.omitRaw === true || query.omitRaw === '1' || query.omitRaw === 'true';
-      return {
-        conversationId: conv || null,
-        swarms: snap.swarms.map(s => ({ swarmId: s.swarmId, title: s.title, closed: s.closed, updatedAt: s.updatedAt, lastSeq: s.lastSeq, memberCount: Object.keys(s.members || {}).length })),
-        activeSwarmId: snap.activeSwarmId,
-        swarm: snap.swarm,
-        head: snap.swarm?.lastSeq || 0,
-        messages: delta,
-        delta: sinceSeq > 0,
-        totalMessages: allMessages.length,
-        graph: snap.graph,
-        providers: snap.providers,
-        overview: buildOverview(snap),
-        raw: !omitRaw && snap.swarm ? readRawFiles(snap.swarm.swarmId, reqEnv) : undefined,
-        etag,
+      const totalMessages = allMessages.length;
+      let messages = hasSince && snap.swarm
+        ? allMessages.filter(message => message.seq > since)
+        : allMessages;
+      let messagesOffset = 0;
+      if (!hasSince && hasTail) {
+        messagesOffset = Math.max(0, messages.length - tail);
+        messages = messages.slice(messagesOffset);
+      }
+      const raw = !omitRaw && snap.swarm ? readRawFiles(snap.swarm, reqEnv) : undefined;
+      const result = {
+        ...snap,
+        messages,
+        delta: Boolean(hasSince && snap.swarm),
+        totalMessages,
+        messagesOffset,
+        pinnedMessages: allMessages.filter(message => message.done).slice(-12),
+        rawTab,
+        ...(raw === undefined ? {} : { raw }),
+        overview: buildOverview({ ...snap, messages }),
       };
+      const shape = {
+        omitRaw,
+        rawTab,
+        delta: result.delta,
+        tail,
+        since: hasSince ? since : null,
+        known: query.known === undefined ? null : integerValue(query.known, 'known'),
+        rosterKey: query.rosterKey || null,
+        closed: result.closed,
+        workstreams: result.workstreams,
+        taskSummary: result.taskSummary,
+        taskEvents: result.taskEvents,
+        plan: result.plan,
+        engineHealth: result.engineHealth,
+        systemAttention: result.systemAttention,
+        members: result.members,
+        providers: result.providers,
+        head: result.head,
+        totalMessages,
+      };
+      const etag = createHash('sha256').update(JSON.stringify({ result, shape })).digest('hex').slice(0, 32);
+      if (query.etag && query.etag === etag) return { unchanged: true, etag };
+      return { ...result, etag };
+    },
+    getSwarmMessages(query = {}) {
+      const conversationId = query.conversationId || query.conversation_id || dataEnv.ANTIGRAVITY_CONVERSATION_ID || '';
+      const reqEnv = resolveEnv(conversationId);
+      const id = activeSwarmId(query.swarmId || query.swarm_id, reqEnv);
+      if (!id) throw new Error('No active swarm');
+      const before = integerValue(query.before, 'before');
+      const beforeSeq = integerValue(query.beforeSeq ?? query.before_seq, 'beforeSeq');
+      const limit = query.limit === undefined ? 80 : integerValue(query.limit, 'limit');
+      if (limit < 1 || limit > 500) throw new Error('Invalid limit');
+      const snap = snapshot({ swarm_id: id, conversationId }, reqEnv);
+      const messages = snap.messages || [];
+      const rosterMatches = !query.rosterKey || query.rosterKey === snap.rosterKey;
+      const anchorMatches = before < messages.length && messages[before]?.seq === beforeSeq;
+      if (!rosterMatches || !anchorMatches) return { messages: [], offset: before, before, stale: true };
+      const offset = Math.max(0, before - limit);
+      return { messages: messages.slice(offset, before), offset, before, stale: false };
     },
     getRaw(query = {}) {
-      const reqEnv = resolveEnv(query.conversationId || '');
+      const conversationId = query.conversationId || query.conversation_id || dataEnv.ANTIGRAVITY_CONVERSATION_ID || '';
+      const reqEnv = resolveEnv(conversationId);
       const id = activeSwarmId(query.swarmId || query.swarm_id, reqEnv);
-      if (!id) return { swarmId: null, raw: { members: '', board: '' } };
-      return { swarmId: id, raw: readRawFiles(id, reqEnv) };
+      if (!id) return { conversationId: conversationId || null, swarmId: null, swarm: null, raw: emptyRaw() };
+      return { conversationId: conversationId || null, swarmId: id, swarm: id, raw: readRawFiles(id, reqEnv) };
     },
     getWorkerDetail(query = {}) {
-      const reqEnv = resolveEnv(query.conversationId || '');
+      const conversationId = query.conversationId || query.conversation_id || dataEnv.ANTIGRAVITY_CONVERSATION_ID || '';
+      const reqEnv = resolveEnv(conversationId);
       const id = activeSwarmId(query.swarmId || query.swarm_id, reqEnv);
       if (!id) throw new Error('No active swarm');
-      if (!query.name) throw new Error('Worker name is required');
-      const limit = Number.isFinite(Number(query.log_limit)) ? Number(query.log_limit) : 150;
-      const includeDiff = !['0', 'false', false].includes(query.include_diff);
-      return workerDetail({ swarm_id: id, name: query.name, log_limit: limit, include_diff: includeDiff }, reqEnv);
+      const logLimit = query.log_limit === undefined ? 150 : integerValue(query.log_limit, 'log_limit');
+      const includeDiff = query.include_diff === undefined ? true : booleanValue(query.include_diff, 'include_diff');
+      return workerDetail({ swarm_id: id, name: query.name, log_limit: logLimit, include_diff: includeDiff }, reqEnv);
     },
     async postCoordinator(data = {}) {
-      const reqEnv = resolveEnv(data.conversationId || '');
+      const conversationId = data.conversationId || data.conversation_id || '';
+      const reqEnv = resolveEnv(conversationId);
       const id = activeSwarmId(data.swarmId || data.swarm_id, reqEnv);
       if (!id) throw new Error('No active swarm');
-      const message = await board.postMessage(id, { text: data.text, sender: 'coordinator', env: reqEnv });
+      const taskUpdates = data.task_updates ?? data.taskUpdates;
+      const message = await board.postMessage(id, {
+        text: data.text,
+        sender: 'coordinator',
+        channel: data.channel || undefined,
+        taskState: data.task_state ?? data.taskState,
+        blockedOn: data.blocked_on ?? data.blockedOn,
+        taskUpdates,
+        env: reqEnv,
+      });
+      if (taskUpdates && typeof taskUpdates === 'object') {
+        for (const [name, update] of Object.entries(taskUpdates)) {
+          const state = typeof update === 'string' ? update : update?.state;
+          if (state === 'cancelled') await stopWorkerProcess({ swarmId: id, memberName: name, env: reqEnv });
+        }
+      }
       wakeMentionedWorkers(id, [message], reqEnv);
       return message;
     },
     directMessage(data = {}) {
-      const reqEnv = resolveEnv(data.conversationId || '');
+      const reqEnv = resolveEnv(data.conversationId || data.conversation_id || '');
       const id = activeSwarmId(data.swarmId || data.swarm_id, reqEnv);
       if (!id) throw new Error('No active swarm');
       return triggerWorkerWakeup({ swarmId: id, memberName: data.name, directMessage: data.text, env: reqEnv });
     },
     async workerAction(data = {}) {
-      const reqEnv = resolveEnv(data.conversationId || '');
+      const reqEnv = resolveEnv(data.conversationId || data.conversation_id || '');
       const id = activeSwarmId(data.swarmId || data.swarm_id, reqEnv);
       if (!id) throw new Error('No active swarm');
       const state = board.getSwarmState(id, { env: reqEnv });
       if (data.action === 'export') return exportArchive(id, reqEnv);
-      if (data.action === 'close') {
-        const closed = await board.closeSwarm(id, { env: reqEnv });
-        for (const m of Object.values(closed.members)) if (m.name !== 'coordinator') await stopWorkerProcess({ swarmId: id, memberName: m.name, env: reqEnv });
-        return closed;
+      if (data.action === 'plan') {
+        const plan = data.plan ?? ((data.goal !== undefined || data.tasks !== undefined || data.threads !== undefined)
+          ? {
+              ...(data.goal !== undefined ? { goal: data.goal } : {}),
+              ...(data.tasks !== undefined ? { tasks: data.tasks } : {}),
+              ...(data.threads !== undefined ? { threads: data.threads } : {}),
+            }
+          : null);
+        return board.writePlan(id, { plan, env: reqEnv });
       }
+      if (data.action === 'close') return closeSwarmAndCleanup(id, { env: reqEnv });
       if (!Object.hasOwn(state.members, data.name) || data.name === 'coordinator') throw new Error('Unknown worker');
       const member = state.members[data.name];
+      if (data.action === 'task') {
+        const result = await board.updateTaskState(id, {
+          name: data.name,
+          taskState: data.task_state ?? data.taskState,
+          note: data.note,
+          blockedOn: data.blocked_on ?? data.blockedOn,
+          env: reqEnv,
+        });
+        const updated = result.updated[data.name];
+        if (updated?.taskState === 'cancelled') await stopWorkerProcess({ swarmId: id, memberName: data.name, env: reqEnv });
+        return updated;
+      }
       if (data.action === 'retry') {
-        await board.updateMember(id, { name: data.name, patch: { status: 'waiting', error: null }, env: reqEnv });
-        await board.postMessage(id, { sender: 'coordinator', text: `@${data.name} Retry your assigned task. ${member.brief || ''}`, env: reqEnv });
+        await board.updateMember(id, {
+          name: data.name,
+          patch: { status: 'waiting', error: null, stopReason: null, errorSummary: null, activeTurnId: null, taskState: 'active', blockedOn: null, taskNote: null },
+          eventReason: 'retry',
+          eventActor: 'coordinator',
+          env: reqEnv,
+        });
+        await board.postMessage(id, { sender: 'coordinator', text: `@${data.name} Retry your assigned task. ${member.brief || ''}`, skipAutoReopen: true, env: reqEnv });
         return triggerWorkerWakeup({ swarmId: id, memberName: data.name, env: reqEnv });
       }
       if (data.action === 'switch') {
-        const selection = data.engine || data.variant ? resolveEngineAndVariant({ engine: data.engine, variant: data.variant, model: data.model, profile: data.profile }, { repoRoot: state.repoRoot, env: reqEnv }) : null;
+        const hasSelection = data.engine !== undefined || data.variant !== undefined || data.model !== undefined || data.profile !== undefined;
+        const selection = hasSelection
+          ? resolveEngineAndVariant({
+              engine: data.engine || (data.variant && data.engine === undefined ? undefined : member.engine),
+              variant: data.variant || (data.engine === undefined || data.engine === member.engine ? member.variant : undefined),
+              model: data.model,
+              profile: data.profile,
+              capability: data.capability || undefined,
+            }, { repoRoot: state.repoRoot, env: reqEnv })
+          : null;
         await stopWorkerProcess({ swarmId: id, memberName: data.name, env: reqEnv });
-        const patch = { status: 'waiting', error: null };
-        if (selection) { const { visual, ...fields } = selection; Object.assign(patch, fields); }
+        const patch = { status: 'waiting', error: null, stopReason: null, errorSummary: null, activeTurnId: null };
+        if (selection) {
+          const { visual, ...fields } = selection;
+          Object.assign(patch, fields);
+        }
         if (data.model !== undefined) patch.model = data.model || null;
+        if (data.capability !== undefined) patch.capability = data.capability;
         if ([true, 'true', '1'].includes(data.resetSession) || (selection && selection.engine !== member.engine)) patch.sessionId = null;
-        return board.updateMember(id, { name: data.name, patch, env: reqEnv });
+        if (['failed', 'cancelled'].includes(member.taskState)) {
+          patch.taskState = 'queued';
+          patch.blockedOn = null;
+          patch.taskNote = null;
+        }
+        return board.updateMember(id, { name: data.name, patch, eventReason: 'switch', eventActor: 'coordinator', env: reqEnv });
       }
       if (data.action === 'kill') {
         await stopWorkerProcess({ swarmId: id, memberName: data.name, env: reqEnv });
@@ -314,69 +433,114 @@ export function createBoardApiHandler({ env = process.env } = {}) {
       throw new Error(`Unsupported action: ${data.action}`);
     },
     async addWorker(data = {}) {
-      const reqEnv = resolveEnv(data.conversationId || '');
+      const reqEnv = resolveEnv(data.conversationId || data.conversation_id || '');
       const id = activeSwarmId(data.swarmId || data.swarm_id, reqEnv);
       if (!id) throw new Error('No active swarm');
       const state = board.getSwarmState(id, { env: reqEnv });
-      const { visual, ...selection } = resolveEngineAndVariant({ engine: data.engine || (data.variant ? undefined : 'codex'), variant: data.variant, model: data.model, profile: data.profile, extraArgs: data.extra_args }, { repoRoot: state.repoRoot, env: reqEnv });
-      const engine = selection.engine;
+      const { visual, ...selection } = resolveEngineAndVariant({
+        engine: data.engine || (data.variant ? undefined : 'codex'),
+        variant: data.variant,
+        model: data.model,
+        profile: data.profile,
+        capability: data.capability,
+        extraArgs: data.extra_args ?? data.extraArgs,
+      }, { repoRoot: state.repoRoot, env: reqEnv });
       const workspace = provisionWorkspace({ mode: data.workspace || 'inherit', repoRoot: state.repoRoot, swarmId: id, memberName: data.name, env: reqEnv });
       let result;
       try {
         result = await board.addMember(id, {
-          name: data.name, ...selection, brief: data.brief,
-          channel: data.channel || undefined, ...workspace, env: reqEnv,
+          name: data.name,
+          ...selection,
+          brief: data.brief,
+          channel: data.channel || undefined,
+          ...workspace,
+          env: reqEnv,
         });
       } catch (error) {
         cleanupWorkspace({ ...workspace, repoRoot: state.repoRoot, env: reqEnv });
         throw error;
       }
-      if (engine !== 'antigravity') {
+      if (selection.engine !== 'antigravity' && !booleanValue(data.no_spawn ?? false, 'no_spawn')) {
         result.wakeup = triggerWorkerWakeup({ swarmId: id, memberName: data.name, env: reqEnv });
       }
       return result;
     },
   };
-  const common = ['swarmId', 'swarm_id', 'conversationId'];
+
+  const common = ['swarmId', 'swarm_id', 'conversationId', 'conversation_id'];
   const fields = {
-    getProviders: [], saveVariant: ['engine', 'variant'], removeVariant: ['engine', 'id'], saveCustomProvider: ['provider'],
-    getSwarm: [...common, 'since_seq', 'since', 'etag', 'omitRaw'],
+    getProviders: [],
+    getProviderModels: ['engine', 'refresh'],
+    saveVariant: ['engine', 'variant'],
+    removeVariant: ['engine', 'id'],
+    toggleProvider: ['engine', 'enabled'],
+    saveCustomProvider: ['provider'],
+    getSwarm: [...common, 'since', 'since_seq', 'tail', 'known', 'rosterKey', 'etag', 'omitRaw', 'raw', 'rawTab'],
+    getSwarmMessages: [...common, 'before', 'beforeSeq', 'before_seq', 'rosterKey', 'limit'],
     getRaw: common,
     getWorkerDetail: [...common, 'name', 'log_limit', 'include_diff'],
-    postCoordinator: [...common, 'text'],
+    postCoordinator: [...common, 'text', 'channel', 'task_state', 'taskState', 'blocked_on', 'blockedOn', 'task_updates', 'taskUpdates'],
     directMessage: [...common, 'name', 'text'],
-    workerAction: [...common, 'name', 'action', 'engine', 'variant', 'profile', 'model', 'resetSession'],
-    addWorker: [...common, 'name', 'engine', 'variant', 'profile', 'extra_args', 'model', 'brief', 'workspace', 'channel'],
+    workerAction: [...common, 'name', 'action', 'engine', 'variant', 'profile', 'model', 'capability', 'resetSession', 'task_state', 'taskState', 'blocked_on', 'blockedOn', 'note', 'plan', 'goal', 'tasks', 'threads'],
+    addWorker: [...common, 'name', 'engine', 'variant', 'profile', 'extra_args', 'extraArgs', 'model', 'brief', 'workspace', 'channel', 'capability', 'no_spawn'],
   };
-  const required = { saveVariant: ['engine'], removeVariant: ['engine', 'id'], getWorkerDetail: ['name'], postCoordinator: ['text'], directMessage: ['name', 'text'], workerAction: ['action'], addWorker: ['name', 'brief'] };
+  const required = {
+    saveVariant: ['engine'],
+    removeVariant: ['engine', 'id'],
+    toggleProvider: ['engine'],
+    getWorkerDetail: ['name'],
+    postCoordinator: ['text'],
+    directMessage: ['name', 'text'],
+    workerAction: ['action'],
+    addWorker: ['name', 'brief'],
+  };
+  const integerFields = new Set(['since', 'since_seq', 'tail', 'known', 'before', 'beforeSeq', 'before_seq', 'limit', 'log_limit']);
+  const booleanFields = new Set(['refresh', 'enabled', 'resetSession', 'include_diff', 'omitRaw', 'raw', 'rawTab', 'no_spawn']);
+  const arrayFields = new Set(['extra_args', 'extraArgs']);
+  const capabilities = new Set(['readonly', 'workspace', 'full']);
+  const workspaceModes = new Set(['inherit', 'share', 'branch']);
+
   return Object.fromEntries(Object.entries(api).map(([name, handler]) => [name, (input = {}) => {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Expected request object');
-    for (const key of Object.keys(input)) {
-      if (!fields[name].includes(key)) throw new Error('Unknown field ' + key);
-      const value = input[key];
-      if ((name === 'saveVariant' && key === 'variant') || (name === 'saveCustomProvider' && key === 'provider')) {
-        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Expected ' + key + ' object');
-      } else if (key === 'extra_args') {
-        if (!Array.isArray(value) || value.some(arg => typeof arg !== 'string')) throw new Error('Invalid extra_args');
-      } else if (['since_seq', 'since', 'log_limit'].includes(key)) {
-        const numeric = typeof value === 'number' || (typeof value === 'string' && /^\d+$/.test(value));
-        if (!numeric || !Number.isSafeInteger(Number(value)) || Number(value) < 0) throw new Error('Invalid ' + key);
-      } else if (['resetSession', 'include_diff', 'omitRaw'].includes(key)) {
-        if (![true, false, 'true', 'false', '1', '0'].includes(value)) throw new Error('Invalid ' + key);
-      } else if (typeof value !== 'string') throw new Error('Invalid ' + key);
+    for (const [key, value] of Object.entries(input)) {
+      if (!fields[name].includes(key)) throw new Error(`Unknown field ${key}`);
+      if (key === 'variant' && name === 'saveVariant' || ['provider', 'plan', 'goal', 'tasks', 'task_updates', 'taskUpdates'].includes(key)) objectValue(value, key);
+      else if (key === 'threads') { if (!Array.isArray(value)) throw new Error('Expected threads array'); }
+      else if (arrayFields.has(key) && (!Array.isArray(value) || value.some(arg => typeof arg !== 'string'))) throw new Error(`Invalid ${key}`);
+      else if (integerFields.has(key)) integerValue(value, key);
+      else if (booleanFields.has(key)) booleanValue(value, key);
+      else if (typeof value !== 'string') throw new Error(`Invalid ${key}`);
     }
-    for (const key of required[name] || []) if (typeof input[key] !== 'string' || !input[key].trim()) throw new Error(key + ' is required');
-    if (name === 'workerAction' && !['export', 'close', 'retry', 'switch', 'kill'].includes(input.action)) throw new Error('Unsupported action');
+    if (name === 'addWorker' && input.capability !== undefined && !capabilities.has(input.capability)) throw new Error('Invalid capability');
+    if (name === 'addWorker' && input.workspace !== undefined && !workspaceModes.has(input.workspace)) throw new Error('Invalid workspace');
+    for (const key of required[name] || []) {
+      if (typeof input[key] !== 'string' || !input[key].trim()) throw new Error(`${key} is required`);
+    }
+    if (name === 'saveVariant' && input.variant === undefined) throw new Error('variant is required');
+    if (name === 'saveCustomProvider' && input.provider === undefined) throw new Error('provider is required');
+    if (name === 'workerAction') {
+      const supported = ['export', 'plan', 'close', 'task', 'retry', 'switch', 'kill'];
+      if (!supported.includes(input.action)) throw new Error('Unsupported action');
+      if (['retry', 'switch', 'kill', 'task'].includes(input.action) && !input.name?.trim()) throw new Error('name is required');
+      if (input.action === 'task' && !(input.task_state || input.taskState)) throw new Error('task_state is required');
+      if (input.action === 'plan') {
+        if (input.plan !== undefined) objectValue(input.plan, 'plan');
+        else if (input.goal === undefined && input.tasks === undefined && input.threads === undefined) throw new Error('Expected plan object');
+      }
+    }
+    if (name === 'getSwarmMessages' && (input.before === undefined || (input.beforeSeq === undefined && input.before_seq === undefined))) throw new Error('before and beforeSeq are required');
     return handler(input);
   }]));
 }
-
 const API_ROUTES = [
   ['GET', '/api/providers', 'getProviders'],
+  ['GET', '/api/providers/models', 'getProviderModels'],
   ['POST', '/api/providers/variant', 'saveVariant'],
   ['DELETE', '/api/providers/variant', 'removeVariant'],
+  ['POST', '/api/providers/toggle', 'toggleProvider'],
   ['POST', '/api/providers/custom', 'saveCustomProvider'],
   ['GET', '/api/swarm', 'getSwarm'],
+  ['GET', '/api/swarm/messages', 'getSwarmMessages'],
   ['GET', '/api/swarm/raw', 'getRaw'],
   ['GET', '/api/worker', 'getWorkerDetail'],
   ['POST', '/api/post', 'postCoordinator'],
@@ -385,44 +549,115 @@ const API_ROUTES = [
   ['POST', '/api/worker/add', 'addWorker'],
 ];
 
+const LOOPBACK_HOST_RE = /^(?:localhost|127(?:\.(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)){3}|\[::1\])(?::(?:0|[1-9]\d{0,4}))?$/i;
+function isLoopbackHost(host) {
+  if (!LOOPBACK_HOST_RE.test(host)) return false;
+  try {
+    const hostname = new URL(`http://${host}`).hostname.toLowerCase();
+    return hostname === 'localhost' || hostname === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(hostname);
+  } catch {
+    return false;
+  }
+}
+const BOARD_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'none'; child-src 'none'";
+
+function assetContents(file) {
+  const target = path.join(uiDir, file);
+  if (existsSync(target)) return readFileSync(target, 'utf8');
+  throw new Error(`Missing sidecar UI asset: ${file}`);
+}
+
+function preloadScript(conversationId, token = '') {
+  return `(() => {\n  const token = ${JSON.stringify(token)};\n  const sidecar = {\n    conversationId: ${JSON.stringify(conversationId)},\n    fetch: (url, options = {}) => {\n      const headers = new Headers(options.headers || {});\n      const method = String(options.method || 'GET').toUpperCase();\n      if (token && !['GET', 'HEAD', 'OPTIONS'].includes(method)) headers.set('X-Bswarm-Token', token);\n      return window.fetch(url, { ...options, headers, credentials: 'same-origin' });\n    },\n  };\n  window.sidecar = Object.assign(window.sidecar || {}, sidecar);\n})();\n`;
+}
+
 function registerRoutes(app, api, { SidecarResponse }) {
-  app.page('/', () => readFileSync(path.join(uiDir, 'index.html'), 'utf8'));
+  app.page('/', () => assetContents('index.html'));
+  app.api('/preload.js', data => new SidecarResponse(preloadScript(data?.conversationId || '', ''), {
+    contentType: 'application/javascript; charset=utf-8',
+  }), 'GET');
   for (const [route, [file, contentType]] of Object.entries(STATIC)) {
-    app.api(route, () => new SidecarResponse(readFileSync(path.join(uiDir, file), 'utf8'), { contentType }), 'GET');
+    app.api(route, () => new SidecarResponse(assetContents(file), { contentType }), 'GET');
   }
   for (const [method, route, handler] of API_ROUTES) app.api(route, data => api[handler](data), method);
 }
 
 export function createStandaloneServer({ env = process.env, api = createBoardApiHandler({ env }) } = {}) {
+  const token = env.BSWARM_STANDALONE_TOKEN || '';
   return createServer(async (req, res) => {
-    const send = (status, type, body) => { res.writeHead(status, { 'Content-Type': type, 'X-Content-Type-Options': 'nosniff' }); res.end(body); };
+    const send = (status, contentType, body) => {
+      if (res.headersSent) return;
+      res.writeHead(status, {
+        'Content-Type': contentType,
+        'Content-Security-Policy': BOARD_CSP,
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'same-origin',
+      });
+      res.end(body);
+    };
+    const sendJson = (status, value) => send(status, 'application/json; charset=utf-8', JSON.stringify(value));
     try {
-      const url = new URL(req.url, 'http://127.0.0.1');
-      if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) return send(403, 'application/json', JSON.stringify({ error: 'Invalid origin' }));
-      if (req.method === 'GET' && url.pathname === '/') return send(200, 'text/html; charset=utf-8', readFileSync(path.join(uiDir, 'index.html'), 'utf8'));
-      if (req.method === 'GET' && url.pathname === '/preload.js') return send(200, 'application/javascript; charset=utf-8', 'window.sidecar = { conversationId: new URLSearchParams(location.search).get("conversationId") || "", fetch: (url, options) => fetch(url, options) };');
-      if (req.method === 'GET' && Object.hasOwn(STATIC, url.pathname)) {
-        const [file, type] = STATIC[url.pathname];
-        return send(200, type, readFileSync(path.join(uiDir, file), 'utf8'));
+      const host = req.headers.host || '';
+      if (!isLoopbackHost(host)) return sendJson(403, { error: 'Loopback Host required' });
+      const fetchSite = req.headers['sec-fetch-site'];
+      if (fetchSite && fetchSite.toLowerCase() === 'cross-site') return sendJson(403, { error: 'Cross-site request denied' });
+      const origin = req.headers.origin;
+      if (origin) {
+        let parsedOrigin;
+        try { parsedOrigin = new URL(origin); } catch { return sendJson(403, { error: 'Invalid origin' }); }
+        if (parsedOrigin.protocol !== 'http:' || parsedOrigin.host.toLowerCase() !== host.toLowerCase()) {
+          return sendJson(403, { error: 'Invalid origin' });
+        }
       }
-      const route = API_ROUTES.find(([method, routePath]) => req.method === method && url.pathname === routePath);
-      if (!route) return send(API_ROUTES.some(([, routePath]) => routePath === url.pathname) ? 405 : 404, 'application/json', JSON.stringify({ error: 'Unknown route or method' }));
-      let body = '';
-      for await (const chunk of req) {
-        body += chunk;
-        if (Buffer.byteLength(body) > 65536) return send(413, 'application/json', JSON.stringify({ error: 'Request body exceeds 64 KB' }));
+      const url = new URL(req.url, `http://${host}`);
+      if (url.pathname === '/' && req.method === 'GET') return send(200, 'text/html; charset=utf-8', assetContents('index.html'));
+      if (url.pathname === '/preload.js' && req.method === 'GET') {
+        const conversationId = url.searchParams.get('conversationId') || env.ANTIGRAVITY_CONVERSATION_ID || '';
+        return send(200, 'application/javascript; charset=utf-8', preloadScript(conversationId, token));
       }
-      if (body && !/^application\/json\b/i.test(req.headers['content-type'] || '')) return send(415, 'application/json', JSON.stringify({ error: 'Expected application/json' }));
-      const data = body ? JSON.parse(body) : {};
-      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Expected request object');
-      const result = await api[route[2]]({ ...Object.fromEntries(url.searchParams), ...data });
-      send(200, 'application/json; charset=utf-8', JSON.stringify(result));
+      const staticEntry = STATIC[url.pathname];
+      if (staticEntry && req.method === 'GET') {
+        const [file, contentType] = staticEntry;
+        return send(200, contentType, assetContents(file));
+      }
+      const route = API_ROUTES.find(([method, routePath]) => method === req.method && routePath === url.pathname);
+      if (!route) {
+        const knownApiPath = API_ROUTES.some(([, routePath]) => routePath === url.pathname);
+        const knownStaticPath = url.pathname === '/' || url.pathname === '/preload.js'
+          || Object.hasOwn(STATIC, url.pathname);
+        return sendJson(knownApiPath || knownStaticPath ? 405 : 404, { error: knownApiPath || knownStaticPath ? 'Method not allowed' : 'Unknown route' });
+      }
+      if (route[0] !== 'GET' && token && req.headers['x-bswarm-token'] !== token) {
+        return sendJson(403, { error: 'Invalid standalone token' });
+      }
+      let body = Buffer.alloc(0);
+      if (route[0] !== 'GET') {
+        if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) {
+          return sendJson(415, { error: 'Expected application/json' });
+        }
+        if (Number(req.headers['content-length']) > 65536) return sendJson(413, { error: 'Request body exceeds 64 KB' });
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of req) {
+          size += chunk.length;
+          if (size > 65536) return sendJson(413, { error: 'Request body exceeds 64 KB' });
+          chunks.push(chunk);
+        }
+        body = Buffer.concat(chunks);
+      }
+      const query = Object.fromEntries(url.searchParams);
+      let data = {};
+      if (body.length) {
+        data = JSON.parse(body.toString('utf8'));
+        if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Expected request object');
+      }
+      const result = await api[route[2]]({ ...query, ...data });
+      return sendJson(200, result);
     } catch (error) {
-      send(400, 'application/json; charset=utf-8', JSON.stringify({ error: redactSecrets(error.message) }));
+      return sendJson(400, { error: redactSecrets(error?.message || String(error)) });
     }
   });
 }
-
 async function startSidecar() {
   const wake = createWakeWatcher().start();
   for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => { void wake.stop(); });

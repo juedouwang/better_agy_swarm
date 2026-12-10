@@ -3,7 +3,7 @@
   "args": ["main.mjs"],
   "restart_policy": "always",
   "display_name": "Better Swarm",
-  "description": "Live multi-engine Swarm Board (Hive, Board, Members, Agents, Raw, and Worker Inspector) plus event-driven coordinator wakeups.",
+  "description": "MIT v0.4 multi-engine Swarm Board API, standalone HTTP server, web UI, and event-driven coordinator wakeups.",
   "has_web_ui": true,
   "agent_permissions": {
     "allows_user_interactions": false

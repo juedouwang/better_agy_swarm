@@ -23,7 +23,14 @@ function fixture(t, { git = false } = {}) {
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const repo = path.join(temp, 'repo');
   mkdirSync(repo);
-  const env = { ...process.env, BSWARM_DATA_DIR: path.join(temp, 'data') };
+  const env = {
+    ...process.env,
+    HOME: temp,
+    USERPROFILE: temp,
+    APPDATA: path.join(temp, 'appdata'),
+    PLUGIN_DATA: path.join(temp, 'plugin'),
+    BSWARM_DATA_DIR: path.join(temp, 'data'),
+  };
   delete env.BSWARM_SWARM_ID;
   delete env.BSWARM_AGENT;
   delete env.BSWARM_WORKER;

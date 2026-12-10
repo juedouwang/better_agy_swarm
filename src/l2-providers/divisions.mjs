@@ -5,6 +5,20 @@ import { DEPARTMENTS } from '../l0-foundation/board-routing.mjs';
 import { providerSummary, resolveEngineAndVariant } from './registry.mjs';
 
 const VALID_DEPARTMENTS = new Set(DEPARTMENTS);
+const BUSINESS_DEPARTMENTS = ['idea', 'builder', 'inspector'];
+
+function normalizeAssignmentSpec(spec) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return null;
+  if (typeof spec.engine !== 'string' || !spec.engine.trim()) return null;
+  const out = {
+    engine: spec.engine.trim(),
+    variant: typeof spec.variant === 'string' && spec.variant.trim() ? spec.variant.trim() : null,
+  };
+  for (const field of ['model', 'profile', 'reasoningEffort', 'label']) {
+    if (typeof spec[field] === 'string' && spec[field].trim()) out[field] = spec[field].trim();
+  }
+  return out;
+}
 
 export const DIVISION_CATALOG = Object.freeze([
   Object.freeze({
@@ -75,12 +89,9 @@ function readUserAssignments(options) {
   const src = raw.assignments && typeof raw.assignments === 'object' && !Array.isArray(raw.assignments) ? raw.assignments : {};
   const out = {};
   for (const [dept, spec] of Object.entries(src)) {
-    if (!VALID_DEPARTMENTS.has(dept) || !spec || typeof spec !== 'object' || Array.isArray(spec)) continue;
-    if (typeof spec.engine !== 'string' || !spec.engine.trim()) continue;
-    out[dept] = {
-      engine: spec.engine.trim(),
-      variant: typeof spec.variant === 'string' && spec.variant.trim() ? spec.variant.trim() : null,
-    };
+    if (!VALID_DEPARTMENTS.has(dept)) continue;
+    const normalized = normalizeAssignmentSpec(spec);
+    if (normalized) out[dept] = normalized;
   }
   return out;
 }
@@ -102,18 +113,15 @@ export function readDivisionConfig({ repoRoot, env = process.env } = {}) {
         delete assignments[dept];
         continue;
       }
-      if (typeof spec.engine !== 'string' || !spec.engine.trim()) continue;
-      assignments[dept] = {
-        engine: spec.engine.trim(),
-        variant: typeof spec.variant === 'string' && spec.variant.trim() ? spec.variant.trim() : null,
-      };
+      const normalized = normalizeAssignmentSpec(spec);
+      if (normalized) assignments[dept] = normalized;
     }
   }
   return { assignments };
 }
 
-export function divisionSummary({ repoRoot, env = process.env } = {}) {
-  const providers = providerSummary({ repoRoot, env, includeUnavailable: true });
+export function divisionSummary({ repoRoot, env = process.env, providers: suppliedProviders } = {}) {
+  const providers = suppliedProviders || providerSummary({ repoRoot, env, includeUnavailable: true });
   const config = readDivisionConfig({ repoRoot, env });
   const byEngine = new Map(providers.map(p => [p.id, p]));
 
@@ -129,43 +137,57 @@ export function divisionSummary({ repoRoot, env = process.env } = {}) {
     }
     const prov = byEngine.get(assigned.engine) || null;
     const variantObj = prov
-      ? ((assigned.variant ? prov.variants?.find(v => v.id === assigned.variant) : null) || prov.variants?.find(v => v.enabled !== false) || prov.variants?.[0] || null)
+      ? (assigned.variant
+        ? (prov.variants?.find(v => v.id === assigned.variant) || null)
+        : (assigned.model ? null : (prov.variants?.find(v => v.enabled !== false) || prov.variants?.[0] || null)))
       : null;
     const provEnabled = Boolean(prov && prov.enabled !== false);
     const provAvailable = Boolean(prov && (prov.native || prov.available));
-    const varEnabled = Boolean(variantObj && variantObj.enabled !== false);
-    const variantExists = !assigned.variant || Boolean(prov?.variants?.some(v => v.id === assigned.variant));
+    const variantExists = !assigned.variant || Boolean(variantObj);
+    const varEnabled = assigned.variant ? Boolean(variantObj && variantObj.enabled !== false) : true;
     const ready = provEnabled && provAvailable && varEnabled && variantExists;
+    const resolvedModel = assigned.model || variantObj?.model || null;
+    const resolvedVariant = assigned.variant || (assigned.model ? null : (variantObj?.id || null));
+    const resolvedLabel = assigned.label || (resolvedVariant ? (variantObj?.label || variantObj?.id || resolvedVariant) : (resolvedModel || prov?.id || assigned.engine));
 
     return {
       ...meta,
-      assignment: { engine: assigned.engine, variant: variantObj?.id || assigned.variant || null },
+      assignment: {
+        engine: assigned.engine,
+        variant: resolvedVariant,
+        ...(resolvedModel ? { model: resolvedModel } : {}),
+        ...(assigned.profile ? { profile: assigned.profile } : {}),
+        ...(assigned.reasoningEffort ? { reasoningEffort: assigned.reasoningEffort } : {}),
+        ...(assigned.label ? { label: assigned.label } : {}),
+      },
       resolved: prov ? {
         engine: prov.id,
         engineLabel: prov.id,
-        variant: variantObj?.id || assigned.variant || null,
-        variantLabel: variantObj?.label || variantObj?.id || assigned.variant || prov.id,
-        model: variantObj?.model || null,
-        profile: variantObj?.profile || null,
-        reasoningEffort: variantObj?.reasoningEffort || null,
+        variant: resolvedVariant,
+        variantLabel: resolvedLabel,
+        model: resolvedModel,
+        profile: assigned.profile || variantObj?.profile || null,
+        reasoningEffort: assigned.reasoningEffort || variantObj?.reasoningEffort || null,
         capability: variantObj?.capability || meta.recommendedCapability,
         accent: variantObj?.accent || meta.accent,
         visual: prov.visual || null,
         available: provAvailable,
         enabled: provEnabled && varEnabled && variantExists,
+        locked: meta.id !== 'listener' && ready,
       } : {
         engine: assigned.engine,
         engineLabel: assigned.engine,
-        variant: assigned.variant || null,
-        variantLabel: assigned.variant || assigned.engine,
-        model: null,
-        profile: null,
-        reasoningEffort: null,
+        variant: resolvedVariant,
+        variantLabel: resolvedLabel,
+        model: resolvedModel,
+        profile: assigned.profile || null,
+        reasoningEffort: assigned.reasoningEffort || null,
         capability: meta.recommendedCapability,
         accent: meta.accent,
         visual: null,
         available: false,
         enabled: false,
+        locked: false,
       },
       effectiveMode: ready ? 'assigned' : 'unavailable',
     };
@@ -179,15 +201,36 @@ export async function saveDivisionAssignment(department, assignment, { repoRoot,
   const filePath = divisionConfigPath({ env });
   return withDirLock(`${filePath}.lock`, () => {
     const assignments = readUserAssignments({ env });
-    if (!assignment || (!assignment.engine && !assignment.variant)) {
+    if (!assignment || (!assignment.engine && !assignment.variant && !assignment.model)) {
       delete assignments[department];
     } else {
       if (typeof assignment !== 'object' || Array.isArray(assignment)) throw new Error('Invalid division assignment');
+      const hasExplicitVariant = typeof assignment.variant === 'string' && Boolean(assignment.variant.trim());
+      const cleanLabel = assignment.label == null ? '' : String(assignment.label).trim();
+      if (cleanLabel && (cleanLabel.length > 120 || /[\0\r\n]/.test(cleanLabel))) throw new Error('Invalid division label');
       const sel = resolveEngineAndVariant(
-        { engine: assignment.engine, variant: assignment.variant || undefined },
+        {
+          engine: assignment.engine || undefined,
+          variant: hasExplicitVariant ? assignment.variant.trim() : undefined,
+          model: assignment.model || undefined,
+          profile: assignment.profile || undefined,
+          reasoningEffort: assignment.reasoningEffort || undefined,
+        },
         { repoRoot, env },
       );
-      assignments[department] = { engine: sel.engine, variant: sel.variant };
+      const hasDirectOverrides = Boolean(assignment.model || assignment.profile || assignment.reasoningEffort || cleanLabel);
+      if (hasExplicitVariant && !hasDirectOverrides) {
+        assignments[department] = { engine: sel.engine, variant: sel.variant };
+      } else {
+        assignments[department] = {
+          engine: sel.engine,
+          variant: hasExplicitVariant ? sel.variant : null,
+          ...(sel.model ? { model: sel.model } : {}),
+          ...(sel.profile ? { profile: sel.profile } : {}),
+          ...(sel.reasoningEffort ? { reasoningEffort: sel.reasoningEffort } : {}),
+          ...(cleanLabel ? { label: cleanLabel } : {}),
+        };
+      }
     }
     writeJsonAtomic(filePath, { assignments }, { mode: 0o600 });
     return divisionSummary({ repoRoot, env });
@@ -200,6 +243,76 @@ export async function resetDivisionAssignments({ repoRoot, env = process.env } =
     writeJsonAtomic(filePath, { assignments: {} }, { mode: 0o600 });
     return divisionSummary({ repoRoot, env });
   });
+}
+
+function normOpt(value) {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+export function enforceDivisionPolicy(request = {}, { repoRoot, env = process.env, providers: suppliedProviders, allowUnassignedBypass = false } = {}) {
+  const providers = suppliedProviders || providerSummary({ repoRoot, env, includeUnavailable: true });
+  const summary = divisionSummary({ repoRoot, env, providers });
+  const lockedBusiness = summary.filter(d => BUSINESS_DEPARTMENTS.includes(d.id) && d.effectiveMode !== 'queen');
+  const department = normOpt(request.department);
+
+  if (!department) {
+    if (!allowUnassignedBypass && lockedBusiness.length > 0) {
+      const desc = lockedBusiness.map(d => `${d.id}(${d.name})`).join(', ');
+      throw new Error(`Division lock active (${desc}). You must specify department (idea | builder | inspector) when spawning workers.`);
+    }
+    return { locked: false, department: null, enforced: null, defaults: {} };
+  }
+  if (!VALID_DEPARTMENTS.has(department)) throw new Error(`Invalid department: ${department}`);
+
+  const item = summary.find(d => d.id === department);
+  const defaults = {
+    capability: request.capability || item.recommendedCapability,
+    workspace: request.workspace || item.recommendedWorkspace,
+  };
+
+  if (item.effectiveMode === 'unavailable') {
+    const spec = `${item.assignment?.engine || 'unknown'}${item.assignment?.variant ? '/' + item.assignment.variant : ''}${item.assignment?.model ? ' (' + item.assignment.model + ')' : ''}`;
+    throw new Error(`Division lock: department "${item.id}" (${item.name}) is assigned to ${spec}, which is currently unavailable. Ask the user to update or reset it in the 分工 tab.`);
+  }
+
+  if (item.effectiveMode === 'assigned' && item.resolved) {
+    const r = item.resolved;
+    const reqEngine = normOpt(request.engine);
+    const reqVariant = normOpt(request.variant);
+    const reqModel = normOpt(request.model);
+    const reqProfile = normOpt(request.profile);
+    const reqEffort = normOpt(request.reasoningEffort);
+    const inferredEngine = reqEngine || (reqVariant
+      ? providers.find(p => p.variants?.some(v => v.id === reqVariant))?.id || null
+      : null);
+
+    const mismatch = (inferredEngine && inferredEngine !== r.engine)
+      || (reqVariant && (!r.variant || reqVariant !== r.variant))
+      || (request.model !== undefined && (reqModel || null) !== (r.model || null))
+      || (request.profile !== undefined && (reqProfile || null) !== (r.profile || null))
+      || (request.reasoningEffort !== undefined && (reqEffort || null) !== (r.reasoningEffort || null));
+
+    if (mismatch) {
+      const lockedSpec = [r.engine, r.variantLabel || r.variant || r.model, r.reasoningEffort].filter(Boolean).join(' / ');
+      throw new Error(`Division lock: department "${item.id}" (${item.name}) is locked to ${lockedSpec}. Omit engine/variant/model or match the locked division assignment.`);
+    }
+
+    const enforced = {
+      engine: r.engine,
+      ...(r.variant ? { variant: r.variant } : {}),
+      ...(r.model ? { model: r.model } : {}),
+      ...(r.profile ? { profile: r.profile } : {}),
+      ...(r.reasoningEffort ? { reasoningEffort: r.reasoningEffort } : {}),
+    };
+    return {
+      locked: true,
+      department: item.id,
+      enforced,
+      defaults: { ...defaults, ...enforced },
+    };
+  }
+
+  return { locked: false, department: item.id, enforced: null, defaults };
 }
 
 export function resolveDepartmentDefaults(department, explicitArgs = {}, { repoRoot, env = process.env } = {}) {
@@ -218,6 +331,9 @@ export function resolveDepartmentDefaults(department, explicitArgs = {}, { repoR
   if (!hasExplicitModelSpec && item.effectiveMode === 'assigned' && item.resolved?.engine) {
     out.engine = item.resolved.engine;
     if (item.resolved.variant) out.variant = item.resolved.variant;
+    if (item.resolved.model) out.model = item.resolved.model;
+    if (item.resolved.profile) out.profile = item.resolved.profile;
+    if (item.resolved.reasoningEffort) out.reasoningEffort = item.resolved.reasoningEffort;
   }
   return out;
 }

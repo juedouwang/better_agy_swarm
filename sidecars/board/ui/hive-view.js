@@ -881,6 +881,7 @@
         <div class="ov-queen-top"><strong>🎧 监听蜂</strong><span class="bs-tag ok">同声传译 · ${listenerMember.listenerChatCount || 0} 条</span></div>
         <div class="ov-queen-sub">点击打开人话群聊监工窗口（${esc(ENGINE_LABEL[listenerMember.engine] || listenerMember.engine)}${listenerMember.model ? ` · ${esc(listenerMember.model)}` : ''}）</div>
       </div>
+      <span class="ov-listener-cta" aria-hidden="true">打开群聊 ↗</span>
     </button>` : '';
     const queenHtml = coordMember ? `<div class="ov-top-pair${listenerTopCard ? ' has-listener' : ''}">
       <div class="ov-queen-card">
@@ -1386,15 +1387,16 @@
                   ? orthoDispatchPath(pCoord.x, y1, yBus, pw.x, y2, false)
                   : `M${pw.x},${yBus} L${pw.x},${y2}`);
             const stroke = isIssuesMode
-              ? 'rgba(226,168,75,0.68)'
+              ? 'var(--sw-honey)'
               : isSel
-                ? '#8b9cf7'
+                ? 'var(--sw-primary)'
                 : (cp ? 'rgba(148,163,184,0.36)' : 'rgba(148,163,184,0.13)');
+            const strokeOp = isIssuesMode ? ' stroke-opacity="0.72"' : '';
             const sw = isSel ? 1.85 : (cp ? 1.2 : 0.95);
             tethers.push(`<g class="hv-edge${isSel ? ' is-selected' : ''}" data-edge-a="coordinator" data-edge-b="${esc(item.name)}" data-edge-seq="${cp?.lastSeq || ''}">
               <path d="${pathD}" fill="none" stroke="transparent" stroke-width="14"/>
-              <path class="hv-edge-vis" d="${pathD}" fill="none" stroke="${stroke}" stroke-width="${sw}" stroke-linecap="round"/>
-              <circle cx="${pw.x}" cy="${y2}" r="2.4" fill="${isSel ? '#8b9cf7' : (cp ? 'rgba(148,163,184,0.62)' : 'rgba(148,163,184,0.28)')}"/>
+              <path class="hv-edge-vis" d="${pathD}" fill="none" stroke="${stroke}"${strokeOp} stroke-width="${sw}" stroke-linecap="round"/>
+              <circle cx="${pw.x}" cy="${y2}" r="2.4" fill="${isSel ? 'var(--sw-primary)' : (cp ? 'rgba(148,163,184,0.62)' : 'rgba(148,163,184,0.28)')}"/>
             </g>`);
 
             const isLatestUp = latestSender === item.name && latestTargets.includes('coordinator');
@@ -1527,7 +1529,8 @@
         }
 
         const hot = isSel || idx === 0;
-        const stroke = isSel ? '#38bdf8' : (hot ? 'rgba(56,189,248,0.82)' : 'rgba(139,156,247,0.48)');
+        const stroke = isSel || hot ? 'var(--sw-peer)' : 'var(--sw-primary)';
+        const strokeOp = isSel ? 1 : (hot ? 0.82 : 0.52);
         const sw = isSel ? 2.15 : (hot ? 1.7 : 1.3);
         const showLabel = isSel || labelUsed < budgets.labelCap;
         if (showLabel) labelUsed++;
@@ -1536,15 +1539,15 @@
         const pillW = Math.max(30, badgeTxt.length * 6.8 + 12);
         const pillHtml = showLabel
           ? `<g class="hv-edge-pill">
-              <rect x="${(lx - pillW / 2).toFixed(1)}" y="${(ly - 8.5).toFixed(1)}" width="${pillW.toFixed(1)}" height="17" rx="8.5" fill="var(--sw-card)" stroke="${isSel ? '#38bdf8' : 'rgba(56,189,248,0.52)'}" stroke-width="${isSel ? 1.4 : 1}"/>
-              <text x="${lx.toFixed(1)}" y="${(ly + 3).toFixed(1)}" text-anchor="middle" fill="${isSel ? '#38bdf8' : 'var(--sw-fg-2)'}" font-size="9.5" font-family="var(--sw-mono)" font-weight="600">${esc(badgeTxt)}</text>
+              <rect x="${(lx - pillW / 2).toFixed(1)}" y="${(ly - 8.5).toFixed(1)}" width="${pillW.toFixed(1)}" height="17" rx="8.5" fill="var(--sw-card)" stroke="var(--sw-peer)" stroke-opacity="${isSel ? 1 : 0.54}" stroke-width="${isSel ? 1.4 : 1}"/>
+              <text x="${lx.toFixed(1)}" y="${(ly + 3).toFixed(1)}" text-anchor="middle" fill="${isSel ? 'var(--sw-peer)' : 'var(--sw-fg-2)'}" font-size="9.5" font-family="var(--sw-mono)" font-weight="600">${esc(badgeTxt)}</text>
             </g>`
           : '';
 
         peerArcs.push(`<g class="hv-edge${isSel ? ' is-selected' : ''}" data-edge-a="${esc(pair.a)}" data-edge-b="${esc(pair.b)}" data-edge-seq="${pair.lastSeq}">
           <title>@${esc(pair.a)} ↔ @${esc(pair.b)} · ${pair.count} 次协作 (最新 #${pair.lastSeq})</title>
           <path d="${pathD}" fill="none" stroke="transparent" stroke-width="14"/>
-          <path class="hv-edge-vis" d="${pathD}" fill="none" stroke="${stroke}" stroke-width="${sw}" marker-start="url(#hv-dot-peer)" marker-end="url(#hv-dot-peer)"/>
+          <path class="hv-edge-vis" d="${pathD}" fill="none" stroke="${stroke}" stroke-opacity="${strokeOp}" stroke-width="${sw}" marker-start="url(#hv-dot-peer)" marker-end="url(#hv-dot-peer)"/>
           ${pillHtml}
         </g>`);
 
@@ -1570,8 +1573,8 @@
         const mx = (dep.pFrom.x + dep.pTo.x) / 2;
         const my = Math.min(dep.pFrom.y, dep.pTo.y) - 32;
         return `<g class="hv-dep">
-          <path d="M${dep.pFrom.x},${dep.pFrom.y - cardHalfH} Q${mx.toFixed(1)},${my.toFixed(1)} ${dep.pTo.x},${dep.pTo.y}" fill="none" stroke="#e2a84b" stroke-width="1.65" stroke-dasharray="5 3" marker-end="url(#hv-arrow-wait)"/>
-          <text x="${mx.toFixed(1)}" y="${(my - 4).toFixed(1)}" text-anchor="middle" fill="#e2a84b" font-size="9.5" font-weight="600">等待 @${esc(dep.to)}</text>
+          <path d="M${dep.pFrom.x},${dep.pFrom.y - cardHalfH} Q${mx.toFixed(1)},${my.toFixed(1)} ${dep.pTo.x},${dep.pTo.y}" fill="none" stroke="var(--sw-honey)" stroke-width="1.65" stroke-dasharray="5 3" marker-end="url(#hv-arrow-wait)"/>
+          <text x="${mx.toFixed(1)}" y="${(my - 4).toFixed(1)}" text-anchor="middle" fill="var(--sw-honey)" font-size="9.5" font-weight="600">等待 @${esc(dep.to)}</text>
         </g>`;
       });
 
@@ -1581,12 +1584,12 @@
       const emptyModeCallout = (isPeerMode && !chosenPeers.length)
         ? `<g class="hv-empty-pill"><rect x="${calloutX.toFixed(1)}" y="${(h - 36).toFixed(1)}" width="${calloutW}" height="24" rx="12" fill="var(--sw-card)" stroke="var(--sw-line)"/><text x="${calloutCx.toFixed(1)}" y="${(h - 20).toFixed(1)}" text-anchor="middle" fill="var(--sw-fg-muted)" font-size="${narrow ? 10 : 11}">${narrow ? '蜂王单线调度 · 暂无工蜂 @ 互审连线' : '当前蜂群为蜂王单线调度 · 暂无工蜂间 @ 点对点互审连线'}</text></g>`
         : (isIssuesMode && !issueSet.size)
-          ? `<g class="hv-empty-pill"><rect x="${(narrow ? 12 : cx - 144).toFixed(1)}" y="${(h - 36).toFixed(1)}" width="288" height="24" rx="12" fill="var(--sw-card)" stroke="rgba(95,184,138,0.4)"/><text x="${(narrow ? 156 : cx).toFixed(1)}" y="${(h - 20).toFixed(1)}" text-anchor="middle" fill="#5fb88a" font-size="${narrow ? 10 : 11}">✓ 当前协作流健康，暂无阻塞或运行异常成员</text></g>`
+          ? `<g class="hv-empty-pill"><rect x="${(narrow ? 12 : cx - 144).toFixed(1)}" y="${(h - 36).toFixed(1)}" width="288" height="24" rx="12" fill="var(--sw-card)" stroke="rgba(95,184,138,0.4)"/><text x="${(narrow ? 156 : cx).toFixed(1)}" y="${(h - 20).toFixed(1)}" text-anchor="middle" fill="var(--sw-success)" font-size="${narrow ? 10 : 11}">✓ 当前协作流健康，暂无阻塞或运行异常成员</text></g>`
           : '';
 
       svgEl.innerHTML = `<defs>
-        <marker id="hv-dot-peer" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="4.5" markerHeight="4.5"><circle cx="4" cy="4" r="2.8" fill="#38bdf8"/></marker>
-        <marker id="hv-arrow-wait" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse"><path d="M0,1 L10,5 L0,9 z" fill="#e2a84b"/></marker>
+        <marker id="hv-dot-peer" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="4.5" markerHeight="4.5"><circle cx="4" cy="4" r="2.8" fill="var(--sw-peer)"/></marker>
+        <marker id="hv-arrow-wait" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse"><path d="M0,1 L10,5 L0,9 z" fill="var(--sw-honey)"/></marker>
       </defs>
       ${tethers.join('')}
       ${peerArcs.join('')}
@@ -2036,9 +2039,9 @@
       const tx = omt * omt * p1.x + 2 * omt * t * mx + t * t * endPt.x;
       const ty = omt * omt * p1.y + 2 * omt * t * my + t * t * endPt.y;
       return `<g class="hv-gedge" data-edge-from="${esc(e.from)}" data-edge-to="${esc(e.to)}" data-edge-seq="${lastSeq}" style="cursor:pointer">
-        <path d="M${p1.x},${p1.y} Q${mx.toFixed(1)},${my.toFixed(1)} ${endPt.x.toFixed(1)},${endPt.y.toFixed(1)}" fill="none" stroke="${hot ? '#8b9cf7' : 'rgba(148,163,184,0.44)'}" stroke-width="${sw}" ${e.direct === 0 ? 'stroke-dasharray="4 4"' : ''} marker-end="url(#gr-arrow-${hot ? 'hot' : 'dim'})"/>
-        <circle cx="${tx.toFixed(1)}" cy="${ty.toFixed(1)}" r="10.5" fill="var(--sw-card)" stroke="${hot ? '#8b9cf7' : 'rgba(148,163,184,0.38)'}"/>
-        <text x="${tx.toFixed(1)}" y="${(ty + 3.5).toFixed(1)}" text-anchor="middle" fill="${hot ? '#8b9cf7' : 'var(--sw-fg-2)'}" font-size="9.5" font-weight="600">${e.count}</text>
+        <path d="M${p1.x},${p1.y} Q${mx.toFixed(1)},${my.toFixed(1)} ${endPt.x.toFixed(1)},${endPt.y.toFixed(1)}" fill="none" stroke="${hot ? 'var(--sw-primary)' : 'rgba(148,163,184,0.44)'}" stroke-width="${sw}" ${e.direct === 0 ? 'stroke-dasharray="4 4"' : ''} marker-end="url(#gr-arrow-${hot ? 'hot' : 'dim'})"/>
+        <circle cx="${tx.toFixed(1)}" cy="${ty.toFixed(1)}" r="10.5" fill="var(--sw-card)" stroke="${hot ? 'var(--sw-primary)' : 'rgba(148,163,184,0.38)'}"/>
+        <text x="${tx.toFixed(1)}" y="${(ty + 3.5).toFixed(1)}" text-anchor="middle" fill="${hot ? 'var(--sw-primary)' : 'var(--sw-fg-2)'}" font-size="9.5" font-weight="600">${e.count}</text>
       </g>`;
     }).join('');
 
@@ -2048,11 +2051,11 @@
       const st = rec.visualState || 'idle';
       const isSel = state.selected === m.name;
       const isCoord = m.name === 'coordinator' || m.role === 'coordinator';
-      const accent = isCoord ? '#e2a84b' : safeHex(m.variantAccent || m.visual?.accent || m.visual?.color || ENGINE_COLOR[m.engine], '#a78bfa');
+      const accent = isCoord ? 'var(--sw-honey)' : safeHex(m.variantAccent || m.visual?.accent || m.visual?.color || ENGINE_COLOR[m.engine], '#a78bfa');
       const lbl = isCoord ? '协调者' : (BEE_LABEL[st] || st);
       const src = rootGlobal.SwarmHive?.beeSrc ? rootGlobal.SwarmHive.beeSrc(m.name, st === 'working' ? 'working' : 'landed') : '';
       return `<g class="hv-gnode" data-n="${esc(m.name)}" transform="translate(${p.x},${p.y})" style="cursor:pointer;${st === 'retired' || st === 'unborn' ? 'opacity:0.48' : ''}">
-        <rect x="-76" y="-23" width="152" height="46" rx="10" fill="var(--sw-card)" stroke="${isSel ? '#8b9cf7' : accent}" stroke-width="${isSel ? 2.1 : 1.25}"/>
+        <rect x="-76" y="-23" width="152" height="46" rx="10" fill="var(--sw-card)" stroke="${isSel ? 'var(--sw-primary)' : accent}" stroke-width="${isSel ? 2.1 : 1.25}"/>
         ${src ? `<image href="${esc(src)}" x="-67" y="-12" width="26" height="21" style="image-rendering:pixelated"/>` : `<circle cx="-54" cy="0" r="8" fill="${accent}"/>`}
         <text x="-35" y="-3" fill="var(--sw-fg)" font-size="11.5" font-weight="600">${esc(clip(m.name, 14))}</text>
         <text x="-35" y="12" fill="var(--sw-fg-muted)" font-size="10">${esc(lbl)}</text>
@@ -2062,7 +2065,7 @@
     wrap.innerHTML = `<svg class="hv-graph-svg" viewBox="0 0 ${GR_W} ${GR_H}" role="img" aria-label="协作提及关系图">
       <defs>
         <marker id="gr-arrow-dim" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L10,5 L0,9 z" fill="rgba(148,163,184,0.72)"/></marker>
-        <marker id="gr-arrow-hot" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0,1 L10,5 L0,9 z" fill="#8b9cf7"/></marker>
+        <marker id="gr-arrow-hot" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0,1 L10,5 L0,9 z" fill="var(--sw-primary)"/></marker>
       </defs>
       ${edgesHtml}
       ${nodesHtml}

@@ -3,6 +3,7 @@ import { readFileSync, writeSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detectProviders, resolveEngineAndVariant } from '../src/l2-providers/registry.mjs';
+import { enforceDivisionPolicy } from '../src/l2-providers/divisions.mjs';
 import { closeSwarmAndCleanup, triggerWorkerWakeup, stopWorkerProcess, wakeMentionedWorkers } from '../src/l2-providers/runner.mjs';
 import { buildNativeWorkerPrompt, isNativeAntigravityMember } from '../src/l2-providers/adapters/antigravity.mjs';
 import * as board from '../src/l1-board/board.mjs';
@@ -15,7 +16,7 @@ function parse(args) {
   const options = {};
   const positional = [];
   const flags = new Set(['json', 'all', 'no-spawn', 'reset-session']);
-  const values = new Set(['swarm', 'as', 'title', 'repo', 'conversation', 'engine', 'name', 'names', 'brief', 'workspace', 'variant', 'profile', 'model', 'channel', 'since', 'timeout', 'base', 'max-chars', 'extra-arg', 'data-dir', 'capability', 'file', 'task-state', 'blocked-on', 'note']);
+  const values = new Set(['swarm', 'as', 'title', 'repo', 'conversation', 'department', 'engine', 'name', 'names', 'brief', 'workspace', 'variant', 'profile', 'model', 'reasoning-effort', 'channel', 'since', 'timeout', 'base', 'max-chars', 'extra-arg', 'data-dir', 'capability', 'file', 'task-state', 'blocked-on', 'note']);
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (arg === '--') { positional.push(...args.slice(index + 1)); break; }
@@ -65,17 +66,52 @@ async function main({ options: o, positional: p }) {
     case 'add': {
       if (process.env.BSWARM_WORKER === '1') throw new Error('Workers cannot create nested workers');
       const state = board.getSwarmState(id, { env: dataEnv });
-      const { visual, ...selection } = resolveEngineAndVariant({ engine: o.engine, variant: o.variant, model: o.model, profile: o.profile, capability: o.capability, extraArgs: o['extra-arg'] }, { repoRoot: state.repoRoot, env: dataEnv });
+      const dept = o.department || undefined;
+      const policy = enforceDivisionPolicy({
+        department: dept,
+        engine: o.engine,
+        variant: o.variant,
+        model: o.model,
+        profile: o.profile,
+        reasoningEffort: o['reasoning-effort'],
+        capability: o.capability,
+        workspace: o.workspace,
+      }, { repoRoot: state.repoRoot, env: dataEnv });
+      const { visual, ...selection } = resolveEngineAndVariant(
+        policy.locked
+          ? {
+              ...policy.enforced,
+              capability: o.capability || policy.defaults.capability,
+              extraArgs: o['extra-arg'],
+            }
+          : {
+              engine: o.engine,
+              variant: o.variant,
+              model: o.model,
+              profile: o.profile,
+              reasoningEffort: o['reasoning-effort'],
+              capability: o.capability || policy.defaults.capability,
+              extraArgs: o['extra-arg'],
+            },
+        { repoRoot: state.repoRoot, env: dataEnv },
+      );
+      const role = dept === 'listener' ? 'listener' : 'worker';
       const engine = selection.engine;
-      const capability = o.capability || selection.capability || 'workspace';
+      const capability = role === 'listener' ? 'readonly' : (o.capability || selection.capability || policy.defaults.capability || 'workspace');
+      const workspaceMode = o.workspace || policy.defaults.workspace || 'inherit';
       const name = o.name || p[0] || `${engine}-${Object.keys(state.members).length}`;
       if (!isSafeMemberName(name)) throw new Error('Unsafe or reserved member name');
       if (state.closed || Object.hasOwn(state.members, name)) throw new Error('Swarm closed or member already exists');
       if (!o.brief?.trim()) throw new Error('--brief is required');
       if (o.channel && (!Object.hasOwn(state.channels, o.channel) || state.channels[o.channel].archived)) throw new Error('Unknown or archived channel');
-      const workspace = provisionWorkspace({ mode: o.workspace || 'inherit', repoRoot: state.repoRoot, swarmId: id, memberName: name, env: dataEnv });
+      const workspace = provisionWorkspace({ mode: workspaceMode, repoRoot: state.repoRoot, swarmId: id, memberName: name, env: dataEnv });
       let result;
-      try { result = await board.addMember(id, { name, ...selection, capability, brief: o.brief, channel: o.channel, ...workspace, env: dataEnv }); }
+      try {
+        result = await board.addMember(id, {
+          name, role, department: dept || null, silentBrief: role === 'listener',
+          ...selection, capability, brief: o.brief, channel: o.channel, ...workspace, env: dataEnv,
+        });
+      }
       catch (error) { cleanupWorkspace({ ...workspace, repoRoot: state.repoRoot, env: dataEnv }); throw error; }
       if (isNativeAntigravityMember(result.member)) result.nativePrompt = buildNativeWorkerPrompt({ swarmId: id, name, brief: o.brief, briefSeq: result.briefPost.seq,
         ...workspace, capability, channels: o.channel ? [o.channel] : [], bswarmBin: fileURLToPath(import.meta.url) });
@@ -135,16 +171,41 @@ async function main({ options: o, positional: p }) {
       const state = board.getSwarmState(id, { env: dataEnv });
       const name = o.name || p[0];
       if (!Object.hasOwn(state.members, name) || name === 'coordinator') throw new Error('Unknown worker');
+      const member = state.members[name];
+      const hasModelSwitch = o.engine !== undefined || o.variant !== undefined || o.model !== undefined
+        || o.profile !== undefined || o['reasoning-effort'] !== undefined;
+      const switchPolicy = member.department && hasModelSwitch
+        ? enforceDivisionPolicy({
+            department: member.department,
+            engine: o.engine,
+            variant: o.variant,
+            model: o.model,
+            profile: o.profile,
+            reasoningEffort: o['reasoning-effort'],
+          }, { repoRoot: state.repoRoot, env: dataEnv })
+        : null;
       const patch = {};
-      if (o.engine || o.variant) {
-        const { visual, ...selection } = resolveEngineAndVariant({ engine: o.engine, variant: o.variant, model: o.model, profile: o.profile, capability: o.capability }, { repoRoot: state.repoRoot, env: dataEnv });
+      if (hasModelSwitch) {
+        const { visual, ...selection } = resolveEngineAndVariant(
+          switchPolicy?.locked
+            ? { ...switchPolicy.enforced, capability: o.capability }
+            : {
+                engine: o.engine || (o.variant ? undefined : member.engine),
+                variant: o.variant || (o.engine === undefined || o.engine === member.engine ? member.variant : undefined),
+                model: o.model,
+                profile: o.profile,
+                reasoningEffort: o['reasoning-effort'],
+                capability: o.capability,
+              },
+          { repoRoot: state.repoRoot, env: dataEnv },
+        );
         Object.assign(patch, selection);
       }
-      if (o.model !== undefined) patch.model = o.model || null;
+      if (o.model !== undefined && !switchPolicy?.locked) patch.model = o.model || null;
       if (o.capability !== undefined) patch.capability = o.capability;
-      if (o['reset-session'] || (patch.engine && patch.engine !== state.members[name].engine)) patch.sessionId = null;
+      if (o['reset-session'] || (patch.engine && patch.engine !== member.engine)) patch.sessionId = null;
       await stopWorkerProcess({ swarmId: id, memberName: name, env: dataEnv });
-      if (['failed', 'cancelled'].includes(state.members[name].taskState)) {
+      if (['failed', 'cancelled'].includes(member.taskState)) {
         patch.taskState = 'queued';
         patch.blockedOn = null;
         patch.taskNote = null;

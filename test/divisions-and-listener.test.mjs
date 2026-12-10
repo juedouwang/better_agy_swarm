@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +10,7 @@ import * as board from '../src/l1-board/board.mjs';
 import { upsertVariant } from '../src/l2-providers/registry.mjs';
 import {
   divisionSummary, saveDivisionAssignment, resetDivisionAssignments,
-  resolveDepartmentDefaults, divisionConfigPath,
+  resolveDepartmentDefaults, enforceDivisionPolicy, divisionConfigPath,
 } from '../src/l2-providers/divisions.mjs';
 import {
   readListenerChat, stopWorkerProcess, parseListenerChatEntries,
@@ -372,4 +372,158 @@ test('hive-view.js renders peer-only without coord tethers, issues-only filter, 
   const svgIssues = rootEl.querySelector('.hv-svg').innerHTML;
   assert.match(svgIssues, /等待 @w1/);
   assert.equal(svgIssues.includes('data-edge-b="w1"'), false, 'issues mode hides healthy w1 coord tether');
+});
+
+test('strict Division Lock enforces assigned strains across MCP, Sidecar API, direct model picks, switch, and queen reset', async t => {
+  const f = makeFixture(t);
+  const callTool = async (name, args) => {
+    return f.mcp({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+  };
+  const callOk = async (name, args) => {
+    const res = await callTool(name, args);
+    assert.equal(res.result.isError, undefined, JSON.stringify(res.result));
+    return res.result.structuredContent;
+  };
+
+  // Direct catalog model + effort persistence without pre-saved variant
+  const directSaved = await f.api.saveDivision({
+    department: 'builder',
+    engine: 'codex',
+    model: 'gpt-6.2-sol',
+    reasoningEffort: 'xhigh',
+    label: 'gpt-6.2-sol',
+  });
+  const builderDiv = directSaved.divisions.find(d => d.id === 'builder');
+  assert.equal(builderDiv.effectiveMode, 'assigned');
+  assert.equal(builderDiv.resolved.engine, 'codex');
+  assert.equal(builderDiv.resolved.variant, null);
+  assert.equal(builderDiv.resolved.model, 'gpt-6.2-sol');
+  assert.equal(builderDiv.resolved.reasoningEffort, 'xhigh');
+  assert.equal(builderDiv.resolved.locked, true);
+
+  // Assign inspector too, keep idea as queen
+  await saveDivisionAssignment('inspector', { engine: 'antigravity', variant: 'antigravity-pro' }, { repoRoot: f.repo, env: f.env });
+
+  const init = await callOk('bswarm_init', { title: 'Lock Test', repo_root: f.repo, conversation_id: 'conv-lock' });
+  const swarmId = init.swarm.swarmId;
+
+  // Rejects omitting department while a business department is locked (zero worktrees created)
+  const omittedDept = await callTool('bswarm_add', {
+    swarm_id: swarmId, name: 'rogue-dev', engine: 'antigravity', brief: 'Should fail', no_spawn: true,
+  });
+  assert.equal(omittedDept.result.isError, true);
+  assert.match(JSON.stringify(omittedDept.result), /Division lock active/);
+
+  // Rejects conflicting engine / variant / model / reasoningEffort on locked builder
+  for (const bad of [
+    { name: 'bad-eng', department: 'builder', engine: 'antigravity', brief: 'Conflict engine', workspace: 'share', no_spawn: true },
+    { name: 'bad-var', department: 'builder', variant: 'codex-default', brief: 'Conflict variant', workspace: 'share', no_spawn: true },
+    { name: 'bad-mod', department: 'builder', engine: 'codex', model: 'gpt-5-mini', brief: 'Conflict model', workspace: 'share', no_spawn: true },
+    { name: 'bad-eff', department: 'builder', engine: 'codex', model: 'gpt-6.2-sol', reasoning_effort: 'low', brief: 'Conflict effort', workspace: 'share', no_spawn: true },
+  ]) {
+    const errRes = await callTool('bswarm_add', { swarm_id: swarmId, ...bad });
+    assert.equal(errRes.result.isError, true);
+    assert.match(JSON.stringify(errRes.result), /Division lock:/);
+    assert.equal(board.getSwarmState(swarmId, { env: f.env }).members[bad.name], undefined);
+  }
+  const worktreeCountAfterReject = execFileSync('git', ['-C', f.repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' })
+    .split(/\r?\n/).filter(l => l.startsWith('worktree ')).length;
+  assert.equal(worktreeCountAfterReject, 1, 'rejected locked adds must not allocate worktrees');
+
+  // Batch lock failure must reject before creating earlier valid worker worktrees
+  const batchFail = await callTool('bswarm_add', {
+    swarm_id: swarmId,
+    workers: [
+      { name: 'ok-one', department: 'builder', brief: 'Valid locked builder', no_spawn: true },
+      { name: 'bad-two', department: 'inspector', engine: 'codex', brief: 'Mismatched inspector', no_spawn: true },
+    ],
+  });
+  assert.equal(batchFail.result.isError, true);
+  assert.equal(board.getSwarmState(swarmId, { env: f.env }).members['ok-one'], undefined);
+  assert.equal(
+    execFileSync('git', ['-C', f.repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' }).split(/\r?\n/).filter(l => l.startsWith('worktree ')).length,
+    1,
+  );
+
+  // Accepts omitted engine on locked builder & inherits model + xhigh + share
+  const lockedOk = await callOk('bswarm_add', {
+    swarm_id: swarmId, name: 'sol-1', department: 'builder', brief: 'Implement feature', no_spawn: true,
+  });
+  assert.equal(lockedOk.member.engine, 'codex');
+  assert.equal(lockedOk.member.model, 'gpt-6.2-sol');
+  assert.equal(lockedOk.member.reasoningEffort, 'xhigh');
+  assert.equal(lockedOk.member.mode, 'share');
+
+  // Accepts exact match and queen department free choice
+  const exactOk = await callOk('bswarm_add', {
+    swarm_id: swarmId, name: 'qa-1', department: 'inspector', engine: 'antigravity', variant: 'antigravity-pro', brief: 'Audit feature', no_spawn: true,
+  });
+  assert.equal(exactOk.member.engine, 'antigravity');
+  const ideaOk = await callOk('bswarm_add', {
+    swarm_id: swarmId, name: 'idea-1', department: 'idea', engine: 'codex', brief: 'Brainstorm plan', no_spawn: true,
+  });
+  assert.equal(ideaOk.member.engine, 'codex');
+
+  // bswarm_manage switch rejects engine/model swap on locked builder, allows capability-only change
+  const switchBlocked = await callTool('bswarm_manage', {
+    swarm_id: swarmId, action: 'switch', name: 'sol-1', engine: 'antigravity',
+  });
+  assert.equal(switchBlocked.result.isError, true);
+  assert.match(JSON.stringify(switchBlocked.result), /Division lock:/);
+  const capSwitch = await callOk('bswarm_manage', {
+    swarm_id: swarmId, action: 'switch', name: 'sol-1', capability: 'readonly',
+  });
+  assert.equal(capSwitch.capability, 'readonly');
+
+  // Sidecar addWorker enforces lock symmetrically (rejects omitted department AND mismatched department)
+  await assert.rejects(() => f.api.addWorker({
+    swarmId, name: 'sidecar-omit', engine: 'antigravity', brief: 'Bypass attempt', no_spawn: '1',
+  }), /Division lock active/);
+  await assert.rejects(() => f.api.addWorker({
+    swarmId, name: 'sidecar-bad', department: 'builder', engine: 'antigravity', brief: 'Conflict', no_spawn: '1',
+  }), /Division lock:/);
+  const sidecarOk = await f.api.addWorker({
+    swarmId, name: 'sidecar-ok', department: 'builder', brief: 'Sidecar builder', no_spawn: '1',
+  });
+  assert.equal(sidecarOk.member.model, 'gpt-6.2-sol');
+
+  // CLI bin/bswarm add and switch must also strictly enforce Division Lock
+  const cliBin = path.join(root, 'bin', 'bswarm');
+  const runCli = args => spawnSync(process.execPath, [cliBin, ...args, '--swarm', swarmId, '--json'], {
+    env: f.env, cwd: f.repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const cliOmit = runCli(['add', '--name', 'cli-omit', '--engine', 'antigravity', '--brief', 'CLI bypass', '--no-spawn']);
+  assert.equal(cliOmit.status, 1);
+  assert.match(JSON.parse(cliOmit.stdout).error, /Division lock active/);
+
+  const cliConflict = runCli(['add', '--name', 'cli-bad', '--department', 'builder', '--engine', 'antigravity', '--brief', 'CLI conflict', '--no-spawn']);
+  assert.equal(cliConflict.status, 1);
+  assert.match(JSON.parse(cliConflict.stdout).error, /Division lock:/);
+
+  const cliOk = runCli(['add', '--name', 'cli-ok', '--department', 'builder', '--brief', 'CLI builder', '--no-spawn']);
+  assert.equal(cliOk.status, 0, cliOk.stdout + cliOk.stderr);
+  const cliMember = JSON.parse(cliOk.stdout).member;
+  assert.equal(cliMember.engine, 'codex');
+  assert.equal(cliMember.model, 'gpt-6.2-sol');
+  assert.equal(cliMember.reasoningEffort, 'xhigh');
+  assert.equal(cliMember.mode, 'share');
+
+  const cliSwitchConflict = runCli(['switch', '--name', 'cli-ok', '--engine', 'antigravity']);
+  assert.equal(cliSwitchConflict.status, 1);
+  assert.match(JSON.parse(cliSwitchConflict.stdout).error, /Division lock:/);
+  const cliSwitchCap = runCli(['switch', '--name', 'cli-ok', '--capability', 'readonly']);
+  assert.equal(cliSwitchCap.status, 0, cliSwitchCap.stdout + cliSwitchCap.stderr);
+  assert.equal(JSON.parse(cliSwitchCap.stdout).capability, 'readonly');
+
+  // Direct unit check on enforceDivisionPolicy when resetting all business depts (even if listener is active)
+  await resetDivisionAssignments({ env: f.env });
+  await saveDivisionAssignment('listener', { engine: 'antigravity', variant: 'antigravity-flash_lite' }, { repoRoot: f.repo, env: f.env });
+  const relaxed = enforceDivisionPolicy({ engine: 'codex' }, { repoRoot: f.repo, env: f.env });
+  assert.equal(relaxed.locked, false);
+  const afterResetAdd = await callOk('bswarm_add', {
+    swarm_id: swarmId, name: 'free-dev', engine: 'codex', brief: 'Free selection after queen reset', no_spawn: true,
+  });
+  assert.equal(afterResetAdd.member.engine, 'codex');
+
+  await callOk('bswarm_manage', { swarm_id: swarmId, action: 'close' });
 });

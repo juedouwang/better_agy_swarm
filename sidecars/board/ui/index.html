@@ -44,7 +44,6 @@
           <button id="nav-members" type="button" data-tab="members" role="tab" aria-controls="tab-members">成员 <span id="cnt-members" class="tab-cnt" hidden></span></button>
           <button id="nav-graph" type="button" data-tab="graph" role="tab" aria-controls="tab-graph">蜂巢</button>
           <button id="nav-divisions" type="button" data-tab="divisions" role="tab" aria-controls="tab-divisions">分工</button>
-          <button id="nav-agents" type="button" data-tab="agents" role="tab" aria-controls="tab-agents">蜂种配置</button>
           <button id="nav-raw" type="button" data-tab="raw" role="tab" aria-controls="tab-raw" hidden>原始数据</button>
         </div>
       </nav>
@@ -62,6 +61,13 @@
       </section>
 
       <section id="tab-feed" class="pane" role="tabpanel" aria-labelledby="nav-feed" hidden>
+        <div id="feed-filter-bar" class="feed-filter-bar" hidden>
+          <div class="segments" role="group" aria-label="消息筛选">
+            <button id="feed-filter-all" type="button" data-feed-filter="all" aria-pressed="true">全部 <span id="cnt-feed-all" class="seg-cnt">0</span></button>
+            <button id="feed-filter-milestones" type="button" data-feed-filter="milestones" aria-pressed="false">关键进展 <span id="cnt-feed-milestones" class="seg-cnt">0</span></button>
+            <button id="feed-filter-issues" type="button" data-feed-filter="issues" aria-pressed="false">阻塞与异常 <span id="cnt-feed-issues" class="seg-cnt">0</span></button>
+          </div>
+        </div>
         <div id="feed-older-wrap" class="feed-older-wrap" hidden>
           <button id="older" type="button" class="ghost-btn sm" hidden>↑ 加载更早消息</button>
         </div>
@@ -94,20 +100,13 @@
 
       <section id="tab-divisions" class="pane" role="tabpanel" aria-labelledby="nav-divisions" hidden>
         <div class="section-head">
-          <span class="sec-kicker">四大部门分工编制 · 未指派业务部门由蜂王自动调度，监听蜂按需开启（0 额外消耗）</span>
-          <button id="bs-reset-divisions" type="button" class="ghost-btn sm">恢复默认分工</button>
+          <span class="sec-kicker">四大部门分工编制 · 已锁定部门将严格按指派拉起并禁止越权更换；点开部门可在下方横向滚轮选择全部蜂种品系</span>
+          <div class="bs-div-head-actions">
+            <button id="bs-refresh-divisions" type="button" class="ghost-btn sm">↻ 刷新可用模型</button>
+            <button id="bs-reset-divisions" type="button" class="ghost-btn sm">恢复默认分工</button>
+          </div>
         </div>
-        <div id="bs-divisions-grid" class="bs-div-grid"></div>
-      </section>
-
-      <section id="tab-agents" class="pane" role="tabpanel" aria-labelledby="nav-agents" hidden>
-        <div class="section-head">
-          <span class="sec-kicker">已连接的 CLI 蜂种与模型品系</span>
-          <button id="bs-refresh-agents" type="button" class="ghost-btn sm">↻ 刷新模型目录</button>
-        </div>
-        <div id="bs-agent-families" class="bs-egrid"></div>
-        <div id="bs-agent-detail" class="bs-shelf"></div>
-        <div id="bs-agent-editor" class="hidden"></div>
+        <div id="bs-divisions-grid" class="bs-div-rows"></div>
       </section>
 
       <section id="tab-raw" class="pane" role="tabpanel" aria-labelledby="nav-raw" hidden>
@@ -167,7 +166,7 @@
         <div id="bs-worker-controls" class="bs-ctrl-card">
           <h3>快捷操作</h3>
           <div class="bs-btn-row">
-            <button id="bs-worker-accept" type="button" class="bs-primary-btn">验收完成</button>
+            <button id="bs-worker-accept" type="button" class="bs-primary-btn sm">验收完成</button>
             <button id="bs-worker-retry" type="button" class="ghost-btn sm">重试</button>
             <button id="bs-worker-native" type="button" class="ghost-btn sm">打开会话</button>
             <button id="bs-worker-kill" type="button" class="ghost-btn sm danger">终止</button>

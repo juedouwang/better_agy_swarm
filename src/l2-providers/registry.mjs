@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { readJsonSafe, writeJsonAtomic, withDirLock } from '../l0-foundation/fs-atomic.mjs';
 import { isSafeId } from '../l0-foundation/paths.mjs';
 import { resolveExecutable } from '../l0-foundation/process-exec.mjs';
-import { discoverVariants, discoverModelCatalog } from './discover.mjs';
+import { discoverVariants, discoverModelCatalog, discoverModelCatalogAsync } from './discover.mjs';
 import * as claude from './adapters/claude.mjs';
 import * as codex from './adapters/codex.mjs';
 import * as antigravity from './adapters/antigravity.mjs';
@@ -213,10 +213,7 @@ export function providerSummary(options = {}) {
     enabled: provider.enabled !== false, visual: provider.visual, variants: provider.variants }));
 }
 
-export function providerModelCatalog({ repoRoot, env = process.env, refresh = false, engine } = {}) {
-  const providers = detectProviders({ repoRoot, env, includeUnavailable: true })
-    .filter(provider => !engine || provider.id === engine);
-  const discovered = discoverModelCatalog({ env, refresh, engine });
+function buildProviderModelCatalog(providers, discovered) {
   const result = {};
   for (const provider of providers) {
     const base = discovered[provider.id] || { models: [], profiles: [], capabilities: [...CAPABILITIES] };
@@ -263,11 +260,28 @@ export function providerModelCatalog({ repoRoot, env = process.env, refresh = fa
   return result;
 }
 
+export function providerModelCatalog({ repoRoot, env = process.env, refresh = false, engine } = {}) {
+  const providers = detectProviders({ repoRoot, env, includeUnavailable: true })
+    .filter(provider => !engine || provider.id === engine);
+  return buildProviderModelCatalog(providers, discoverModelCatalog({ env, refresh, engine }));
+}
+
+export async function providerModelCatalogAsync({ repoRoot, env = process.env, refresh = false, engine } = {}) {
+  const [providers, discovered] = await Promise.all([
+    Promise.resolve(detectProviders({ repoRoot, env, includeUnavailable: true })
+      .filter(provider => !engine || provider.id === engine)),
+    discoverModelCatalogAsync({ env, refresh, engine }),
+  ]);
+  return buildProviderModelCatalog(providers, discovered);
+}
+
 export function getProvider(id, options = {}) {
   const providers = catalog(options);
   if (!Object.hasOwn(providers, id) || (!options.includeDisabled && providers[id].enabled === false)) throw new Error('Unknown or disabled provider: ' + id);
   return providers[id];
 }
+
+const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
 export function resolveEngineAndVariant(spec, options = {}) {
   const request = typeof spec === 'string'
@@ -277,9 +291,16 @@ export function resolveEngineAndVariant(spec, options = {}) {
   const requestedEngine = request.engine || Object.values(providers).find(item => item.variants.some(variant => variant.id === request.variant))?.id || 'antigravity';
   let provider = Object.hasOwn(providers, requestedEngine) ? providers[requestedEngine] : Object.values(providers).find(item => item.variants.some(variant => variant.id === requestedEngine));
   if (!provider || provider.enabled === false) throw new Error('Unknown or disabled provider: ' + requestedEngine);
-  const id = request.variant || (provider.id === requestedEngine ? provider.variants[0].id : requestedEngine);
+  const fallbackVariant = provider.variants.find(item => item.enabled !== false) || provider.variants[0];
+  const id = request.variant || (provider.id === requestedEngine ? fallbackVariant?.id : requestedEngine);
   const variant = provider.variants.find(item => item.id === id);
   if (!variant || !variant.enabled) throw new Error('Unknown or disabled variant: ' + id);
+  if (request.model != null && (typeof request.model !== 'string' || request.model.length > 160 || /[\0\r\n]/.test(request.model))) throw new Error('Invalid model');
+  if (request.profile != null) {
+    if (typeof request.profile !== 'string' || request.profile.length > 160 || /[\0\r\n]/.test(request.profile)) throw new Error('Invalid profile');
+    if (request.profile && (provider.adapter || provider.id) !== 'codex') throw new Error('Profiles require Codex');
+  }
+  if (request.reasoningEffort != null && request.reasoningEffort !== '' && !EFFORTS.includes(request.reasoningEffort)) throw new Error('Invalid reasoning effort');
   if (request.capability != null && !CAPABILITIES.includes(request.capability)) throw new Error('Invalid capability');
   if (request.extraArgs !== undefined) validateArgs(request.extraArgs, 'extraArgs');
   return {
@@ -296,7 +317,19 @@ export function resolveEngineAndVariant(spec, options = {}) {
 }
 
 export function resolveAdapter(engine, options = {}) {
-  const provider = getProvider(engine, options);
+  if (!safeId(engine)) throw new Error('Invalid engine ID');
+  const { env = process.env, repoRoot } = options;
+  let provider = defaults[engine] ? structuredClone(defaults[engine]) : {};
+  const files = [providerConfigPath({ env }), env.PLUGIN_DATA && path.join(env.PLUGIN_DATA, 'providers.json'), repoRoot && path.join(repoRoot, '.agents/bswarm-providers.json')].filter(Boolean);
+  for (const file of files) {
+    const config = readJsonSafe(file, {});
+    const entries = config.providers || config;
+    const entry = Array.isArray(entries) ? entries.find(item => item?.id === engine) : entries[engine];
+    if (entry && typeof entry === 'object') provider = { ...provider, ...pick(entry, providerFields), id: engine, overridden: true };
+  }
+  if (!provider.id || provider.enabled === false) throw new Error('Unknown or disabled provider: ' + engine);
+  provider.visual = { ...(visuals[engine] || visuals.pi), ...provider.visual };
+  provider.available = Boolean(provider.native || resolveExecutable(provider.bin || provider.id, env));
   const adapter = { claude, codex, antigravity }[provider.adapter || engine];
   if (adapter) return { ...adapter, provider };
   return { ...createAdapter(provider), provider };

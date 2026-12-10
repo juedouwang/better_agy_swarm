@@ -7,8 +7,9 @@
   const selectedSwarm = params.get('swarmId') || '';
   const rawAllowed = () => Boolean(snap?.rawTab || /^(1|true)$/.test(params.get('raw')));
   const PAGE = 80;
-  let snap = null, tab = 'overview', hiveLinkMode = 'all', replay = null;
+  let snap = null, tab = 'overview', hiveLinkMode = 'all', feedFilter = 'all', replay = null;
   let providers = [], offset = 0, polling = null, paging = null, rawVersion = 0;
+  let pollTimer = null, fastUntil = Date.now() + 12000;
   let initialError = '', preparingReplay = false;
   let hiveFocus = { mode: 'swarm' }, pinCacheKey = '';
   const swarmId = () => snap?.activeSwarmId || snap?.id || snap?.swarm || '';
@@ -69,14 +70,31 @@
     canOpenConversation: () => typeof window.sidecar?.openConversation === 'function',
     openConversation: id => run(() => window.sidecar.openConversation(id)),
     openWorker: name => inspector.open(name),
+    chooseTab: next => chooseTab(next),
     jumpSeq: seq => jumpSeq(seq),
     copy: text => run(async () => { await navigator.clipboard.writeText(text); toast('已复制'); }),
-    forcePoll: () => poll(true),
+    forcePoll: () => { bumpFastPoll(); return poll(true); },
   };
   const agents = window.BetterSwarmAgents.createAgents(host);
   const divisions = window.BetterSwarmAgents.createDivisions(host);
   const inspector = window.BetterSwarmInspector.createInspector(host);
   const acceptPending = new Set();
+  function bumpFastPoll() {
+    fastUntil = Math.max(fastUntil, Date.now() + 12000);
+  }
+  function nextPollDelay() {
+    if (!swarmId() || snap?.closed) return 8000;
+    if (snap?.members?.some(m => m.status === 'working') || Date.now() < fastUntil) return 1200;
+    return 3000;
+  }
+  function schedulePoll() {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    if (document.hidden) return;
+    pollTimer = setTimeout(() => {
+      pollTimer = null;
+      if (!document.hidden) void poll();
+    }, nextPollDelay());
+  }
   function accept(name) {
     const member = getMember(name);
     if (!member || snap.closed || member.killed || !['review', 'blocked'].includes(member.taskState) || acceptPending.has(name)) return;
@@ -85,6 +103,7 @@
       try {
         await request('/api/worker/action', 'POST', scoped({ action: 'task', name, task_state: 'done' }));
         toast(`已验收 @${name}`);
+        bumpFastPoll();
         await poll(true);
       } finally { acceptPending.delete(name); }
     });
@@ -179,7 +198,7 @@
     html = html.replace(/\x00PRE(\d+)\x00/g, (_, i) => pres[Number(i)] || '');
     return html;
   }
-  const deptLabels = { idea: '💡 点子蜂', builder: '🔨 力工蜂', inspector: '⚖️ 督察蜂', listener: '🎧 监听蜂' };
+  const deptShort = { idea: '点子', builder: '力工', inspector: '督察', listener: '监听' };
   function renderMembers() {
     $('member-list').innerHTML = snap.members.map(m => {
       const isCoord = m.name === 'coordinator' || m.role === 'coordinator';
@@ -196,11 +215,13 @@
         : isListener
           ? (m.status === 'working' ? 'info' : 'ok')
           : (taskTagCls[m.taskState] || (m.status === 'error' ? 'bad' : 'muted'));
+      const deptKey = isListener ? 'listener' : (m.department && deptShort[m.department] ? m.department : '');
+      const deptPill = deptKey ? `<span class="hv-dept-tag is-${esc(deptKey)}">${esc(deptShort[deptKey])}</span>` : '';
       const metaParts = isCoord
         ? ['协调者', engineLabel(m.engine)]
         : isListener
-          ? ['🎧 同声传译监工', engineLabel(m.engine), m.model || m.variant, `已译 ${m.listenerChatCount || 0} 条人话`].filter(Boolean)
-          : [deptLabels[m.department], engineLabel(m.engine), m.variant, capLabels[m.capability]].filter(Boolean);
+          ? ['同声传译监工', engineLabel(m.engine), m.model || m.variant, `已译 ${m.listenerChatCount || 0} 条人话`].filter(Boolean)
+          : [engineLabel(m.engine), m.variant, capLabels[m.capability]].filter(Boolean);
       const note = isListener
         ? (m.errorSummary || '点击卡片直接打开「人话团队群聊」查看实时翻译')
         : (m.errorSummary || m.taskNote || '');
@@ -209,18 +230,57 @@
         <span class="bs-bee-tile sz-md"${tileBg ? ` style="${esc(tileBg)}"` : ''} aria-hidden="true"><img alt="" width="33" height="27" src="${esc(src)}"></span>
         <div class="member-main">
           <div class="member-top">${memberLink(m.name)}<span class="bs-tag ${cls}">${esc(statusText)}</span></div>
-          <div class="member-sub">${esc(metaParts.join(' · ') || m.role)}</div>
+          <div class="member-sub">${deptPill}<span>${esc(metaParts.join(' · ') || m.role)}</span></div>
           ${note ? `<div class="member-note" title="${esc(note)}">${esc(note)}</div>` : ''}
         </div>
         ${isListener ? '<span class="bs-tag info">监工群聊 →</span>' : ''}
         ${canAccept ? `<button type="button" class="ov-accept-btn" data-accept="${esc(m.name)}">验收</button>` : ''}
+        ${!isCoord ? '<span class="member-chevron" aria-hidden="true">›</span>' : ''}
       </article>`;
     }).join('') || '<p class="bs-muted">暂无成员。</p>';
+  }
+  function msgTagKind(m) {
+    const sig = m.taskState || (m.done ? 'review' : '');
+    if (sig === 'failed' || sig === 'blocked') return 'issues';
+    if (sig === 'done' || sig === 'review' || sig === 'checkpoint') return 'milestones';
+    const txt = String(m.text || '');
+    if (/\[(blocked|failed)\]/i.test(txt)) return 'issues';
+    if (/\[(done|review|checkpoint)\]/i.test(txt)) return 'milestones';
+    const updates = m.taskUpdates && typeof m.taskUpdates === 'object' ? Object.values(m.taskUpdates) : [];
+    for (const u of updates) {
+      const st = typeof u === 'string' ? u : u?.state;
+      if (st === 'blocked' || st === 'failed') return 'issues';
+      if (st === 'done' || st === 'review') return 'milestones';
+    }
+    return '';
+  }
+  function matchesFeedFilter(m, filter) {
+    return filter === 'all' || msgTagKind(m) === filter;
   }
   function renderFeed() {
     $('older').hidden = !offset;
     if ($('feed-older-wrap')) $('feed-older-wrap').hidden = !offset;
-    $('messages').innerHTML = snap.messages.map(m => {
+    const allMsgs = snap.messages || [];
+    const filterBar = $('feed-filter-bar');
+    if (filterBar) {
+      filterBar.hidden = !allMsgs.length;
+      if (allMsgs.length) {
+        let mCount = 0, iCount = 0;
+        for (const m of allMsgs) {
+          const kind = msgTagKind(m);
+          if (kind === 'milestones') mCount++;
+          else if (kind === 'issues') iCount++;
+        }
+        if ($('cnt-feed-all')) $('cnt-feed-all').textContent = String(allMsgs.length);
+        if ($('cnt-feed-milestones')) $('cnt-feed-milestones').textContent = String(mCount);
+        if ($('cnt-feed-issues')) $('cnt-feed-issues').textContent = String(iCount);
+        for (const btn of filterBar.querySelectorAll('[data-feed-filter]')) {
+          btn.setAttribute('aria-pressed', String(btn.dataset.feedFilter === feedFilter));
+        }
+      }
+    }
+    const visible = feedFilter === 'all' ? allMsgs : allMsgs.filter(m => matchesFeedFilter(m, feedFilter));
+    $('messages').innerHTML = visible.map(m => {
       const seq = Number(m.seq);
       const sender = m.agent || m.sender || 'coordinator';
       const isCoord = sender === 'coordinator';
@@ -248,14 +308,27 @@
           ${isLong ? `<button type="button" class="msg-more" data-toggle-msg="${seq}">${isOpen ? '收起 ▴' : `展开全文 (${lineCount} 行) ▾`}</button>` : ''}
         </div>
       </li>`;
-    }).join('') || '<li class="empty">还没有消息。</li>';
+    }).join('') || (allMsgs.length
+      ? '<li class="empty">当前筛选条件下暂无消息。<button type="button" class="link-btn" data-feed-reset="1">显示全部消息</button></li>'
+      : '<li class="empty">还没有消息。</li>');
   }
   function jumpSeq(seq) {
     const origin = swarmId();
+    const curTarget = (snap?.messages || []).find(m => Number(m.seq) === seq);
+    if (feedFilter !== 'all' && curTarget && !matchesFeedFilter(curTarget, feedFilter)) {
+      feedFilter = 'all';
+    }
     chooseTab('feed');
     return run(async () => {
       while (origin === swarmId() && offset && Number(snap.messages[0]?.seq) > seq) await previousPage();
-      if (origin === swarmId()) $(`msg-${seq}`)?.scrollIntoView({ block: 'center' });
+      if (origin === swarmId()) {
+        const afterTarget = (snap?.messages || []).find(m => Number(m.seq) === seq);
+        if (feedFilter !== 'all' && (!afterTarget || !matchesFeedFilter(afterTarget, feedFilter))) {
+          feedFilter = 'all';
+          renderFeed();
+        }
+        $(`msg-${seq}`)?.scrollIntoView({ block: 'center' });
+      }
     });
   }
   function visualOptions() {
@@ -330,7 +403,7 @@
   }
   function render() {
     const active = Boolean(swarmId());
-    const globalTab = (tab === 'agents' || tab === 'divisions') && Boolean(snap);
+    const globalTab = tab === 'divisions' && Boolean(snap);
     $('nav-raw').hidden = !rawAllowed();
     if (tab === 'raw' && !rawAllowed()) tab = 'overview';
     $('loading').hidden = Boolean(snap || initialError);
@@ -368,10 +441,9 @@
     if (tab === 'raw') void renderRaw();
   }
   function chooseTab(next) {
-    tab = next;
+    tab = next === 'agents' ? 'divisions' : next;
     render();
-    if (next === 'agents') agents.open();
-    if (next === 'divisions') divisions.open();
+    if (tab === 'divisions') divisions.open();
   }
   function merge(messages, extra) {
     const bySeq = new Map(messages.map(m => [m.seq, m]));
@@ -391,6 +463,7 @@
         $('composer').reset();
         $('raw-content').replaceChildren();
         expandedMsgs.clear();
+        feedFilter = 'all';
         replay = null;
         hiveFocus = { mode: 'swarm' };
         pinCacheKey = '';
@@ -421,12 +494,16 @@
       if (!full) return;
       if (polling) return polling;
     }
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
     polling = sync(full).catch(err => {
       $('live').textContent = '连接中断';
       $('live').dataset.state = 'offline';
       if (!snap) { initialError = err.message; render(); }
       else if (full) toast(err.message);
-    }).finally(() => { polling = null; });
+    }).finally(() => {
+      polling = null;
+      if (!document.hidden) schedulePoll();
+    });
     return polling;
   }
   async function previousPage() {
@@ -458,8 +535,18 @@
     chooseTab(btn.dataset.tab); btn.focus();
   };
   $('board').addEventListener('click', ev => {
-    const btn = ev.target.closest('[data-worker], [data-accept], [data-jump], [data-toggle-msg]');
+    const btn = ev.target.closest('[data-worker], [data-accept], [data-jump], [data-toggle-msg], [data-feed-filter], [data-feed-reset]');
     if (!btn) return;
+    if (btn.dataset.feedFilter) {
+      feedFilter = btn.dataset.feedFilter;
+      renderFeed();
+      return;
+    }
+    if (btn.dataset.feedReset) {
+      feedFilter = 'all';
+      renderFeed();
+      return;
+    }
     if (btn.dataset.toggleMsg) {
       const s = Number(btn.dataset.toggleMsg);
       if (expandedMsgs.has(s)) expandedMsgs.delete(s); else expandedMsgs.add(s);
@@ -496,7 +583,7 @@
   };
   $('resume-live').onclick = () => { ++replayTicket; preparingReplay = false; replay = null; renderGraph(); };
   window.addEventListener('resize', () => { if (tab === 'graph' && snap) renderReplayPins(); });
-  $('refresh').onclick = () => poll(true);
+  $('refresh').onclick = () => { bumpFastPoll(); void poll(true); };
   $('composer').onsubmit = ev => {
     ev.preventDefault();
     const input = $('compose-text'), btn = $('composer').querySelector('button'), text = input.value.trim();
@@ -506,7 +593,9 @@
       try {
         await request('/api/post', 'POST', scoped({ text }));
         if (input.value.trim() === text) input.value = '';
-        toast('消息已发送'); await poll();
+        toast('消息已发送');
+        bumpFastPoll();
+        await poll();
       } finally { btn.disabled = false; }
     });
   };
@@ -526,29 +615,58 @@
     const choices = (provider?.variants || []).filter(v => v.enabled !== false);
     fields.variant.replaceChildren(...choices.map(v => new Option(v.label || v.id, v.id)));
     form.querySelector('[type="submit"]').disabled = !choices.length;
-    $('add-note').textContent = choices.length ? '' : '暂无可用品系，请先检查蜂种配置。';
+    $('add-note').textContent = choices.length ? '' : '暂无可用蜂种，请先检查 CLI 安装或授权状态。';
+  }
+  function syncAddDepartmentLock() {
+    if (!fields.department) return;
+    fields.engine.disabled = false;
+    fields.variant.disabled = false;
+    const deptVal = fields.department.value;
+    const hasBusinessLock = (snap?.divisions || []).some(item => ['idea', 'builder', 'inspector'].includes(item.id) && item.effectiveMode !== 'queen');
+    if (!deptVal && hasBusinessLock) {
+      fields.engine.disabled = true;
+      fields.variant.disabled = true;
+      form.querySelector('[type="submit"]').disabled = true;
+      $('add-note').textContent = '🔒 当前已锁定部门分工，请先选择具体部门（点子蜂 / 力工蜂 / 督察蜂）。';
+      return;
+    }
+    const d = (snap?.divisions || []).find(item => item.id === deptVal);
+    if (d?.effectiveMode === 'unavailable') {
+      fields.engine.disabled = true;
+      fields.variant.disabled = true;
+      form.querySelector('[type="submit"]').disabled = true;
+      $('add-note').textContent = '⚠ 该部门在「分工」中指派的模型当前不可用，请先到「分工」调整或恢复默认。';
+      return;
+    }
+    if (d?.effectiveMode === 'assigned' && d.resolved?.engine) {
+      const hasOpt = [...fields.engine.options].some(o => o.value === d.resolved.engine);
+      if (hasOpt) fields.engine.value = d.resolved.engine;
+      variants();
+      if (d.resolved.variant && [...fields.variant.options].some(o => o.value === d.resolved.variant)) {
+        fields.variant.value = d.resolved.variant;
+      } else if (!d.resolved.variant && d.resolved.model) {
+        const directOpt = new Option(d.resolved.variantLabel || d.resolved.model, '');
+        fields.variant.prepend(directOpt);
+        fields.variant.value = '';
+      }
+      fields.engine.disabled = true;
+      fields.variant.disabled = true;
+      form.querySelector('[type="submit"]').disabled = !hasOpt;
+      $('add-note').textContent = `🔒 该部门已在「分工」锁定为 ${engineLabel(d.resolved.engine)} · ${d.resolved.variantLabel || d.resolved.model || d.resolved.variant || '默认'}。`;
+      return;
+    }
+    variants();
   }
   fields.engine.onchange = variants;
   if (fields.department) {
-    fields.department.onchange = () => {
-      const d = (snap?.divisions || []).find(item => item.id === fields.department.value);
-      if (d?.effectiveMode === 'assigned' && d.resolved?.engine) {
-        const hasOpt = [...fields.engine.options].some(o => o.value === d.resolved.engine);
-        if (hasOpt) {
-          fields.engine.value = d.resolved.engine;
-          variants();
-          if (d.resolved.variant && [...fields.variant.options].some(o => o.value === d.resolved.variant)) {
-            fields.variant.value = d.resolved.variant;
-          }
-        }
-      }
-    };
+    fields.department.onchange = syncAddDepartmentLock;
   }
   $('add').onclick = () => {
     form.reset();
     const options = providers.filter(p => p.enabled !== false && (p.native || p.available));
     fields.engine.replaceChildren(...options.map(p => new Option(engineLabel(p.id), p.id)));
-    variants(); $('add-dialog').showModal();
+    syncAddDepartmentLock();
+    $('add-dialog').showModal();
   };
   $('add-cancel').onclick = () => $('add-dialog').close();
   form.onsubmit = ev => {
@@ -560,11 +678,19 @@
     run(async () => {
       try {
         await request('/api/worker/add', 'POST', scoped(payload));
-        $('add-dialog').close(); toast(`已添加 @${payload.name}`); await poll(true);
+        $('add-dialog').close(); toast(`已添加 @${payload.name}`);
+        bumpFastPoll();
+        await poll(true);
       } finally { submit.disabled = false; }
     });
   };
   void poll();
-  setInterval(() => { if (!document.hidden) void poll(); }, 3500);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) void poll(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    } else {
+      bumpFastPoll();
+      void poll();
+    }
+  });
 })();

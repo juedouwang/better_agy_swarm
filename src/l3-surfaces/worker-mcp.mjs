@@ -4,7 +4,6 @@ import { createInterface } from 'node:readline';
 import { assertSafeId, isMainModule, isSafeMemberName } from '../l0-foundation/paths.mjs';
 import { WORKER_POST_TASK_STATES } from '../l0-foundation/board-routing.mjs';
 import * as board from '../l1-board/board.mjs';
-import { wakeMentionedWorkers } from '../l2-providers/runner.mjs';
 
 const str = { type: 'string' };
 const bool = { type: 'boolean' };
@@ -119,7 +118,10 @@ export function createWorkerMcpHandler({ dataDir, swarmId, memberName, turnId = 
         ...(effectiveTurnId ? { turnId: effectiveTurnId } : {}),
         env: scopedEnv,
       });
-      wakeMentionedWorkers(swarmId, [message], scopedEnv);
+      if (message.recipients?.length > 0) {
+        const { wakeMentionedWorkers } = await import('../l2-providers/runner.mjs');
+        wakeMentionedWorkers(swarmId, [message], scopedEnv);
+      }
       return message;
     }
     if (name === 'swarm_status') {

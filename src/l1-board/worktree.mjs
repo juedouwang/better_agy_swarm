@@ -1,6 +1,7 @@
-import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { assertSafeId, isSafeMemberName, getWorktreesRoot, isPathInside } from '../l0-foundation/paths.mjs';
 import { writeJsonAtomic, readJsonSafe } from '../l0-foundation/fs-atomic.mjs';
 
@@ -12,10 +13,103 @@ function git(dir, args) {
     encoding: 'utf8', env: gitEnv(), stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024,
   }).trimEnd();
 }
+const execFileAsync = promisify(execFile);
+
 function normPath(p) {
   const resolved = path.resolve(p);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
+
+function packedRef(gitDir, ref) {
+  try {
+    for (const line of readFileSync(path.join(gitDir, 'packed-refs'), 'utf8').split(/\r?\n/)) {
+      if (!line || line.startsWith('#') || line.startsWith('^')) continue;
+      const split = line.indexOf(' ');
+      if (split > 0 && line.slice(split + 1) === ref) return line.slice(0, split);
+    }
+  } catch {}
+  return null;
+}
+
+function resolveGitDir(dotGit, repoRoot) {
+  if (statSync(dotGit).isDirectory()) return realpathSync(dotGit);
+  const content = readFileSync(dotGit, 'utf8').trim();
+  const match = /^gitdir:\s*(.+)$/i.exec(content);
+  if (!match) return null;
+  return realpathSync(path.resolve(repoRoot, match[1]));
+}
+
+function commonGitDir(gitDir) {
+  try { return realpathSync(path.resolve(gitDir, readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim())); }
+  catch { return gitDir; }
+}
+
+function readHeadFromGitDir(gitDir) {
+  const text = readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
+  if (/^[a-f0-9]{40}$/i.test(text)) return text.toLowerCase();
+  const match = /^ref:\s*(.+)$/.exec(text);
+  if (!match) return null;
+  const ref = match[1];
+  const commonDir = commonGitDir(gitDir);
+  for (const base of new Set([gitDir, commonDir])) {
+    try {
+      const loose = readFileSync(path.join(base, ...ref.split('/')), 'utf8').trim();
+      if (/^[a-f0-9]{40}$/i.test(loose)) return loose.toLowerCase();
+    } catch {}
+  }
+  const packed = packedRef(gitDir, ref) || (commonDir !== gitDir ? packedRef(commonDir, ref) : null);
+  return packed && /^[a-f0-9]{40}$/i.test(packed) ? packed.toLowerCase() : null;
+}
+
+export function readGitHeadFast(dir) {
+  let current;
+  try { current = realpathSync(dir); } catch { return null; }
+  for (;;) {
+    const dotGit = path.join(current, '.git');
+    try {
+      const gitDir = resolveGitDir(dotGit, current);
+      if (gitDir) {
+        const head = readHeadFromGitDir(gitDir);
+        if (head) return { gitDir, repoRoot: current, head };
+        break;
+      }
+    } catch {}
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+  try {
+    const repoRoot = realpathSync(git(dir, ['rev-parse', '--show-toplevel']));
+    const gitDir = realpathSync(git(repoRoot, ['rev-parse', '--absolute-git-dir']));
+    const head = git(repoRoot, ['rev-parse', '--verify', 'HEAD^{commit}']);
+    return { gitDir, repoRoot, head };
+  } catch { return null; }
+}
+
+function directMarkerPath(workspace) {
+  const dotGit = path.join(workspace, '.git');
+  try { return path.join(resolveGitDir(dotGit, workspace), 'bswarm-workspace.json'); }
+  catch { return markerPath(workspace); }
+}
+
+function branchExists(root, branch) {
+  const ref = `refs/heads/${branch}`;
+  const fast = readGitHeadFast(root);
+  if (!fast) return true;
+  try { statSync(path.join(fast.gitDir, ...ref.split('/'))); return true; } catch {}
+  return Boolean(packedRef(fast.gitDir, ref));
+}
+
+function assertWorkspaceTarget({ root, mode, swarmId, memberName, env }) {
+  const worktreesRoot = getWorktreesRoot(env);
+  const workspace = path.join(worktreesRoot, swarmId, memberName);
+  if (!isPathInside(worktreesRoot, workspace) || isPathInside(root, worktreesRoot) || normPath(worktreesRoot) === normPath(root)
+      || isPathInside(workspace, root)) throw new Error('Unsafe workspace repository boundary');
+  mkdirSync(path.dirname(workspace), { recursive: true });
+  if (!isPathInside(worktreesRoot, workspace) || existsSync(workspace)) throw new Error('Workspace path already exists or escapes root');
+  return { worktreesRoot, workspace, branch: `bswarm/${swarmId.slice(0, 8)}/${memberName}` };
+}
+
 export function isGitRepo(dir) {
   try { return git(dir, ['rev-parse', '--is-inside-work-tree']) === 'true'; } catch { return false; }
 }
@@ -35,53 +129,103 @@ export function provisionWorkspace({ mode = 'inherit', repoRoot, swarmId, member
   assertSafeId(swarmId);
   if (!isSafeMemberName(memberName)) throw new Error('Unsafe member name');
   const root = realpathSync(repoRoot);
-  const baseCommit = isGitRepo(root) ? getHeadCommit(root) : null;
+  const fast = readGitHeadFast(root);
+  const baseCommit = fast?.head || (isGitRepo(root) ? getHeadCommit(root) : null);
   if (mode === 'inherit') return { workspace: root, mode, branch: null, managed: false, baseCommit };
   if (!['share', 'branch'].includes(mode)) throw new Error('Unknown workspace mode');
   exactRepo(root);
-  getHeadCommit(root);
-  const worktreesRoot = getWorktreesRoot(env);
-  const workspace = path.join(worktreesRoot, swarmId, memberName);
-  if (!isPathInside(worktreesRoot, workspace) || isPathInside(root, worktreesRoot) || normPath(worktreesRoot) === normPath(root)
-      || isPathInside(workspace, root)) throw new Error('Unsafe workspace repository boundary');
-  mkdirSync(path.dirname(workspace), { recursive: true });
-  if (!isPathInside(worktreesRoot, workspace) || existsSync(workspace)) throw new Error('Workspace path already exists or escapes root');
-  const branch = `bswarm/${swarmId.slice(0, 8)}/${memberName}`;
-  // Check the branch before any operation that could partially provision a workspace.
-  if (mode === 'share') {
-    const check = spawnSync('git', ['--literal-pathspecs', '-C', root, 'show-ref', '--verify', '--quiet', `refs/heads/${branch}`], { env: gitEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
-    if (check.status !== 1) throw new Error('Workspace branch already exists or cannot be checked');
-  }
-  // Reserve the destination atomically before Git can create any branch.
+  if (!baseCommit) throw new Error('Workspace must be a repository root');
+  const { worktreesRoot, workspace, branch } = assertWorkspaceTarget({ root, mode, swarmId, memberName, env });
+  if (mode === 'share' && branchExists(root, branch)) throw new Error('Workspace branch already exists or cannot be checked');
   mkdirSync(workspace);
-  let shareProvisioned = false;
   try {
     if (mode === 'share') {
       git(root, ['worktree', 'add', '-b', branch, '--', workspace, 'HEAD']);
-      shareProvisioned = true;
-    }
-    else {
+    } else {
       git(root, ['clone', '--no-hardlinks', '--', root, workspace]);
       git(workspace, ['checkout', '-b', branch]);
     }
     const result = { workspace: realpathSync(workspace), mode, branch, managed: true, baseCommit };
-    writeJsonAtomic(markerPath(workspace), { ...result, repoRoot: root });
+    writeJsonAtomic(directMarkerPath(workspace), { ...result, repoRoot: root });
     return result;
   } catch (error) {
-    if (shareProvisioned) {
-      git(root, ['worktree', 'remove', '--force', '--', workspace]);
-      git(root, ['branch', '-D', '--', branch]);
+    if (mode === 'share' && isPathInside(worktreesRoot, workspace)) {
+      try { git(root, ['worktree', 'remove', '--force', '--', workspace]); } catch {}
+      try { git(root, ['branch', '-D', '--', branch]); } catch {}
+      try { rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }); } catch {}
     } else if (isPathInside(worktreesRoot, workspace)) rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
     throw error;
   }
 }
+
+export async function provisionWorkspaceAsync({ mode = 'inherit', repoRoot, swarmId, memberName, env = process.env }) {
+  assertSafeId(swarmId);
+  if (!isSafeMemberName(memberName)) throw new Error('Unsafe member name');
+  const root = realpathSync(repoRoot);
+  const fast = readGitHeadFast(root);
+  const baseCommit = fast?.head || (isGitRepo(root) ? getHeadCommit(root) : null);
+  if (mode === 'inherit') return { workspace: root, mode, branch: null, managed: false, baseCommit };
+  if (!['share', 'branch'].includes(mode)) throw new Error('Unknown workspace mode');
+  exactRepo(root);
+  if (!baseCommit) throw new Error('Workspace must be a repository root');
+  const { worktreesRoot, workspace, branch } = assertWorkspaceTarget({ root, mode, swarmId, memberName, env });
+  if (mode === 'share' && branchExists(root, branch)) throw new Error('Workspace branch already exists or cannot be checked');
+  mkdirSync(workspace);
+  try {
+    if (mode === 'share') {
+      await execFileAsync('git', ['--literal-pathspecs', '-C', root, 'worktree', 'add', '-b', branch, '--', workspace, 'HEAD'], {
+        env: gitEnv(), windowsHide: true, maxBuffer: 64 * 1024 * 1024,
+      });
+    } else {
+      await execFileAsync('git', ['--literal-pathspecs', '-C', root, 'clone', '--no-hardlinks', '--', root, workspace], {
+        env: gitEnv(), windowsHide: true, maxBuffer: 64 * 1024 * 1024,
+      });
+      await execFileAsync('git', ['--literal-pathspecs', '-C', workspace, 'checkout', '-b', branch], {
+        env: gitEnv(), windowsHide: true, maxBuffer: 64 * 1024 * 1024,
+      });
+    }
+    const result = { workspace: realpathSync(workspace), mode, branch, managed: true, baseCommit };
+    writeJsonAtomic(directMarkerPath(workspace), { ...result, repoRoot: root });
+    return result;
+  } catch (error) {
+    if (mode === 'share' && isPathInside(worktreesRoot, workspace)) {
+      await execFileAsync('git', ['--literal-pathspecs', '-C', root, 'worktree', 'remove', '--force', '--', workspace], { env: gitEnv(), windowsHide: true }).catch(() => {});
+      await execFileAsync('git', ['--literal-pathspecs', '-C', root, 'branch', '-D', '--', branch], { env: gitEnv(), windowsHide: true }).catch(() => {});
+      try { rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }); } catch {}
+    } else if (isPathInside(worktreesRoot, workspace)) rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    throw error;
+  }
+}
+
+function countPorcelainPaths(output) {
+  const records = output.split('\0');
+  let count = 0;
+  for (let index = 0; index < records.length; index++) {
+    const record = records[index];
+    if (record.length < 4) continue;
+    count++;
+    const status = record.slice(0, 2);
+    if (status.includes('R') || status.includes('C')) index++;
+  }
+  return count;
+}
+
 export function getWorkspaceChangeCount(workspace, { baseRef = 'HEAD' } = {}) {
-  const root = exactRepo(workspace);
+  const fast = readGitHeadFast(workspace);
+  const root = fast?.repoRoot || exactRepo(workspace);
+  const head = fast?.head || getHeadCommit(root);
+  if (baseRef === 'HEAD' || baseRef === head) {
+    const output = execFileSync('git', ['--literal-pathspecs', '-C', root, 'status', '--porcelain=v1', '-z', '--untracked-files=all'], {
+      encoding: 'utf8', env: gitEnv(), stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024,
+    });
+    return countPorcelainPaths(output);
+  }
   const base = checkedBase(root, baseRef);
   const tracked = git(root, ['diff', '--name-only', '-z', base, '--']).split('\0').filter(Boolean);
   const untracked = git(root, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean);
   return new Set([...tracked, ...untracked]).size;
 }
+
 export function getWorkspaceDiff(workspace, { baseRef = 'HEAD', maxChars = 20000 } = {}) {
   const root = exactRepo(workspace);
   if (!Number.isSafeInteger(maxChars) || maxChars < 0) throw new Error('Invalid maxChars');

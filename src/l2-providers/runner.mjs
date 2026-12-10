@@ -359,6 +359,31 @@ async function executeTurn({ command, adapter, childEnv, loc, state, patch, time
     let settled = false;
     let aborted = false;
     let timedOut = false;
+    let summaryTimer;
+    let lastSummaryFlush = 0;
+    let reportedSessionId = state.sessionId || null;
+
+    function flushSummary() {
+      clearTimeout(summaryTimer);
+      summaryTimer = null;
+      lastSummaryFlush = Date.now();
+      try { writeJsonAtomic(loc.summary, redactSecrets(state)); } catch {}
+      const update = {
+        sessionId: state.sessionId,
+        lastActivity: state.lastActivity,
+        lastStepCount: state.steps.length,
+        lastUsage: state.usage || null,
+      };
+      pending = pending.then(() => patch(update)).catch(() => {});
+    }
+
+    function scheduleSummary() {
+      const firstSession = !reportedSessionId && state.sessionId;
+      if (firstSession) reportedSessionId = state.sessionId;
+      const remaining = 250 - (Date.now() - lastSummaryFlush);
+      if (firstSession || remaining <= 0) flushSummary();
+      else summaryTimer ||= setTimeout(flushSummary, remaining);
+    }
 
     function abort(reason) {
       if (aborted) return;
@@ -390,15 +415,7 @@ async function executeTurn({ command, adapter, childEnv, loc, state, patch, time
       try {
         appendJsonl(loc.log, { timestamp: new Date().toISOString(), stream: index ? 'stderr' : 'stdout', raw: cleanRaw, event: cleanEvent });
       } catch {}
-      try {
-        writeJsonAtomic(loc.summary, redactSecrets(state));
-      } catch {}
-      pending = pending.then(() => patch({
-        sessionId: state.sessionId,
-        lastActivity: state.lastActivity,
-        lastStepCount: state.steps.length,
-        lastUsage: state.usage || null,
-      })).catch(() => {});
+      scheduleSummary();
       if (index === 0 && (state.permissionDenialStreak || 0) >= permissionAbortStreak) {
         state.abortedLoop = true;
         state.permissionDenied = true;
@@ -412,6 +429,8 @@ async function executeTurn({ command, adapter, childEnv, loc, state, patch, time
       clearTimeout(timeout);
       clearTimeout(escalation);
       clearTimeout(closeGrace);
+      clearTimeout(summaryTimer);
+      summaryTimer = null;
       signal.removeEventListener('abort', onAbort);
       for (const stream of streams) stream.close();
       child.stdout?.destroy();
@@ -858,9 +877,9 @@ export function readListenerChat(swarmId, { limit = 200, env = process.env } = {
   return limit ? readJsonl(locations(swarmId, 'listener', env).listenerChat).slice(-limit) : [];
 }
 
-export async function ensureListenerForSwarm(swarmId, { env = process.env, triggerIfUnread = false } = {}) {
+export async function ensureListenerForSwarm(swarmId, { env = process.env, triggerIfUnread = false, providers } = {}) {
   const swarm = board.getSwarmState(swarmId, { env });
-  const listenerDiv = divisionSummary({ repoRoot: swarm.repoRoot, env }).find(d => d.id === 'listener');
+  const listenerDiv = divisionSummary({ repoRoot: swarm.repoRoot, env, providers }).find(d => d.id === 'listener');
   const existing = swarm.members?.listener || null;
   if (!listenerDiv || listenerDiv.effectiveMode !== 'assigned' || !listenerDiv.resolved) {
     return null;

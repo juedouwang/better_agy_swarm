@@ -808,6 +808,7 @@
         if (!res.queued) throw new Error(`私聊暂不可用：${res.reason || 'Worker 未激活'}`);
         directTxt.value = '';
         toast(`已发送私聊追问给 @${workerName}`);
+        void host.forcePoll?.();
         await refresh({ force: true });
       } catch (err) {
         toast(err.message);

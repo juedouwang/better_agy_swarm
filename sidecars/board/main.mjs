@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, watch, writeSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, watch, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createServer } from 'node:http';
 import path from 'node:path';
@@ -13,8 +13,8 @@ import { redactSecrets } from '../../src/l0-foundation/redact.mjs';
 import { DEPARTMENTS } from '../../src/l0-foundation/board-routing.mjs';
 import * as board from '../../src/l1-board/board.mjs';
 import { cleanupWorkspace, provisionWorkspace } from '../../src/l1-board/worktree.mjs';
-import { providerSummary, providerModelCatalog, resolveEngineAndVariant, upsertVariant, deleteVariant, upsertCustomProvider, setProviderEnabled } from '../../src/l2-providers/registry.mjs';
-import { divisionSummary, saveDivisionAssignment, resetDivisionAssignments, resolveDepartmentDefaults } from '../../src/l2-providers/divisions.mjs';
+import { providerSummary, providerModelCatalog, providerModelCatalogAsync, resolveEngineAndVariant, upsertVariant, deleteVariant, upsertCustomProvider, setProviderEnabled } from '../../src/l2-providers/registry.mjs';
+import { divisionSummary, saveDivisionAssignment, resetDivisionAssignments, enforceDivisionPolicy } from '../../src/l2-providers/divisions.mjs';
 import { closeSwarmAndCleanup, stopWorkerProcess, triggerWorkerWakeup, wakeMentionedWorkers, ensureListenerForSwarm, maybeWakeListener, translateSwarmNow } from '../../src/l2-providers/runner.mjs';
 import { activeSwarmId, exportArchive, readRawFiles, snapshot, workerDetail } from '../../src/l3-surfaces/board-view-model.mjs';
 
@@ -222,6 +222,17 @@ export function createBoardApiHandler({ env = process.env } = {}) {
       }
       return result;
     },
+    async getProviderModelsAsync(query = {}) {
+      const refresh = query.refresh === undefined ? false : booleanValue(query.refresh, 'refresh');
+      const catalog = await providerModelCatalogAsync({ env: dataEnv, refresh, engine: query.engine || undefined });
+      const result = { engines: catalog };
+      if (query.engine) {
+        const selected = catalog[query.engine];
+        result.models = selected?.models || [];
+        result.profiles = selected?.profiles || [];
+      }
+      return result;
+    },
     saveVariant(data) {
       return upsertVariant(data.engine, data.variant, { env: dataEnv });
     },
@@ -254,11 +265,22 @@ export function createBoardApiHandler({ env = process.env } = {}) {
         try { state = board.getSwarmState(id, { env: reqEnv }); } catch {}
       }
       const isReset = data.reset !== undefined && booleanValue(data.reset, 'reset');
+      const reqEffort = data.reasoningEffort ?? data.reasoning_effort;
+      const hasAssignment = Boolean(data.engine || data.variant || data.model);
       const divisions = isReset
         ? await resetDivisionAssignments({ repoRoot: state?.repoRoot, env: reqEnv })
         : await saveDivisionAssignment(
             data.department,
-            data.engine || data.variant ? { engine: data.engine, variant: data.variant || undefined } : null,
+            hasAssignment
+              ? {
+                  engine: data.engine || undefined,
+                  variant: data.variant || undefined,
+                  model: data.model || undefined,
+                  profile: data.profile || undefined,
+                  reasoningEffort: reqEffort || undefined,
+                  label: data.label || undefined,
+                }
+              : null,
             { repoRoot: state?.repoRoot, env: reqEnv },
           );
       if (state && !state.closed && (isReset || data.department === 'listener')) {
@@ -291,7 +313,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
       const hasTail = query.tail !== undefined;
       const tail = hasTail ? integerValue(query.tail, 'tail') : null;
       const reqEnv = { ...resolveEnv(conversationId), BSWARM_RAW_TAB: rawTab ? '1' : '0' };
-      const snap = snapshot({ swarm_id: requestedId || undefined, conversationId, since_seq: 0 }, reqEnv);
+      const snap = snapshot({ swarm_id: requestedId || undefined, conversationId, since_seq: 0, computeEtag: false }, reqEnv);
       const allMessages = snap.messages || [];
       const totalMessages = allMessages.length;
       let messages = hasSince && snap.swarm
@@ -453,15 +475,33 @@ export function createBoardApiHandler({ env = process.env } = {}) {
         return triggerWorkerWakeup({ swarmId: id, memberName: data.name, env: reqEnv });
       }
       if (data.action === 'switch') {
-        const hasSelection = data.engine !== undefined || data.variant !== undefined || data.model !== undefined || data.profile !== undefined;
-        const selection = hasSelection
-          ? resolveEngineAndVariant({
-              engine: data.engine || (data.variant && data.engine === undefined ? undefined : member.engine),
-              variant: data.variant || (data.engine === undefined || data.engine === member.engine ? member.variant : undefined),
-              model: data.model,
-              profile: data.profile,
-              capability: data.capability || undefined,
+        const reqEffort = data.reasoningEffort ?? data.reasoning_effort;
+        const hasSelection = data.engine !== undefined || data.variant !== undefined || data.model !== undefined
+          || data.profile !== undefined || reqEffort !== undefined;
+        const switchPolicy = member.department && hasSelection
+          ? enforceDivisionPolicy({
+              department: member.department,
+              engine: data.engine || undefined,
+              variant: data.variant || undefined,
+              model: data.model || undefined,
+              profile: data.profile || undefined,
+              reasoningEffort: reqEffort || undefined,
             }, { repoRoot: state.repoRoot, env: reqEnv })
+          : null;
+        const selection = hasSelection
+          ? resolveEngineAndVariant(
+              switchPolicy?.locked
+                ? { ...switchPolicy.enforced, capability: data.capability || undefined }
+                : {
+                    engine: data.engine || (data.variant && data.engine === undefined ? undefined : member.engine),
+                    variant: data.variant || (data.engine === undefined || data.engine === member.engine ? member.variant : undefined),
+                    model: data.model,
+                    profile: data.profile,
+                    reasoningEffort: reqEffort,
+                    capability: data.capability || undefined,
+                  },
+              { repoRoot: state.repoRoot, env: reqEnv },
+            )
           : null;
         await stopWorkerProcess({ swarmId: id, memberName: data.name, env: reqEnv });
         const patch = { status: 'waiting', error: null, stopReason: null, errorSummary: null, activeTurnId: null };
@@ -469,7 +509,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
           const { visual, ...fields } = selection;
           Object.assign(patch, fields);
         }
-        if (data.model !== undefined) patch.model = data.model || null;
+        if (data.model !== undefined && !switchPolicy?.locked) patch.model = data.model || null;
         if (data.capability !== undefined) patch.capability = data.capability;
         if ([true, 'true', '1'].includes(data.resetSession) || (selection && selection.engine !== member.engine)) patch.sessionId = null;
         if (['failed', 'cancelled'].includes(member.taskState)) {
@@ -493,18 +533,39 @@ export function createBoardApiHandler({ env = process.env } = {}) {
       if (!id) throw new Error('No active swarm');
       const state = board.getSwarmState(id, { env: reqEnv });
       const dept = data.department || undefined;
-      const deptDefaults = dept ? resolveDepartmentDefaults(dept, data, { repoRoot: state.repoRoot, env: reqEnv }) : {};
-      const { visual, ...selection } = resolveEngineAndVariant({
-        engine: data.engine || deptDefaults.engine || (data.variant ? undefined : 'codex'),
-        variant: data.variant || deptDefaults.variant,
-        model: data.model,
-        profile: data.profile,
-        capability: data.capability || deptDefaults.capability,
-        extraArgs: data.extra_args ?? data.extraArgs,
-      }, { repoRoot: state.repoRoot, env: reqEnv });
+      const reqEffort = (data.reasoningEffort ?? data.reasoning_effort) || undefined;
+      const providers = providerSummary({ repoRoot: state.repoRoot, env: reqEnv, includeUnavailable: true });
+      const policy = enforceDivisionPolicy({
+        department: dept,
+        engine: data.engine || undefined,
+        variant: data.variant || undefined,
+        model: data.model || undefined,
+        profile: data.profile || undefined,
+        reasoningEffort: reqEffort,
+        capability: data.capability || undefined,
+        workspace: data.workspace || undefined,
+      }, { repoRoot: state.repoRoot, env: reqEnv, providers });
+      const { visual, ...selection } = resolveEngineAndVariant(
+        policy.locked
+          ? {
+              ...policy.enforced,
+              capability: data.capability || policy.defaults.capability,
+              extraArgs: data.extra_args ?? data.extraArgs,
+            }
+          : {
+              engine: data.engine || (data.variant ? undefined : 'codex'),
+              variant: data.variant,
+              model: data.model,
+              profile: data.profile,
+              reasoningEffort: reqEffort,
+              capability: data.capability || policy.defaults.capability,
+              extraArgs: data.extra_args ?? data.extraArgs,
+            },
+        { repoRoot: state.repoRoot, env: reqEnv },
+      );
       const role = dept === 'listener' ? 'listener' : 'worker';
       const capability = role === 'listener' ? 'readonly' : selection.capability;
-      const workspaceMode = data.workspace || deptDefaults.workspace || 'inherit';
+      const workspaceMode = data.workspace || policy.defaults.workspace || 'inherit';
       const workspace = provisionWorkspace({ mode: workspaceMode, repoRoot: state.repoRoot, swarmId: id, memberName: data.name, env: reqEnv });
       let result;
       try {
@@ -536,12 +597,13 @@ export function createBoardApiHandler({ env = process.env } = {}) {
   const fields = {
     getProviders: [],
     getProviderModels: ['engine', 'refresh'],
+    getProviderModelsAsync: ['engine', 'refresh'],
     saveVariant: ['engine', 'variant'],
     removeVariant: ['engine', 'id'],
     toggleProvider: ['engine', 'enabled'],
     saveCustomProvider: ['provider'],
     getDivisions: common,
-    saveDivision: [...common, 'department', 'engine', 'variant', 'reset'],
+    saveDivision: [...common, 'department', 'engine', 'variant', 'model', 'profile', 'reasoningEffort', 'reasoning_effort', 'label', 'reset'],
     translateListener: [...common, 'force'],
     getSwarm: [...common, 'since', 'since_seq', 'tail', 'known', 'rosterKey', 'etag', 'omitRaw', 'raw', 'rawTab'],
     getSwarmMessages: [...common, 'before', 'beforeSeq', 'before_seq', 'rosterKey', 'limit'],
@@ -549,8 +611,8 @@ export function createBoardApiHandler({ env = process.env } = {}) {
     getWorkerDetail: [...common, 'name', 'log_limit', 'include_diff'],
     postCoordinator: [...common, 'text', 'channel', 'task_state', 'taskState', 'blocked_on', 'blockedOn', 'task_updates', 'taskUpdates'],
     directMessage: [...common, 'name', 'text'],
-    workerAction: [...common, 'name', 'action', 'engine', 'variant', 'profile', 'model', 'capability', 'resetSession', 'task_state', 'taskState', 'blocked_on', 'blockedOn', 'note', 'plan', 'goal', 'tasks', 'threads'],
-    addWorker: [...common, 'name', 'department', 'engine', 'variant', 'profile', 'extra_args', 'extraArgs', 'model', 'brief', 'workspace', 'channel', 'capability', 'no_spawn'],
+    workerAction: [...common, 'name', 'action', 'engine', 'variant', 'profile', 'model', 'reasoningEffort', 'reasoning_effort', 'capability', 'resetSession', 'task_state', 'taskState', 'blocked_on', 'blockedOn', 'note', 'plan', 'goal', 'tasks', 'threads'],
+    addWorker: [...common, 'name', 'department', 'engine', 'variant', 'profile', 'extra_args', 'extraArgs', 'model', 'reasoningEffort', 'reasoning_effort', 'brief', 'workspace', 'channel', 'capability', 'no_spawn'],
   };
   const required = {
     saveVariant: ['engine'],
@@ -607,7 +669,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
 }
 const API_ROUTES = [
   ['GET', '/api/providers', 'getProviders'],
-  ['GET', '/api/providers/models', 'getProviderModels'],
+  ['GET', '/api/providers/models', 'getProviderModelsAsync'],
   ['POST', '/api/providers/variant', 'saveVariant'],
   ['DELETE', '/api/providers/variant', 'removeVariant'],
   ['POST', '/api/providers/toggle', 'toggleProvider'],
@@ -637,10 +699,17 @@ function isLoopbackHost(host) {
 }
 const BOARD_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'none'; child-src 'none'";
 
+const assetCache = new Map();
 function assetContents(file) {
   const target = path.join(uiDir, file);
-  if (existsSync(target)) return readFileSync(target, 'utf8');
-  throw new Error(`Missing sidecar UI asset: ${file}`);
+  let stat;
+  try { stat = statSync(target); } catch { throw new Error(`Missing sidecar UI asset: ${file}`); }
+  const stamp = `${stat.mtimeMs}:${stat.size}`;
+  const cached = assetCache.get(target);
+  if (cached?.stamp === stamp) return cached.content;
+  const content = readFileSync(target, 'utf8');
+  assetCache.set(target, { stamp, content });
+  return content;
 }
 
 function preloadScript(conversationId, token = '') {
@@ -735,7 +804,12 @@ export function createStandaloneServer({ env = process.env, api = createBoardApi
   });
 }
 async function startSidecar() {
-  const wake = createWakeWatcher().start();
+  const env = process.env;
+  const dataEnv = { ...env, BSWARM_DATA_DIR: sidecarDataRoot(env) };
+  const wake = createWakeWatcher({ env: dataEnv });
+  if (env.BSWARM_DISABLE_PREWARM !== '1' && env.NODE_ENV !== 'test' && !env.NODE_TEST_CONTEXT) {
+    setTimeout(() => { void providerModelCatalogAsync({ env: dataEnv }).catch(() => {}); }, 200).unref();
+  }
   for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => { void wake.stop(); });
 
   const hasSidecarEnv = Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN && process.env.ANTIGRAVITY_SIDECAR_WEB_PORT);
@@ -747,7 +821,9 @@ async function startSidecar() {
         env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: app.config.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '' },
       });
       registerRoutes(app, api, { SidecarResponse: Response });
-      await app.run();
+      const running = app.run();
+      setImmediate(() => wake.start());
+      await running;
       return;
     } catch (error) {
       writeSync(2, `Better Swarm Sidecar SDK unavailable, falling back to standalone HTTP: ${error.message}\n`);
@@ -757,6 +833,7 @@ async function startSidecar() {
   if (process.env.BSWARM_STANDALONE_PORT) {
     const server = createStandaloneServer();
     server.listen(Number(process.env.BSWARM_STANDALONE_PORT), '127.0.0.1');
+    setImmediate(() => wake.start());
     for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => server.close());
   }
 }

@@ -14,13 +14,15 @@ import { isNativeAntigravityMember } from '../l2-providers/adapters/antigravity.
 import { isWorkerProcessAlive, readWorkerLog, readWorkerSummary, readListenerChat } from '../l2-providers/runner.mjs';
 
 const changeCounts = new Map();
-function changedFileCount(member) {
+function changedFileCount(member, lookupCache = new Map()) {
   if (!member?.workspace) return null;
   const key = JSON.stringify([member.workspace, member.baseCommit]);
+  if (lookupCache.has(key)) return lookupCache.get(key);
   const cached = changeCounts.get(key);
-  if (cached && Date.now() - cached.time < 5000) return cached.count;
+  if (cached && Date.now() - cached.time < 5000) { lookupCache.set(key, cached.count); return cached.count; }
   let count = null;
   try { count = getWorkspaceChangeCount(member.workspace, { baseRef: member.baseCommit || 'HEAD' }); } catch {}
+  lookupCache.set(key, count);
   changeCounts.set(key, { count, time: Date.now() });
   if (changeCounts.size > 256) changeCounts.delete(changeCounts.keys().next().value);
   return count;
@@ -397,7 +399,9 @@ function buildMessageActivityMaps(messages) {
   return { lastPost, lastMentionTo };
 }
 
-export function enrichMembers(swarm, { head = 0, postStats = new Map(), messages = [], providers = [], channels = [], unreadOf, env = process.env } = {}) {
+export function enrichMembers(swarm, { head = 0, postStats = new Map(), messages = [], providers = [], divisions: suppliedDivisions, channels = [], unreadOf, env = process.env } = {}) {
+  const divisions = suppliedDivisions || divisionSummary({ repoRoot: swarm?.repoRoot, env, providers });
+  const workspaceCounts = new Map();
   const list = [];
   const { lastPost, lastMentionTo } = buildMessageActivityMaps(messages);
   const now = Date.now();
@@ -540,7 +544,7 @@ export function enrichMembers(swarm, { head = 0, postStats = new Map(), messages
       stopReason,
       errorSummary,
       error: m.error || null,
-      changedFileCount: name === 'coordinator' || role === 'listener' || rawStatus === 'killed' ? null : changedFileCount(m),
+      changedFileCount: swarm?.closed || name === 'coordinator' || role === 'listener' || rawStatus === 'killed' ? null : changedFileCount(m, workspaceCounts),
       external,
       visual: { ...provider?.visual, accent: m.variantAccent || variant?.accent },
     });
@@ -548,7 +552,7 @@ export function enrichMembers(swarm, { head = 0, postStats = new Map(), messages
   if (!Object.hasOwn(swarm?.members || {}, 'listener')) {
     const chatRows = readListenerChat(swarm.swarmId, { limit: 500, env });
     if (chatRows.length > 0) {
-      const listenerDiv = divisionSummary({ repoRoot: swarm.repoRoot, env }).find(d => d.id === 'listener');
+      const listenerDiv = divisions.find(d => d.id === 'listener');
       const res = listenerDiv?.resolved || null;
       const eng = res?.engine || chatRows[0]?.engine || 'antigravity';
       const prov = providers.find(p => p.id === eng);
@@ -760,7 +764,7 @@ function normalizeMessages(rawMessages, membersMap) {
   return { messages, postStats, edges: [...edges.values()], nonControlCount, firstPostTs };
 }
 
-export function snapshot({ swarm_id, conversationId, since_seq = 0, etag } = {}, env = process.env) {
+export function snapshot({ swarm_id, conversationId, since_seq = 0, etag, computeEtag = true } = {}, env = process.env) {
   const conv = conversationId ?? env.ANTIGRAVITY_CONVERSATION_ID ?? '';
   const reqEnv = conv ? { ...env, ANTIGRAVITY_CONVERSATION_ID: conv } : env;
   const activeId = activeSwarmId(swarm_id, reqEnv, { strictConversation: true, allowFallback: !conv });
@@ -769,7 +773,7 @@ export function snapshot({ swarm_id, conversationId, since_seq = 0, etag } = {},
     try { swarm = board.getSwarmState(activeId, { env: reqEnv }); } catch { swarm = null; }
   }
   const providers = providerSummary({ repoRoot: swarm?.repoRoot, env: reqEnv, includeUnavailable: true });
-  const divisions = divisionSummary({ repoRoot: swarm?.repoRoot, env: reqEnv });
+  const divisions = divisionSummary({ repoRoot: swarm?.repoRoot, env: reqEnv, providers });
   const rawTab = reqEnv.BSWARM_RAW_TAB === '1' || reqEnv.BSWARM_RAW_TAB === 'true';
 
   if (!swarm) {
@@ -810,7 +814,7 @@ export function snapshot({ swarm_id, conversationId, since_seq = 0, etag } = {},
       nonControlCount: 0,
       firstPostTs: null,
     };
-    empty.etag = createHash('sha256').update(JSON.stringify(empty)).digest('hex').slice(0, 32);
+    if (computeEtag) empty.etag = createHash('sha256').update(JSON.stringify(empty)).digest('hex').slice(0, 32);
     return empty;
   }
 
@@ -819,7 +823,7 @@ export function snapshot({ swarm_id, conversationId, since_seq = 0, etag } = {},
   const { messages, postStats, edges, nonControlCount, firstPostTs } = normalizeMessages(rawMessages, swarm.members);
   const channels = buildChannelsList(swarm);
   const head = messages.length ? Math.max(swarm.lastSeq || 0, messages[messages.length - 1].seq) : (swarm.lastSeq || 0);
-  const members = enrichMembers(swarm, { head, postStats, messages, providers, channels, env: reqEnv });
+  const members = enrichMembers(swarm, { head, postStats, messages, providers, divisions, channels, env: reqEnv });
   const plan = resolvePlan(swarm, reqEnv, members);
   const workstreams = buildWorkstreams(swarm, members, plan, head);
   const taskSummary = computeTaskSummary(members);
@@ -873,13 +877,13 @@ export function snapshot({ swarm_id, conversationId, since_seq = 0, etag } = {},
     nonControlCount,
     firstPostTs,
   };
-  result.etag = createHash('sha256').update(JSON.stringify(result)).digest('hex').slice(0, 32);
+  if (computeEtag) result.etag = createHash('sha256').update(JSON.stringify(result)).digest('hex').slice(0, 32);
   if (since_seq > 0) {
     result.messages = messages.filter(message => message.seq > since_seq);
     result.delta = true;
     result.since = since_seq;
   }
-  if (etag && etag === result.etag) {
+  if (computeEtag && etag && etag === result.etag) {
     return {
       conversationId: conv || null,
       swarm: swarm.swarmId,

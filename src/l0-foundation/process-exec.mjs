@@ -1,11 +1,13 @@
 import { spawnSync } from 'node:child_process';
-import { accessSync, constants, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants, readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 const win32 = process.platform === 'win32';
 const defaultPathext = ['.com', '.exe', '.bat', '.cmd'];
 const unsafeCmdChars = /[\r\n"&|<>^%!]/;
 const unsafeBatchArgChars = /[\r\n"&|<>^%!();=]/;
+const emptyDirectory = new Set();
+const directoryIndexCache = new Map();
 
 function envValue(env, name) {
   if (!env) return undefined;
@@ -48,29 +50,60 @@ function isExecutablePosix(file) {
   try { accessSync(file, constants.X_OK); return isFile(file); } catch { return false; }
 }
 
+export function clearExecutableCache() {
+  directoryIndexCache.clear();
+}
+
+function directoryIndex(dir) {
+  let mtimeMs = null;
+  try {
+    const st = statSync(dir);
+    if (st.isDirectory()) mtimeMs = st.mtimeMs;
+  } catch {}
+  if (mtimeMs === null) {
+    directoryIndexCache.delete(dir);
+    return emptyDirectory;
+  }
+  const cached = directoryIndexCache.get(dir);
+  if (cached && cached.mtimeMs === mtimeMs) return cached.names;
+  let names = emptyDirectory;
+  try { names = new Set(readdirSync(dir).map(name => name.toLowerCase())); } catch {}
+  directoryIndexCache.set(dir, { names, mtimeMs });
+  return names;
+}
+
 export function resolveExecutable(bin, env = process.env) {
   if (!bin || typeof bin !== 'string') return null;
   const hasSep = bin.includes('/') || (win32 && bin.includes('\\'));
-  if (!win32) {
-    const candidates = hasSep ? [bin] : getPathEnv(env).split(path.delimiter).filter(Boolean).map(dir => path.join(dir, bin));
-    return candidates.find(isExecutablePosix) || null;
+  if (hasSep) {
+    if (!win32) return isExecutablePosix(bin) ? path.resolve(bin) : null;
+    const ext = path.extname(bin).toLowerCase();
+    const exts = getPathext(env);
+    const candidate = ext && exts.includes(ext) ? bin : exts.map(suffix => `${bin}${suffix}`).find(isFile);
+    return candidate && isFile(candidate) ? path.resolve(candidate) : null;
   }
-  const exts = getPathext(env);
-  const ext = path.extname(bin).toLowerCase();
-  const hasExecExt = ext !== '' && exts.includes(ext);
-  const dirs = hasSep ? [null] : getPathEnv(env).split(path.delimiter).filter(Boolean);
-  for (const dir of dirs) {
-    const base = dir === null ? bin : path.join(dir, bin);
-    if (hasExecExt) {
-      if (isFile(base)) return path.resolve(base);
-    } else {
-      for (const suffix of exts) {
-        const candidate = `${base}${suffix}`;
-        if (isFile(candidate)) return path.resolve(candidate);
-      }
+  const pathValue = getPathEnv(env);
+  const dirs = pathValue.split(path.delimiter).filter(Boolean);
+  let result = null;
+  if (!win32) {
+    for (const dir of dirs) {
+      if (!directoryIndex(dir).has(bin.toLowerCase())) continue;
+      const candidate = path.join(dir, bin);
+      if (isExecutablePosix(candidate)) { result = path.resolve(candidate); break; }
+    }
+  } else {
+    const exts = getPathext(env);
+    const ext = path.extname(bin).toLowerCase();
+    const hasExecExt = ext !== '' && exts.includes(ext);
+    for (const dir of dirs) {
+      const names = directoryIndex(dir);
+      const base = path.join(dir, bin);
+      const candidates = hasExecExt ? [base] : exts.map(suffix => `${base}${suffix}`);
+      result = candidates.find(candidate => names.has(path.basename(candidate).toLowerCase()) && isFile(candidate)) || null;
+      if (result) { result = path.resolve(result); break; }
     }
   }
-  return null;
+  return result;
 }
 
 function tokenizeCommandLine(line) {
@@ -125,6 +158,7 @@ function unwrapWindowsShim(file, env, depth = 0) {
   }
   const dir = path.dirname(file) + path.sep;
   let cmdLine = lines[execIndex].replace(/\s%\*\s*$/, '').trim();
+  cmdLine = cmdLine.replace(/^endLocal\s*&\s*goto\s+#_undefined_#\s+2>NUL\s*\|\|\s*title\s+%COMSPEC%\s*&\s*/i, '');
   if (/[&|<>]/.test(cmdLine)) return null;
   cmdLine = cmdLine.replace(/%dp0%/gi, dir).replace(/%~dp0/gi, dir).replace(/%_prog%/gi, process.execPath);
   if (/%[^%]+%/.test(cmdLine)) return null;

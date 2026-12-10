@@ -7,9 +7,10 @@
   const selectedSwarm = params.get('swarmId') || '';
   const rawAllowed = () => Boolean(snap?.rawTab || /^(1|true)$/.test(params.get('raw')));
   const PAGE = 80;
-  let snap = null, tab = 'overview', graphMode = 'hive', replay = null;
+  let snap = null, tab = 'overview', hiveLinkMode = 'all', replay = null;
   let providers = [], offset = 0, polling = null, paging = null, rawVersion = 0;
   let initialError = '', preparingReplay = false;
+  let hiveFocus = { mode: 'swarm' }, pinCacheKey = '';
   const swarmId = () => snap?.activeSwarmId || snap?.id || snap?.swarm || '';
   const getMember = name => snap?.members.find(member => member.name === name);
   const engineLabel = id => providers.find(p => p.id === id)?.label || id || '—';
@@ -56,6 +57,8 @@
     try {
       providers = (await request('/api/providers')).providers || [];
       agents.update(providers);
+      divisions.update(undefined, providers);
+      if (tab === 'divisions') void divisions.load();
       inspector.updateChoices();
     } catch (err) { toast(err.message); }
     return providers;
@@ -65,10 +68,13 @@
     getSnap: () => snap, getProviders: () => providers, getEngineHealth: () => snap?.engineHealth || {},
     canOpenConversation: () => typeof window.sidecar?.openConversation === 'function',
     openConversation: id => run(() => window.sidecar.openConversation(id)),
+    openWorker: name => inspector.open(name),
+    jumpSeq: seq => jumpSeq(seq),
     copy: text => run(async () => { await navigator.clipboard.writeText(text); toast('已复制'); }),
     forcePoll: () => poll(true),
   };
   const agents = window.BetterSwarmAgents.createAgents(host);
+  const divisions = window.BetterSwarmAgents.createDivisions(host);
   const inspector = window.BetterSwarmInspector.createInspector(host);
   const acceptPending = new Set();
   function accept(name) {
@@ -84,19 +90,165 @@
     });
   }
   const taskLabels = { queued: '排队中', active: '进行中', review: '待审查', done: '已完成', blocked: '已阻塞', failed: '已失败', cancelled: '已取消' };
-  function memberLink(name) {
-    return getMember(name) && name !== 'coordinator' ? `<button class="member-link" data-worker="${esc(name)}">@${esc(name)}</button>` : `<strong>@${esc(name)}</strong>`;
+  const procLabels = { working: '工作中', waiting: '等待中', parked: '已休眠', idle: '空闲', error: '运行异常', killed: '已终止' };
+  const capLabels = { readonly: '只读', workspace: '工作区读写', full: '完全放行' };
+  const taskTagCls = { done: 'ok', active: 'info', review: 'warn', blocked: 'warn', failed: 'bad', queued: 'muted', cancelled: 'muted' };
+  const protoMeta = {
+    done: ['已完成', 'ok'],
+    review: ['待审查', 'warn'],
+    checkpoint: ['阶段进展', 'info'],
+    blocked: ['已阻塞', 'warn'],
+    failed: ['运行异常', 'bad'],
+  };
+  const expandedMsgs = new Set();
+  const feedClk = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  function fmtFeedTime(raw) {
+    const d = raw ? new Date(raw) : null;
+    return d && !Number.isNaN(d.getTime()) ? feedClk.format(d) : String(raw || '');
   }
+  function memberLink(name) {
+    return getMember(name) && name !== 'coordinator' ? `<button type="button" class="member-link" data-worker="${esc(name)}">@${esc(name)}</button>` : `<strong>@${esc(name)}</strong>`;
+  }
+  function formatFeedBody(rawText) {
+    const pres = [], codes = [], links = [];
+    let src = String(rawText || '').replace(/\r\n/g, '\n');
+    src = src.replace(/```[^\n]*\n([\s\S]*?)```/g, (_, body) => {
+      const idx = pres.push(`<pre class="msg-pre"><code>${esc(body.replace(/\n$/, ''))}</code></pre>`) - 1;
+      return `\x00PRE${idx}\x00`;
+    });
+    src = src.replace(/`([^`\n]+)`/g, (_, code) => {
+      const idx = codes.push(`<code class="msg-code">${esc(code)}</code>`) - 1;
+      return `\x00CODE${idx}\x00`;
+    });
+    src = src.replace(/\[([^\]\n]+)\]\(\s*<?([^)\s>]+)>?\s*\)/g, (_, label, url) => {
+      const safeHref = /^https?:\/\/\S+$/i.test(url) ? esc(url) : '';
+      const rendered = safeHref
+        ? `<a class="msg-ext-link" href="${safeHref}" target="_blank" rel="noopener noreferrer" title="${safeHref}">${esc(label)}</a>`
+        : `<span class="msg-ref-link" title="${esc(url)}">${esc(label)}</span>`;
+      const idx = links.push(rendered) - 1;
+      return `\x00LINK${idx}\x00`;
+    });
+    let safe = esc(src);
+    safe = safe.replace(/\[(done|review|checkpoint|blocked|failed)\]/gi, (_, k) => {
+      const meta = protoMeta[k.toLowerCase()];
+      return meta ? `<span class="bs-tag ${meta[1]}">${meta[0]}</span>` : _;
+    });
+    safe = safe.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+    safe = safe.replace(/(^|[\s(（])@([a-zA-Z0-9_-]{2,32})/g, (full, pre, name) => {
+      if (getMember(name) && name !== 'coordinator') return `${pre}<button type="button" class="mention-pill" data-worker="${esc(name)}">@${esc(name)}</button>`;
+      if (name === 'coordinator' || getMember(name)) return `${pre}<span class="mention-pill">@${esc(name)}</span>`;
+      return full;
+    });
+    safe = safe.replace(/(^|[\s(（])#(\d{1,5})\b/g, '$1<button type="button" class="seq-pill" data-jump="$2">#$2</button>');
+
+    const blocks = [];
+    let listTag = '', listItems = [];
+    const flushList = () => {
+      if (listTag) {
+        blocks.push(`<${listTag}>${listItems.join('')}</${listTag}>`);
+        listTag = '';
+        listItems = [];
+      }
+    };
+    for (const line of safe.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) { flushList(); continue; }
+      if (/^\x00PRE\d+\x00$/.test(trimmed)) { flushList(); blocks.push(trimmed); continue; }
+      const ulMatch = trimmed.match(/^[-*]\s+([\s\S]+)$/);
+      if (ulMatch) {
+        if (listTag && listTag !== 'ul') flushList();
+        listTag = 'ul';
+        listItems.push(`<li>${ulMatch[1]}</li>`);
+        continue;
+      }
+      const olMatch = trimmed.match(/^\d+\.\s+([\s\S]+)$/);
+      if (olMatch) {
+        if (listTag && listTag !== 'ol') flushList();
+        listTag = 'ol';
+        listItems.push(`<li>${olMatch[1]}</li>`);
+        continue;
+      }
+      flushList();
+      blocks.push(`<p>${trimmed}</p>`);
+    }
+    flushList();
+
+    let html = blocks.join('') || `<p>${safe}</p>`;
+    html = html.replace(/\x00LINK(\d+)\x00/g, (_, i) => links[Number(i)] || '');
+    html = html.replace(/\x00CODE(\d+)\x00/g, (_, i) => codes[Number(i)] || '');
+    html = html.replace(/\x00PRE(\d+)\x00/g, (_, i) => pres[Number(i)] || '');
+    return html;
+  }
+  const deptLabels = { idea: '💡 点子蜂', builder: '🔨 力工蜂', inspector: '⚖️ 督察蜂', listener: '🎧 监听蜂' };
   function renderMembers() {
     $('member-list').innerHTML = snap.members.map(m => {
-      const src = window.SwarmHive.beeSrc(m.name, m.status);
-      const canAccept = !snap.closed && !m.killed && m.name !== 'coordinator' && ['review', 'blocked'].includes(m.taskState);
-      return `<article class="member-card"${m.name !== 'coordinator' ? ` data-worker="${esc(m.name)}"` : ''}><img alt="" width="44" height="36" src="${esc(src)}"><div>${memberLink(m.name)}<p>${esc(engineLabel(m.engine))} · ${esc(m.variant || m.role)}</p></div><span class="badge">${esc(taskLabels[m.taskState] || m.status)}</span>${canAccept ? `<button data-accept="${esc(m.name)}">验收完成</button>` : ''}</article>`;
-    }).join('') || '<p>暂无成员。</p>';
+      const isCoord = m.name === 'coordinator' || m.role === 'coordinator';
+      const isListener = m.role === 'listener' || m.department === 'listener';
+      const src = window.SwarmHive.beeSrc(m.name, isListener && m.status !== 'working' ? 'done' : m.status);
+      const tileBg = window.SwarmHive.tileBgForEngine?.(m.engine, isCoord ? '#f5bd38' : (m.variantAccent || m.visual?.color)) || '';
+      const statusText = isCoord
+        ? (procLabels[m.status] || '等待中')
+        : isListener
+          ? (m.status === 'working' ? '正在翻译群聊…' : '旁听监工中')
+          : (taskLabels[m.taskState] || procLabels[m.status] || m.status || '排队中');
+      const cls = isCoord
+        ? (m.status === 'working' ? 'info' : 'ok')
+        : isListener
+          ? (m.status === 'working' ? 'info' : 'ok')
+          : (taskTagCls[m.taskState] || (m.status === 'error' ? 'bad' : 'muted'));
+      const metaParts = isCoord
+        ? ['协调者', engineLabel(m.engine)]
+        : isListener
+          ? ['🎧 同声传译监工', engineLabel(m.engine), m.model || m.variant, `已译 ${m.listenerChatCount || 0} 条人话`].filter(Boolean)
+          : [deptLabels[m.department], engineLabel(m.engine), m.variant, capLabels[m.capability]].filter(Boolean);
+      const note = isListener
+        ? (m.errorSummary || '点击卡片直接打开「人话团队群聊」查看实时翻译')
+        : (m.errorSummary || m.taskNote || '');
+      const canAccept = !snap.closed && !m.killed && !isCoord && !isListener && ['review', 'blocked'].includes(m.taskState);
+      return `<article class="member-card${isListener ? ' is-listener-card' : ''}"${!isCoord ? ` data-worker="${esc(m.name)}"` : ''}>
+        <span class="bs-bee-tile sz-md"${tileBg ? ` style="${esc(tileBg)}"` : ''} aria-hidden="true"><img alt="" width="33" height="27" src="${esc(src)}"></span>
+        <div class="member-main">
+          <div class="member-top">${memberLink(m.name)}<span class="bs-tag ${cls}">${esc(statusText)}</span></div>
+          <div class="member-sub">${esc(metaParts.join(' · ') || m.role)}</div>
+          ${note ? `<div class="member-note" title="${esc(note)}">${esc(note)}</div>` : ''}
+        </div>
+        ${isListener ? '<span class="bs-tag info">监工群聊 →</span>' : ''}
+        ${canAccept ? `<button type="button" class="ov-accept-btn" data-accept="${esc(m.name)}">验收</button>` : ''}
+      </article>`;
+    }).join('') || '<p class="bs-muted">暂无成员。</p>';
   }
   function renderFeed() {
     $('older').hidden = !offset;
-    $('messages').innerHTML = snap.messages.map(m => `<li id="msg-${Number(m.seq)}"><header><span class="seq">#${Number(m.seq)}</span>${memberLink(m.agent || m.sender)}<small>${esc(m.channel || 'main')}</small><time>${esc(m.time || m.timestamp)}</time></header><p>${esc(m.text || (m.control ? '系统事件' : ''))}</p></li>`).join('') || '<li>还没有消息。</li>';
+    if ($('feed-older-wrap')) $('feed-older-wrap').hidden = !offset;
+    $('messages').innerHTML = snap.messages.map(m => {
+      const seq = Number(m.seq);
+      const sender = m.agent || m.sender || 'coordinator';
+      const isCoord = sender === 'coordinator';
+      const mem = getMember(sender);
+      const src = window.SwarmHive.beeSrc(sender, mem?.status || 'waiting');
+      const tileBg = window.SwarmHive.tileBgForEngine?.(mem?.engine || (isCoord ? 'antigravity' : ''), isCoord ? '#f5bd38' : (mem?.variantAccent || mem?.visual?.color)) || '';
+      const rawTime = m.time || m.timestamp || '';
+      const chTag = m.channel && m.channel !== 'main' ? `<span class="bs-tag">${esc(m.channel)}</span>` : '';
+      const rawBody = String(m.text || (m.control ? '系统事件' : ''));
+      const lineCount = rawBody.split(/\r?\n/).length;
+      const isLong = rawBody.length > 320 || lineCount > 6;
+      const isOpen = expandedMsgs.has(seq);
+      return `<li id="msg-${seq}" class="msg-row${isCoord ? ' is-coord' : ''}">
+        <div class="msg-gutter">
+          <span class="bs-bee-tile sz-sm"${tileBg ? ` style="${esc(tileBg)}"` : ''} aria-hidden="true"><img alt="" width="22" height="18" src="${esc(src)}"></span>
+        </div>
+        <div class="msg-main">
+          <header class="msg-head">
+            ${memberLink(sender)}
+            <span class="seq">#${seq}</span>
+            ${chTag}
+            <time title="${esc(rawTime)}">${esc(fmtFeedTime(rawTime))}</time>
+          </header>
+          <div class="msg-body${isLong && !isOpen ? ' is-clamped' : ''}">${formatFeedBody(rawBody)}</div>
+          ${isLong ? `<button type="button" class="msg-more" data-toggle-msg="${seq}">${isOpen ? '收起 ▴' : `展开全文 (${lineCount} 行) ▾`}</button>` : ''}
+        </div>
+      </li>`;
+    }).join('') || '<li class="empty">还没有消息。</li>';
   }
   function jumpSeq(seq) {
     const origin = swarmId();
@@ -109,18 +261,64 @@
   function visualOptions() {
     return { selected: inspector.activeWorker || '', onSelectMember: name => inspector.open(name), onOpenWorker: name => inspector.open(name), onAccept: accept, onJumpSeq: jumpSeq };
   }
+  function normalizeHiveFocus() {
+    if (!snap || !hiveFocus || hiveFocus.mode === 'swarm') return { mode: 'swarm' };
+    if (hiveFocus.mode === 'member') return getMember(hiveFocus.name) ? hiveFocus : { mode: 'swarm' };
+    if (hiveFocus.mode === 'pair') return getMember(hiveFocus.a) && getMember(hiveFocus.b) ? hiveFocus : { mode: 'swarm' };
+    return { mode: 'swarm' };
+  }
+  function hiveOptions() {
+    hiveFocus = normalizeHiveFocus();
+    return {
+      focus: hiveFocus,
+      linkMode: hiveLinkMode,
+      seq: replay,
+      messagesOffset: offset,
+      onFocusChange: next => {
+        hiveFocus = next && typeof next === 'object' ? next : { mode: 'swarm' };
+        renderGraph();
+      },
+      onOpenWorker: name => {
+        if (name && name !== 'coordinator') inspector.open(name);
+      },
+      onAccept: accept,
+      onJumpSeq: jumpSeq,
+    };
+  }
+  function renderReplayPins() {
+    const pinsEl = $('replay-pins');
+    if (!pinsEl || !snap) return;
+    const trackW = pinsEl.clientWidth || 220;
+    const key = `${swarmId()}|${snap.head || 0}|${snap.messages?.length || 0}|${snap.taskEvents?.length || 0}|${offset}|${trackW}`;
+    if (key === pinCacheKey) return;
+    pinCacheKey = key;
+    const lm = window.SwarmHive.landmarks?.(snap, { messagesOffset: offset, trackWidth: trackW });
+    if (!lm || !lm.head) {
+      pinsEl.replaceChildren();
+      return;
+    }
+    const parts = [];
+    if (lm.unpagedPct > 0) {
+      parts.push(`<span class="tl-unpaged" style="width:${lm.unpagedPct.toFixed(2)}%" title="早期历史消息（前 ${lm.messagesOffset} 条）尚未载入；拖动滑块或点击刻度将自动补齐"></span>`);
+    }
+    for (const p of lm.pins) {
+      parts.push(`<button type="button" class="tl-pin kind-${esc(p.kind)}" data-pin-seq="${p.seq}" style="left:${p.pct.toFixed(2)}%" title="${esc(p.title)}" aria-label="${esc(p.title)}"></button>`);
+    }
+    pinsEl.innerHTML = parts.join('');
+  }
   function renderGraph() {
-    const hive = graphMode === 'hive';
-    $('hive-mode').setAttribute('aria-pressed', String(hive));
-    $('mention-mode').setAttribute('aria-pressed', String(!hive));
-    $('hive-view').hidden = !hive;
-    $('mention-view').hidden = hive;
+    $('hive-links-all').setAttribute('aria-pressed', String(hiveLinkMode === 'all'));
+    $('hive-links-peer').setAttribute('aria-pressed', String(hiveLinkMode === 'peer'));
+    if ($('hive-links-issues')) $('hive-links-issues').setAttribute('aria-pressed', String(hiveLinkMode === 'issues'));
+    const counts = window.SwarmHive.edgeCounts?.(snap, { seq: replay }) || { peerCount: 0, issueCount: 0 };
+    if ($('cnt-hive-peer')) $('cnt-hive-peer').textContent = String(counts.peerCount);
+    if ($('cnt-hive-issues')) $('cnt-hive-issues').textContent = String(counts.issueCount);
     $('replay').max = snap.head || 0;
     $('replay').value = replay ?? snap.head ?? 0;
     $('position').value = preparingReplay ? '正在补齐历史…' : replay === null ? '实时' : `#${replay}`;
-    const opts = { ...visualOptions(), seq: replay };
-    if (hive) window.SwarmHive.map(snap, $('hive-view'), opts);
-    else window.SwarmHive.graph(snap, $('mention-view'), opts);
+    $('resume-live').hidden = replay === null && !preparingReplay;
+    renderReplayPins();
+    window.SwarmHive.map(snap, $('hive-view'), hiveOptions());
   }
   async function renderRaw() {
     const version = ++rawVersion;
@@ -132,11 +330,11 @@
   }
   function render() {
     const active = Boolean(swarmId());
-    const globalAgents = tab === 'agents' && Boolean(snap);
+    const globalTab = (tab === 'agents' || tab === 'divisions') && Boolean(snap);
     $('nav-raw').hidden = !rawAllowed();
     if (tab === 'raw' && !rawAllowed()) tab = 'overview';
     $('loading').hidden = Boolean(snap || initialError);
-    $('empty').hidden = active || globalAgents || !$('loading').hidden;
+    $('empty').hidden = active || globalTab || !$('loading').hidden;
     $('empty-title').textContent = initialError ? '面板加载失败' : '暂无 Swarm';
     $('empty-note').textContent = initialError || '当前会话还没有协作记录。';
     $('title').textContent = snap?.title || (active ? 'Swarm 协作面板' : '协作面板');
@@ -144,12 +342,23 @@
     $('add').disabled = !active || snap.closed;
     $('export').disabled = !active;
     $('composer').hidden = !active || snap.closed || snap.member !== 'coordinator';
+    if ($('cnt-feed')) {
+      const nFeed = active ? (snap.totalMessages ?? snap.messages?.length ?? 0) : 0;
+      $('cnt-feed').hidden = !active;
+      $('cnt-feed').textContent = active ? String(nFeed) : '';
+    }
+    if ($('cnt-members')) {
+      const nMem = active ? (snap.members?.length ?? 0) : 0;
+      $('cnt-members').hidden = !active;
+      $('cnt-members').textContent = active ? String(nMem) : '';
+    }
     for (const btn of $('tabs').querySelectorAll('[data-tab]')) {
       const selected = btn.dataset.tab === tab;
       btn.setAttribute('aria-selected', String(selected));
       btn.tabIndex = selected ? 0 : -1;
-      $(`tab-${btn.dataset.tab}`).hidden = !selected || !(active || globalAgents);
+      $(`tab-${btn.dataset.tab}`).hidden = !selected || !(active || globalTab);
     }
+    if (tab === 'divisions') divisions.open();
     if (!active) return;
     window.SwarmHive.setMemberMeta?.(snap.members);
     if (tab === 'overview') window.SwarmHive.update(snap, $('overview-view'), { ...visualOptions(), view: 'overview' });
@@ -162,6 +371,7 @@
     tab = next;
     render();
     if (next === 'agents') agents.open();
+    if (next === 'divisions') divisions.open();
   }
   function merge(messages, extra) {
     const bySeq = new Map(messages.map(m => [m.seq, m]));
@@ -180,7 +390,10 @@
         $('add-dialog').close();
         $('composer').reset();
         $('raw-content').replaceChildren();
+        expandedMsgs.clear();
         replay = null;
+        hiveFocus = { mode: 'swarm' };
+        pinCacheKey = '';
       }
       if (next.delta && same) next.messages = merge(snap.messages, next.messages || []);
       else {
@@ -193,6 +406,7 @@
       snap = next;
       providers = snap.providers || [];
       agents.update(providers);
+      divisions.update(snap.divisions, providers);
       initialError = '';
       render();
       if (inspector.activeWorker && !getMember(inspector.activeWorker)) inspector.close();
@@ -228,6 +442,7 @@
       snap.messages = merge(snap.messages, page.messages);
       offset = page.offset;
       if (tab === 'feed') renderFeed();
+      if (tab === 'graph') renderGraph();
     })().finally(() => { paging = null; $('older').disabled = false; });
     return paging;
   }
@@ -243,25 +458,44 @@
     chooseTab(btn.dataset.tab); btn.focus();
   };
   $('board').addEventListener('click', ev => {
-    const btn = ev.target.closest('[data-worker], [data-accept]');
-    if (btn?.dataset.worker) inspector.open(btn.dataset.worker);
-    if (btn?.dataset.accept) accept(btn.dataset.accept);
-  });
-  $('hive-mode').onclick = () => { graphMode = 'hive'; renderGraph(); };
-  $('mention-mode').onclick = () => { graphMode = 'mention'; renderGraph(); };
-  let replayTicket = 0;
-  $('replay').oninput = () => run(async () => {
-    const seq = Number($('replay').value), ticket = ++replayTicket, id = swarmId();
-    preparingReplay = true;
-    $('position').value = '正在补齐历史…';
-    try {
-      while (offset && ticket === replayTicket && id === swarmId()) await previousPage();
-      if (ticket === replayTicket && id === swarmId()) replay = seq;
-    } finally {
-      if (ticket === replayTicket) { preparingReplay = false; if (tab === 'graph' && swarmId()) renderGraph(); }
+    const btn = ev.target.closest('[data-worker], [data-accept], [data-jump], [data-toggle-msg]');
+    if (!btn) return;
+    if (btn.dataset.toggleMsg) {
+      const s = Number(btn.dataset.toggleMsg);
+      if (expandedMsgs.has(s)) expandedMsgs.delete(s); else expandedMsgs.add(s);
+      renderFeed();
+      return;
     }
+    if (btn.dataset.jump) { jumpSeq(Number(btn.dataset.jump)); return; }
+    if (btn.dataset.worker) inspector.open(btn.dataset.worker);
+    if (btn.dataset.accept) accept(btn.dataset.accept);
   });
+  $('hive-links-all').onclick = () => { hiveLinkMode = 'all'; renderGraph(); };
+  $('hive-links-peer').onclick = () => { hiveLinkMode = 'peer'; renderGraph(); };
+  if ($('hive-links-issues')) $('hive-links-issues').onclick = () => { hiveLinkMode = 'issues'; renderGraph(); };
+  let replayTicket = 0;
+  function scrubToSeq(seq) {
+    return run(async () => {
+      const target = Math.max(0, Math.min(Number(snap?.head) || 0, Number(seq) || 0));
+      const ticket = ++replayTicket, id = swarmId();
+      preparingReplay = true;
+      $('position').value = '正在补齐历史…';
+      $('resume-live').hidden = false;
+      try {
+        while (offset && ticket === replayTicket && id === swarmId()) await previousPage();
+        if (ticket === replayTicket && id === swarmId()) replay = target;
+      } finally {
+        if (ticket === replayTicket) { preparingReplay = false; if (tab === 'graph' && swarmId()) renderGraph(); }
+      }
+    });
+  }
+  $('replay').oninput = () => scrubToSeq(Number($('replay').value));
+  $('replay-pins').onclick = ev => {
+    const btn = ev.target.closest('[data-pin-seq]');
+    if (btn) void scrubToSeq(Number(btn.dataset.pinSeq));
+  };
   $('resume-live').onclick = () => { ++replayTicket; preparingReplay = false; replay = null; renderGraph(); };
+  window.addEventListener('resize', () => { if (tab === 'graph' && snap) renderReplayPins(); });
   $('refresh').onclick = () => poll(true);
   $('composer').onsubmit = ev => {
     ev.preventDefault();
@@ -295,6 +529,21 @@
     $('add-note').textContent = choices.length ? '' : '暂无可用品系，请先检查蜂种配置。';
   }
   fields.engine.onchange = variants;
+  if (fields.department) {
+    fields.department.onchange = () => {
+      const d = (snap?.divisions || []).find(item => item.id === fields.department.value);
+      if (d?.effectiveMode === 'assigned' && d.resolved?.engine) {
+        const hasOpt = [...fields.engine.options].some(o => o.value === d.resolved.engine);
+        if (hasOpt) {
+          fields.engine.value = d.resolved.engine;
+          variants();
+          if (d.resolved.variant && [...fields.variant.options].some(o => o.value === d.resolved.variant)) {
+            fields.variant.value = d.resolved.variant;
+          }
+        }
+      }
+    };
+  }
   $('add').onclick = () => {
     form.reset();
     const options = providers.filter(p => p.enabled !== false && (p.native || p.available));

@@ -9,8 +9,9 @@ import { readJsonl } from '../l0-foundation/fs-atomic.mjs';
 import { inferPostTaskState, resolveEffectiveTaskState } from '../l0-foundation/board-routing.mjs';
 import { summarizeError } from '../l0-foundation/error-summary.mjs';
 import { providerSummary, resolveAdapter } from '../l2-providers/registry.mjs';
+import { divisionSummary } from '../l2-providers/divisions.mjs';
 import { isNativeAntigravityMember } from '../l2-providers/adapters/antigravity.mjs';
-import { isWorkerProcessAlive, readWorkerLog, readWorkerSummary } from '../l2-providers/runner.mjs';
+import { isWorkerProcessAlive, readWorkerLog, readWorkerSummary, readListenerChat } from '../l2-providers/runner.mjs';
 
 const changeCounts = new Map();
 function changedFileCount(member) {
@@ -132,7 +133,7 @@ export function memberChannelsOf(swarm, name, channelsList) {
   if (!chans.length) return [];
   const member = swarm?.members?.[name];
   const role = member?.role || (name === 'coordinator' ? 'coordinator' : 'worker');
-  if (role === 'coordinator' || role === 'narrator' || role === 'monitor') return ['*'];
+  if (role === 'coordinator' || role === 'narrator' || role === 'monitor' || role === 'listener') return ['*'];
   return chans.filter(ch => Array.isArray(ch.members) && ch.members.includes(name)).map(ch => ch.name);
 }
 
@@ -491,6 +492,7 @@ export function enrichMembers(swarm, { head = 0, postStats = new Map(), messages
       conversationId: m.conversationId || null,
       model: m.model || '',
       role,
+      department: m.department || (role === 'listener' ? 'listener' : null),
       wake_mode: status === 'waiting' ? 'mentions' : '',
       status,
       rawStatus,
@@ -513,6 +515,7 @@ export function enrichMembers(swarm, { head = 0, postStats = new Map(), messages
       replyAsk: '',
       narrator: role === 'narrator',
       roleWorker: role !== 'coordinator' && role !== 'worker',
+      listenerChatCount: role === 'listener' ? readListenerChat(swarm.swarmId, { limit: 500, env }).length : 0,
       failure,
       transcriptMtime,
       workspace_mode: m.mode || 'inherit',
@@ -537,12 +540,81 @@ export function enrichMembers(swarm, { head = 0, postStats = new Map(), messages
       stopReason,
       errorSummary,
       error: m.error || null,
-      changedFileCount: name === 'coordinator' || rawStatus === 'killed' ? null : changedFileCount(m),
+      changedFileCount: name === 'coordinator' || role === 'listener' || rawStatus === 'killed' ? null : changedFileCount(m),
       external,
       visual: { ...provider?.visual, accent: m.variantAccent || variant?.accent },
     });
   }
-  list.sort((a, b) => (a.role === 'coordinator' ? 0 : 1) - (b.role === 'coordinator' ? 0 : 1) || a.name.localeCompare(b.name));
+  if (!Object.hasOwn(swarm?.members || {}, 'listener')) {
+    const chatRows = readListenerChat(swarm.swarmId, { limit: 500, env });
+    if (chatRows.length > 0) {
+      const listenerDiv = divisionSummary({ repoRoot: swarm.repoRoot, env }).find(d => d.id === 'listener');
+      const res = listenerDiv?.resolved || null;
+      const eng = res?.engine || chatRows[0]?.engine || 'antigravity';
+      const prov = providers.find(p => p.id === eng);
+      list.push({
+        name: 'listener',
+        conversation_id: '',
+        conversationId: null,
+        model: res?.model || '',
+        role: 'listener',
+        department: 'listener',
+        wake_mode: '',
+        status: 'waiting',
+        rawStatus: 'waiting',
+        taskState: null,
+        taskUpdatedAt: null,
+        taskNote: null,
+        taskSeq: 0,
+        blockedOn: null,
+        waitingOn: null,
+        waitingSeq: null,
+        wait_since: 0,
+        last_read_seq: 0,
+        unread: 0,
+        killed: false,
+        steps: 0,
+        stepCount: 0,
+        activity: '',
+        activityKind: '',
+        replied: false,
+        replyAsk: '',
+        narrator: false,
+        roleWorker: true,
+        listenerChatCount: chatRows.length,
+        failure: null,
+        transcriptMtime: 0,
+        workspace_mode: 'inherit',
+        mode: 'inherit',
+        workspace: swarm.repoRoot || '',
+        posts: 0,
+        lastPostSeq: 0,
+        lastPostTime: '',
+        lastPostTs: null,
+        channels: ['*'],
+        engine: eng,
+        variant: res?.variant || null,
+        variantAccent: res?.accent || '#5fb88a',
+        profile: res?.profile || null,
+        reasoningEffort: res?.reasoningEffort || null,
+        capability: 'readonly',
+        branch: null,
+        managed: false,
+        sessionId: null,
+        turnCount: 0,
+        usage: null,
+        stopReason: null,
+        errorSummary: null,
+        error: null,
+        changedFileCount: null,
+        external: true,
+        syntheticListener: true,
+        visual: { ...prov?.visual, accent: res?.accent || '#5fb88a' },
+      });
+    }
+  }
+  const rank = item => (item.role === 'coordinator' ? 0 : item.role === 'listener' ? 1 : 2);
+  list.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
   return list;
 }
 
@@ -697,6 +769,7 @@ export function snapshot({ swarm_id, conversationId, since_seq = 0, etag } = {},
     try { swarm = board.getSwarmState(activeId, { env: reqEnv }); } catch { swarm = null; }
   }
   const providers = providerSummary({ repoRoot: swarm?.repoRoot, env: reqEnv, includeUnavailable: true });
+  const divisions = divisionSummary({ repoRoot: swarm?.repoRoot, env: reqEnv });
   const rawTab = reqEnv.BSWARM_RAW_TAB === '1' || reqEnv.BSWARM_RAW_TAB === 'true';
 
   if (!swarm) {
@@ -723,12 +796,14 @@ export function snapshot({ swarm_id, conversationId, since_seq = 0, etag } = {},
       rawTab,
       narrator: null,
       narratorState: 'absent',
+      listenerMeta: { active: false, count: 0 },
       view: { exists: false, json: null, html: null },
       allowedFiles: {},
       urlHosts: [],
       systemAttention: [],
       engineHealth: {},
       providers,
+      divisions,
       delta: false,
       totalMessages: 0,
       messagesOffset: 0,
@@ -751,7 +826,12 @@ export function snapshot({ swarm_id, conversationId, since_seq = 0, etag } = {},
   const systemAttention = buildSystemAttention(members, swarm);
   const engineHealth = computeEngineHealth(members);
   const member = resolveMemberForConversation(swarm, conv);
-  const rosterKey = createHash('sha256').update(JSON.stringify(members.map(m => [m.name, m.role, m.channels]))).digest('hex').slice(0, 32);
+  const listenerMember = members.find(item => item.role === 'listener');
+  const listenerMeta = {
+    active: Boolean(listenerMember && !listenerMember.killed),
+    count: listenerMember?.listenerChatCount || 0,
+  };
+  const rosterKey = createHash('sha256').update(JSON.stringify(members.map(m => [m.name, m.role, m.department, m.channels]))).digest('hex').slice(0, 32);
 
   const result = {
     conversationId: conv || null,
@@ -779,12 +859,14 @@ export function snapshot({ swarm_id, conversationId, since_seq = 0, etag } = {},
     rawTab,
     narrator: null,
     narratorState: 'absent',
+    listenerMeta,
     view: { exists: false, json: null, html: null },
     allowedFiles: {},
     urlHosts: [],
     systemAttention,
     engineHealth,
     providers,
+    divisions,
     delta: false,
     totalMessages: messages.length,
     messagesOffset: 0,
@@ -828,15 +910,40 @@ function nativeTranscript(conversationId, limit, env) {
 
 export function workerDetail({ swarm_id, name, log_limit = 100, include_diff = true }, env = process.env) {
   const swarm = board.getSwarmState(swarm_id, { env });
-  if (!Object.hasOwn(swarm.members, name) || name === 'coordinator') throw new Error('Unknown worker');
-  const rawMember = swarm.members[name];
+  let rawMember = Object.hasOwn(swarm.members, name) ? swarm.members[name] : null;
+  let syntheticListener = false;
+  if ((!rawMember || name === 'coordinator') && name === 'listener') {
+    const listenerDiv = divisionSummary({ repoRoot: swarm.repoRoot, env }).find(d => d.id === 'listener');
+    const chatCount = readListenerChat(swarm_id, { limit: 1, env }).length;
+    if (chatCount > 0 || listenerDiv?.effectiveMode === 'assigned') {
+      syntheticListener = true;
+      const res = listenerDiv?.resolved || null;
+      rawMember = {
+        name: 'listener',
+        role: 'listener',
+        department: 'listener',
+        status: 'waiting',
+        engine: res?.engine || 'antigravity',
+        variant: res?.variant || null,
+        variantAccent: res?.accent || '#5fb88a',
+        model: res?.model || null,
+        capability: 'readonly',
+        workspace: swarm.repoRoot || '',
+        mode: 'inherit',
+        turnCount: 0,
+      };
+    }
+  }
+  if (!rawMember || name === 'coordinator') throw new Error('Unknown worker');
   const providers = providerSummary({ repoRoot: swarm.repoRoot, env, includeUnavailable: true });
   const provider = providers.find(p => p.id === rawMember.engine);
   const variant = provider?.variants?.find(v => v.id === rawMember.variant);
-  const summary = readWorkerSummary(swarm_id, name, { env });
+  const summary = syntheticListener ? readWorkerSummary(swarm_id, name, { env }) : readWorkerSummary(swarm_id, name, { env });
   const resolvedErr = resolveMemberError(rawMember, summary);
+  const isListener = rawMember.role === 'listener' || rawMember.department === 'listener';
   const member = {
     ...rawMember,
+    department: rawMember.department || (isListener ? 'listener' : null),
     capability: rawMember.capability || 'workspace',
     stopReason: resolvedErr.stopReason || null,
     errorSummary: resolvedErr.errorSummary || null,
@@ -845,7 +952,7 @@ export function workerDetail({ swarm_id, name, log_limit = 100, include_diff = t
   };
   const adapter = resolveAdapter(rawMember.engine, { repoRoot: swarm.repoRoot, env });
   let diff = null;
-  if (include_diff) {
+  if (include_diff && !isListener) {
     try { diff = getWorkspaceDiff(rawMember.workspace, { baseRef: rawMember.baseCommit || 'HEAD' }); }
     catch (error) { diff = { error: error.message }; }
   }
@@ -856,9 +963,10 @@ export function workerDetail({ swarm_id, name, log_limit = 100, include_diff = t
     member,
     summary: enrichedSummary,
     logs: readWorkerLog(swarm_id, name, { limit: log_limit, env }),
+    listenerChat: isListener ? readListenerChat(swarm_id, { limit: Math.max(log_limit || 150, 300), env }) : [],
     directMessages: log_limit ? readJsonl(path.join(getSwarmDir(swarm_id, env), 'logs', `${name}.direct.jsonl`)).slice(-log_limit) : [],
     diff,
-    takeoverCommand: member.external ? (adapter.buildTakeoverCommand?.({ cwd: rawMember.workspace, sessionId: rawMember.sessionId, bin: adapter.provider.bin }) || null) : null,
+    takeoverCommand: member.external && !isListener ? (adapter.buildTakeoverCommand?.({ cwd: rawMember.workspace, sessionId: rawMember.sessionId, bin: adapter.provider.bin }) || null) : null,
     nativeTranscript: log_limit ? nativeTranscript(rawMember.conversationId, log_limit, env) : [],
   };
 }

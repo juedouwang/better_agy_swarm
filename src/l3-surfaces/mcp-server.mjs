@@ -4,9 +4,10 @@ import * as board from '../l1-board/board.mjs';
 import { waitForBoardEvent } from '../l1-board/waiter.mjs';
 import { provisionWorkspace, cleanupWorkspace, getWorkspaceDiff } from '../l1-board/worktree.mjs';
 import { getSwarmDir, isMainModule, isSafeMemberName } from '../l0-foundation/paths.mjs';
-import { TASK_STATES } from '../l0-foundation/board-routing.mjs';
+import { TASK_STATES, DEPARTMENTS } from '../l0-foundation/board-routing.mjs';
 import { providerSummary, resolveEngineAndVariant } from '../l2-providers/registry.mjs';
-import { closeSwarmAndCleanup, triggerWorkerWakeup, wakeMentionedWorkers, stopWorkerProcess } from '../l2-providers/runner.mjs';
+import { divisionSummary, resolveDepartmentDefaults } from '../l2-providers/divisions.mjs';
+import { closeSwarmAndCleanup, triggerWorkerWakeup, wakeMentionedWorkers, stopWorkerProcess, ensureListenerForSwarm, maybeWakeListener } from '../l2-providers/runner.mjs';
 import { buildNativeWorkerPrompt, isNativeAntigravityMember } from '../l2-providers/adapters/antigravity.mjs';
 import { snapshot, activeSwarmId, exportArchive, enrichMembers, computeEngineHealth, computeTaskSummary, resolveMemberForConversation } from './board-view-model.mjs';
 
@@ -27,6 +28,7 @@ const tools = [
   tool('bswarm_join', 'Bind a native worker conversation ID to its swarm roster entry.', { swarm_id: str, name: str, conversation_id: str }, ['name', 'conversation_id']),
   tool('bswarm_add', 'Provision and dispatch native or external workers.', {
     swarm_id: str, conversation_id: str, engine: { ...str, default: 'antigravity' }, name: str, brief: str,
+    department: choice(DEPARTMENTS),
     workspace: choice(['inherit', 'share', 'branch']), capability: capabilityChoice,
     variant: str, profile: str, model: str, channel: str,
     extra_args: { type: 'array', items: str },
@@ -191,14 +193,20 @@ export function createMcpHandler({ env = process.env } = {}) {
     if (!Object.hasOwn(state.members, args.name) || args.name === 'coordinator') throw new Error('Unknown worker');
     const member = state.members[args.name];
     if (args.action === 'retry') {
+      const isListener = member.role === 'listener';
       await board.updateMember(id, {
         name: args.name,
-        patch: { status: 'waiting', error: null, stopReason: null, errorSummary: null, activeTurnId: null, taskState: 'active', blockedOn: null, taskNote: null },
+        patch: {
+          status: 'waiting', error: null, stopReason: null, errorSummary: null, activeTurnId: null,
+          ...(!isListener ? { taskState: 'active', blockedOn: null, taskNote: null } : {}),
+        },
         eventReason: 'retry',
         eventActor: 'coordinator',
         env,
       });
-      await board.postMessage(id, { sender: 'coordinator', text: `@${args.name} Retry your assigned task. ${member.brief || ''}`, skipAutoReopen: true, env });
+      if (!isListener) {
+        await board.postMessage(id, { sender: 'coordinator', text: `@${args.name} Retry your assigned task. ${member.brief || ''}`, skipAutoReopen: true, env });
+      }
       return triggerWorkerWakeup({ swarmId: id, memberName: args.name, env });
     }
     const selection = args.engine || args.variant
@@ -250,7 +258,14 @@ export function createMcpHandler({ env = process.env } = {}) {
       }
       const swarm = existing ? (args.title !== undefined ? await board.setTitle(id, { title: args.title, env }) : existing)
         : await board.createSwarm({ swarmId: id, title: args.title, repoRoot: args.repo_root, conversationId, env });
-      return { swarm, open_board: '[Better Swarm](sidecar://better-agy-swarm/board/)', providers: providerSummary({ repoRoot: swarm.repoRoot, env }) };
+      if (!swarm.closed) await ensureListenerForSwarm(swarm.swarmId, { env }).catch(() => {});
+      const latestSwarm = board.getSwarmState(swarm.swarmId, { env });
+      return {
+        swarm: latestSwarm,
+        open_board: '[Better Swarm](sidecar://better-agy-swarm/board/)',
+        providers: providerSummary({ repoRoot: latestSwarm.repoRoot, env }),
+        divisions: divisionSummary({ repoRoot: latestSwarm.repoRoot, env }),
+      };
     }
     if (name === 'bswarm_join') {
       const id = resolve(args, { ignoreArgConversation: true });
@@ -298,6 +313,7 @@ export function createMcpHandler({ env = process.env } = {}) {
         }
       }
       wakeMentionedWorkers(id, [message], env);
+      await maybeWakeListener(id, env).catch(() => {});
       return message;
     }
     if (name === 'bswarm_read') return { messages: board.readMessages(id, { sinceSeq: args.since_seq || 0, all: args.all ?? true, memberName: env.BSWARM_AGENT || 'coordinator', env }) };
@@ -315,6 +331,7 @@ export function createMcpHandler({ env = process.env } = {}) {
       };
       const task_counts = computeTaskSummary(enriched);
       const engine_health = computeEngineHealth(enriched);
+      const divisions = args.include_providers === false ? undefined : divisionSummary({ repoRoot: state.repoRoot, env });
       const unhealthyNote = Object.values(engine_health)
         .filter(h => h.status === 'unhealthy' || h.status === 'degraded')
         .map(h => `${h.engine}: ${h.reason}`)
@@ -324,16 +341,21 @@ export function createMcpHandler({ env = process.env } = {}) {
         swarm_id: id, title: state.title, closed: state.closed, open_board: '[Better Swarm](sidecar://better-agy-swarm/board/)',
         summary, roster, engine_health, task_counts, ...counts,
         ...(providers === undefined ? {} : { providers }),
+        ...(divisions === undefined ? {} : { divisions }),
       };
     }
     if (resolveCallerTrust(state, args).isWorker) throw new Error('Recursion guard: workers cannot add members');
     if (args.tasks && args.n !== undefined) throw new Error('Cannot specify both tasks and n');
+    const deptDefaults = args.department ? resolveDepartmentDefaults(args.department, args, { repoRoot: state.repoRoot, env }) : {};
     const { visual, ...selection } = resolveEngineAndVariant({
-      engine: args.engine, variant: args.variant, model: args.model, profile: args.profile,
-      capability: args.capability, extraArgs: args.extra_args,
+      engine: args.engine ?? deptDefaults.engine,
+      variant: args.variant ?? deptDefaults.variant,
+      model: args.model, profile: args.profile,
+      capability: args.capability ?? deptDefaults.capability, extraArgs: args.extra_args,
     }, { repoRoot: state.repoRoot, env });
-    const capability = selection.capability || args.capability || 'workspace';
-    const engine = selection.engine;
+    const capability = args.department === 'listener' ? 'readonly' : (selection.capability || args.capability || deptDefaults.capability || 'workspace');
+    const workspaceMode = args.workspace || deptDefaults.workspace || 'inherit';
+    const role = args.department === 'listener' ? 'listener' : 'worker';
     const plans = args.tasks
       ? args.tasks.map((brief, index) => ({ name: `${args.name}-${index + 1}`, brief }))
       : args.n !== undefined
@@ -346,17 +368,22 @@ export function createMcpHandler({ env = process.env } = {}) {
     if (args.channel && (!Object.hasOwn(state.channels, args.channel) || state.channels[args.channel].archived)) throw new Error('Unknown or archived channel');
     const members = [];
     for (const plan of plans) {
-      const workspace = provisionWorkspace({ mode: args.workspace || 'inherit', repoRoot: state.repoRoot, swarmId: id, memberName: plan.name, env });
+      const workspace = provisionWorkspace({ mode: workspaceMode, repoRoot: state.repoRoot, swarmId: id, memberName: plan.name, env });
       let result;
-      try { result = await board.addMember(id, { ...plan, ...selection, capability, channel: args.channel, ...workspace, env }); }
-      catch (error) { cleanupWorkspace({ ...workspace, repoRoot: state.repoRoot, env }); throw error; }
+      try {
+        result = await board.addMember(id, {
+          ...plan, ...selection, role, department: args.department || null, silentBrief: role === 'listener',
+          capability, channel: args.channel, ...workspace, env,
+        });
+      } catch (error) { cleanupWorkspace({ ...workspace, repoRoot: state.repoRoot, env }); throw error; }
       if (isNativeAntigravityMember(result.member)) {
-        result.nativePrompt = buildNativeWorkerPrompt({ swarmId: id, ...plan, ...workspace, briefSeq: result.briefPost.seq, channels: args.channel ? [args.channel] : [], capability });
+        result.nativePrompt = buildNativeWorkerPrompt({ swarmId: id, ...plan, ...workspace, briefSeq: result.briefPost?.seq || 0, channels: args.channel ? [args.channel] : [], capability });
       } else if (!args.no_spawn) {
         result.wakeup = triggerWorkerWakeup({ swarmId: id, memberName: plan.name, env });
       }
       members.push(result);
     }
+    if (role !== 'listener') await maybeWakeListener(id, env).catch(() => {});
     return (args.tasks || args.n !== undefined) ? { members } : members[0];
   }
 

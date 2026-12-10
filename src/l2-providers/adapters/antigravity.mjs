@@ -9,6 +9,7 @@ function hasFlag(args, ...flags) {
 
 export function isNativeAntigravityMember(member) {
   if (!member || member.name === 'coordinator' || member.role === 'coordinator') return true;
+  if (member.role === 'listener') return false;
   if ((member.engine || 'antigravity') !== 'antigravity') return false;
   return !member.model || NATIVE_ANTIGRAVITY_MODELS.has(member.model);
 }

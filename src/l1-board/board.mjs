@@ -5,12 +5,13 @@ import { getSwarmDir, getSwarmsRoot, getConvIndexPath, assertSafeId, isSafeMembe
 import { writeJsonAtomic, appendJsonl, readJsonSafe, readJsonl, withDirLock } from '../l0-foundation/fs-atomic.mjs';
 import {
   resolveRecipients, isDone, extractRefs, isMessageVisibleTo,
-  TASK_STATES, TERMINAL_TURN_STATES, parsePostTaskSignal,
+  TASK_STATES, TERMINAL_TURN_STATES, DEPARTMENTS, parsePostTaskSignal,
 } from '../l0-foundation/board-routing.mjs';
 import { STOP_REASONS } from '../l0-foundation/error-summary.mjs';
 
 const VALID_CAPABILITIES = new Set(['readonly', 'workspace', 'full']);
 const VALID_STOP_REASONS = new Set(STOP_REASONS);
+const VALID_DEPARTMENTS = new Set(DEPARTMENTS);
 const TASK_STATE_SET = new Set(TASK_STATES);
 const TERMINAL_STATE_SET = new Set(TERMINAL_TURN_STATES);
 const REOPENABLE_STATES = new Set(['queued', 'review', 'done', 'blocked', 'failed']);
@@ -300,26 +301,31 @@ export function setTitle(id, { title, ...options } = {}) {
   return mutate(id, options, state => { state.title = title; });
 }
 export function addMember(id, options = {}) {
-  const { name, engine = 'antigravity', role = 'worker', capability = 'workspace', brief, model, variant = null, variantAccent = null, profile = null, reasoningEffort = null, workspace, mode = 'inherit', branch = null, managed = false, channel, extraArgs = [], baseCommit = null } = options;
+  const { name, engine = 'antigravity', role = 'worker', department = null, silentBrief = false, capability = 'workspace', brief, model, variant = null, variantAccent = null, profile = null, reasoningEffort = null, workspace, mode = 'inherit', branch = null, managed = false, channel, extraArgs = [], baseCommit = null } = options;
   if (!Array.isArray(extraArgs) || extraArgs.some(arg => typeof arg !== 'string')) throw new Error('extraArgs must be a string array');
   if (!isSafeMemberName(name)) throw new Error(`Unsafe or reserved member name: ${name}`);
   if (!VALID_CAPABILITIES.has(capability)) throw new Error(`Invalid capability: ${capability}`);
   if (typeof role !== 'string' || !role.trim()) throw new Error('Invalid role');
+  if (department !== null && department !== undefined && (typeof department !== 'string' || !VALID_DEPARTMENTS.has(department))) {
+    throw new Error(`Invalid department: ${department}`);
+  }
   if (typeof brief !== 'string' || !brief.trim()) throw new Error('Public brief is required');
+  const resolvedDept = department || (role === 'listener' ? 'listener' : null);
+  const skipPost = Boolean(silentBrief || role === 'listener');
   return mutate(id, options, (state, env) => {
     if (Object.hasOwn(state.members, name)) throw new Error(`Member already exists: ${name}`);
     if (channel) channelOf(state, channel);
     const now = new Date().toISOString();
-    const member = { name, role, engine, capability, variant, variantAccent, profile, reasoningEffort, brief, model: model || null, workspace: workspace || state.repoRoot,
+    const member = { name, role, department: resolvedDept, engine, capability, variant, variantAccent, profile, reasoningEffort, brief, model: model || null, workspace: workspace || state.repoRoot,
       mode, branch, managed, baseCommit, extraArgs: [...extraArgs], sessionId: null, lastReadSeq: 0,
-      lastStepCount: 0, lastActivity: null, lastUsage: null, pid: null, turnCount: 0, error: null, stopReason: null, errorSummary: null, status: 'working',
+      lastStepCount: 0, lastActivity: null, lastUsage: null, pid: null, turnCount: 0, error: null, stopReason: null, errorSummary: null, status: skipPost ? 'waiting' : 'working',
       taskState: role === 'worker' ? 'queued' : null, taskUpdatedAt: now, taskNote: null, taskSeq: 0, blockedOn: null, activeTurnId: null, lastCompletedTurnId: null,
       conversationId: null, joinedAt: now };
     state.members[name] = member;
     if (channel) state.channels[channel].members.push(name);
-    const briefPost = appendPost(state, { sender: 'coordinator', text: `@${name} ${brief}`, skipAutoReopen: true }, env);
+    const briefPost = skipPost ? null : appendPost(state, { sender: 'coordinator', text: `@${name} ${brief}`, skipAutoReopen: true }, env);
     if (isWorkerMember(member)) {
-      member.taskSeq = briefPost.seq;
+      if (briefPost) member.taskSeq = briefPost.seq;
       recordTaskEvent(state, { member: name, from: null, to: 'queued', actor: 'coordinator', reason: 'add_member' }, env);
     }
     return { swarmId: id, member, briefPost };
@@ -333,10 +339,14 @@ export async function joinMember(id, options = {}) {
     const member = memberOf(state, name);
     if (member.status === 'killed') throw new Error('Member is killed');
     const index = readJsonSafe(indexPath, {});
-    if (Object.hasOwn(index, conversationId) && index[conversationId] !== id) throw new Error('Conversation already bound');
+    if (Object.hasOwn(index, conversationId) && index[conversationId] !== id) {
+      const previous = readJsonSafe(statePath(index[conversationId], env));
+      if (previous && !previous.closed) throw new Error('Conversation already bound');
+    }
     if (Object.values(state.members).some(other => other.name !== name && other.conversationId === conversationId)) throw new Error('Conversation already bound to a member');
     if (member.conversationId && member.conversationId !== conversationId) delete index[member.conversationId];
     member.conversationId = conversationId;
+    if (name === 'coordinator') state.conversationId = conversationId;
     Object.defineProperty(index, conversationId, { value: id, enumerable: true, configurable: true, writable: true });
     writeJsonAtomic(indexPath, index);
     return member;
@@ -345,7 +355,7 @@ export async function joinMember(id, options = {}) {
 export function updateMember(id, options = {}) {
   const { name, patch = {}, expectedTurnId, eventReason = 'update_member', eventActor = 'system' } = options;
   const allowed = new Set([
-    'status', 'engine', 'role', 'capability', 'variant', 'variantAccent', 'profile', 'reasoningEffort', 'model',
+    'status', 'engine', 'role', 'department', 'capability', 'variant', 'variantAccent', 'profile', 'reasoningEffort', 'model',
     'extraArgs', 'sessionId', 'lastReadSeq', 'lastStepCount', 'lastActivity', 'lastUsage', 'pid', 'turnCount',
     'error', 'stopReason', 'errorSummary',
     'taskState', 'taskNote', 'taskUpdatedAt', 'taskSeq', 'blockedOn', 'activeTurnId', 'lastCompletedTurnId',
@@ -358,11 +368,16 @@ export function updateMember(id, options = {}) {
   }
   if (patch.capability !== undefined && !VALID_CAPABILITIES.has(patch.capability)) throw new Error(`Invalid capability: ${patch.capability}`);
   if (patch.role !== undefined && (typeof patch.role !== 'string' || !patch.role.trim())) throw new Error('Invalid role');
+  if (patch.department !== undefined && patch.department !== null && (typeof patch.department !== 'string' || !VALID_DEPARTMENTS.has(patch.department))) {
+    throw new Error(`Invalid department: ${patch.department}`);
+  }
   if (patch.stopReason !== undefined && patch.stopReason !== null && !VALID_STOP_REASONS.has(patch.stopReason)) throw new Error(`Invalid stopReason: ${patch.stopReason}`);
   if (patch.errorSummary !== undefined && patch.errorSummary !== null && typeof patch.errorSummary !== 'string') throw new Error('Invalid errorSummary');
   return mutate(id, options, (state, env) => {
     const member = memberOf(state, name);
-    if (member.status === 'killed') throw new Error('Member is killed');
+    if (member.status === 'killed' && !(member.role === 'listener' && eventReason === 'revive_listener')) {
+      throw new Error('Member is killed');
+    }
     if (patch.taskState !== undefined && patch.taskState !== null && !isWorkerMember(member)) {
       throw new Error(`Cannot assign taskState to non-worker: ${name}`);
     }

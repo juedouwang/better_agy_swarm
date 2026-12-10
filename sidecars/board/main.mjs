@@ -10,10 +10,12 @@ import { getDataRoot, getSwarmDir, getSwarmsRoot, isMainModule } from '../../src
 import { readJsonSafe, writeJsonAtomic } from '../../src/l0-foundation/fs-atomic.mjs';
 import { prepareSpawn } from '../../src/l0-foundation/process-exec.mjs';
 import { redactSecrets } from '../../src/l0-foundation/redact.mjs';
+import { DEPARTMENTS } from '../../src/l0-foundation/board-routing.mjs';
 import * as board from '../../src/l1-board/board.mjs';
 import { cleanupWorkspace, provisionWorkspace } from '../../src/l1-board/worktree.mjs';
 import { providerSummary, providerModelCatalog, resolveEngineAndVariant, upsertVariant, deleteVariant, upsertCustomProvider, setProviderEnabled } from '../../src/l2-providers/registry.mjs';
-import { closeSwarmAndCleanup, stopWorkerProcess, triggerWorkerWakeup, wakeMentionedWorkers } from '../../src/l2-providers/runner.mjs';
+import { divisionSummary, saveDivisionAssignment, resetDivisionAssignments, resolveDepartmentDefaults } from '../../src/l2-providers/divisions.mjs';
+import { closeSwarmAndCleanup, stopWorkerProcess, triggerWorkerWakeup, wakeMentionedWorkers, ensureListenerForSwarm, maybeWakeListener, translateSwarmNow } from '../../src/l2-providers/runner.mjs';
 import { activeSwarmId, exportArchive, readRawFiles, snapshot, workerDetail } from '../../src/l3-surfaces/board-view-model.mjs';
 
 const execute = promisify(execFile);
@@ -233,6 +235,50 @@ export function createBoardApiHandler({ env = process.env } = {}) {
     saveCustomProvider(data) {
       return upsertCustomProvider(data.provider, { env: dataEnv });
     },
+    getDivisions(query = {}) {
+      const conversationId = query.conversationId || query.conversation_id || dataEnv.ANTIGRAVITY_CONVERSATION_ID || '';
+      const reqEnv = resolveEnv(conversationId);
+      const id = activeSwarmId(query.swarmId || query.swarm_id, reqEnv);
+      let repoRoot;
+      if (id) {
+        try { repoRoot = board.getSwarmState(id, { env: reqEnv }).repoRoot; } catch {}
+      }
+      return { divisions: divisionSummary({ repoRoot, env: reqEnv }) };
+    },
+    async saveDivision(data = {}) {
+      const conversationId = data.conversationId || data.conversation_id || dataEnv.ANTIGRAVITY_CONVERSATION_ID || '';
+      const reqEnv = resolveEnv(conversationId);
+      const id = activeSwarmId(data.swarmId || data.swarm_id, reqEnv);
+      let state = null;
+      if (id) {
+        try { state = board.getSwarmState(id, { env: reqEnv }); } catch {}
+      }
+      const isReset = data.reset !== undefined && booleanValue(data.reset, 'reset');
+      const divisions = isReset
+        ? await resetDivisionAssignments({ repoRoot: state?.repoRoot, env: reqEnv })
+        : await saveDivisionAssignment(
+            data.department,
+            data.engine || data.variant ? { engine: data.engine, variant: data.variant || undefined } : null,
+            { repoRoot: state?.repoRoot, env: reqEnv },
+          );
+      if (state && !state.closed && (isReset || data.department === 'listener')) {
+        const listenerDiv = divisions.find(d => d.id === 'listener');
+        if (listenerDiv?.effectiveMode === 'assigned') {
+          await ensureListenerForSwarm(id, { env: reqEnv, triggerIfUnread: true }).catch(() => {});
+        } else if (state.members?.listener && state.members.listener.status !== 'killed') {
+          await stopWorkerProcess({ swarmId: id, memberName: 'listener', env: reqEnv }).catch(() => {});
+          await board.killMember(id, { name: 'listener', actor: 'coordinator', env: reqEnv }).catch(() => {});
+        }
+      }
+      return { divisions };
+    },
+    async translateListener(data = {}) {
+      const reqEnv = resolveEnv(data.conversationId || data.conversation_id || '');
+      const id = activeSwarmId(data.swarmId || data.swarm_id, reqEnv);
+      if (!id) throw new Error('No active swarm');
+      const force = data.force !== undefined && booleanValue(data.force, 'force');
+      return translateSwarmNow(id, { env: reqEnv, forceRebuild: force });
+    },
     getSwarm(query = {}) {
       const conversationId = query.conversationId || query.conversation_id || dataEnv.ANTIGRAVITY_CONVERSATION_ID || '';
       const requestedId = query.swarmId || query.swarm_id || '';
@@ -285,6 +331,8 @@ export function createBoardApiHandler({ env = process.env } = {}) {
         systemAttention: result.systemAttention,
         members: result.members,
         providers: result.providers,
+        divisions: result.divisions,
+        listenerMeta: result.listenerMeta,
         head: result.head,
         totalMessages,
       };
@@ -347,6 +395,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
         }
       }
       wakeMentionedWorkers(id, [message], reqEnv);
+      await maybeWakeListener(id, reqEnv).catch(() => {});
       return message;
     },
     directMessage(data = {}) {
@@ -387,14 +436,20 @@ export function createBoardApiHandler({ env = process.env } = {}) {
         return updated;
       }
       if (data.action === 'retry') {
+        const isListener = member.role === 'listener';
         await board.updateMember(id, {
           name: data.name,
-          patch: { status: 'waiting', error: null, stopReason: null, errorSummary: null, activeTurnId: null, taskState: 'active', blockedOn: null, taskNote: null },
+          patch: {
+            status: 'waiting', error: null, stopReason: null, errorSummary: null, activeTurnId: null,
+            ...(!isListener ? { taskState: 'active', blockedOn: null, taskNote: null } : {}),
+          },
           eventReason: 'retry',
           eventActor: 'coordinator',
           env: reqEnv,
         });
-        await board.postMessage(id, { sender: 'coordinator', text: `@${data.name} Retry your assigned task. ${member.brief || ''}`, skipAutoReopen: true, env: reqEnv });
+        if (!isListener) {
+          await board.postMessage(id, { sender: 'coordinator', text: `@${data.name} Retry your assigned task. ${member.brief || ''}`, skipAutoReopen: true, env: reqEnv });
+        }
         return triggerWorkerWakeup({ swarmId: id, memberName: data.name, env: reqEnv });
       }
       if (data.action === 'switch') {
@@ -437,20 +492,29 @@ export function createBoardApiHandler({ env = process.env } = {}) {
       const id = activeSwarmId(data.swarmId || data.swarm_id, reqEnv);
       if (!id) throw new Error('No active swarm');
       const state = board.getSwarmState(id, { env: reqEnv });
+      const dept = data.department || undefined;
+      const deptDefaults = dept ? resolveDepartmentDefaults(dept, data, { repoRoot: state.repoRoot, env: reqEnv }) : {};
       const { visual, ...selection } = resolveEngineAndVariant({
-        engine: data.engine || (data.variant ? undefined : 'codex'),
-        variant: data.variant,
+        engine: data.engine || deptDefaults.engine || (data.variant ? undefined : 'codex'),
+        variant: data.variant || deptDefaults.variant,
         model: data.model,
         profile: data.profile,
-        capability: data.capability,
+        capability: data.capability || deptDefaults.capability,
         extraArgs: data.extra_args ?? data.extraArgs,
       }, { repoRoot: state.repoRoot, env: reqEnv });
-      const workspace = provisionWorkspace({ mode: data.workspace || 'inherit', repoRoot: state.repoRoot, swarmId: id, memberName: data.name, env: reqEnv });
+      const role = dept === 'listener' ? 'listener' : 'worker';
+      const capability = role === 'listener' ? 'readonly' : selection.capability;
+      const workspaceMode = data.workspace || deptDefaults.workspace || 'inherit';
+      const workspace = provisionWorkspace({ mode: workspaceMode, repoRoot: state.repoRoot, swarmId: id, memberName: data.name, env: reqEnv });
       let result;
       try {
         result = await board.addMember(id, {
           name: data.name,
+          role,
+          department: dept || null,
+          silentBrief: role === 'listener',
           ...selection,
+          capability,
           brief: data.brief,
           channel: data.channel || undefined,
           ...workspace,
@@ -463,6 +527,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
       if (selection.engine !== 'antigravity' && !booleanValue(data.no_spawn ?? false, 'no_spawn')) {
         result.wakeup = triggerWorkerWakeup({ swarmId: id, memberName: data.name, env: reqEnv });
       }
+      if (role !== 'listener') await maybeWakeListener(id, reqEnv).catch(() => {});
       return result;
     },
   };
@@ -475,6 +540,9 @@ export function createBoardApiHandler({ env = process.env } = {}) {
     removeVariant: ['engine', 'id'],
     toggleProvider: ['engine', 'enabled'],
     saveCustomProvider: ['provider'],
+    getDivisions: common,
+    saveDivision: [...common, 'department', 'engine', 'variant', 'reset'],
+    translateListener: [...common, 'force'],
     getSwarm: [...common, 'since', 'since_seq', 'tail', 'known', 'rosterKey', 'etag', 'omitRaw', 'raw', 'rawTab'],
     getSwarmMessages: [...common, 'before', 'beforeSeq', 'before_seq', 'rosterKey', 'limit'],
     getRaw: common,
@@ -482,7 +550,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
     postCoordinator: [...common, 'text', 'channel', 'task_state', 'taskState', 'blocked_on', 'blockedOn', 'task_updates', 'taskUpdates'],
     directMessage: [...common, 'name', 'text'],
     workerAction: [...common, 'name', 'action', 'engine', 'variant', 'profile', 'model', 'capability', 'resetSession', 'task_state', 'taskState', 'blocked_on', 'blockedOn', 'note', 'plan', 'goal', 'tasks', 'threads'],
-    addWorker: [...common, 'name', 'engine', 'variant', 'profile', 'extra_args', 'extraArgs', 'model', 'brief', 'workspace', 'channel', 'capability', 'no_spawn'],
+    addWorker: [...common, 'name', 'department', 'engine', 'variant', 'profile', 'extra_args', 'extraArgs', 'model', 'brief', 'workspace', 'channel', 'capability', 'no_spawn'],
   };
   const required = {
     saveVariant: ['engine'],
@@ -495,7 +563,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
     addWorker: ['name', 'brief'],
   };
   const integerFields = new Set(['since', 'since_seq', 'tail', 'known', 'before', 'beforeSeq', 'before_seq', 'limit', 'log_limit']);
-  const booleanFields = new Set(['refresh', 'enabled', 'resetSession', 'include_diff', 'omitRaw', 'raw', 'rawTab', 'no_spawn']);
+  const booleanFields = new Set(['refresh', 'enabled', 'resetSession', 'include_diff', 'omitRaw', 'raw', 'rawTab', 'no_spawn', 'reset', 'force']);
   const arrayFields = new Set(['extra_args', 'extraArgs']);
   const capabilities = new Set(['readonly', 'workspace', 'full']);
   const workspaceModes = new Set(['inherit', 'share', 'branch']);
@@ -513,6 +581,11 @@ export function createBoardApiHandler({ env = process.env } = {}) {
     }
     if (name === 'addWorker' && input.capability !== undefined && !capabilities.has(input.capability)) throw new Error('Invalid capability');
     if (name === 'addWorker' && input.workspace !== undefined && !workspaceModes.has(input.workspace)) throw new Error('Invalid workspace');
+    if (name === 'addWorker' && input.department !== undefined && input.department !== '' && !DEPARTMENTS.includes(input.department)) throw new Error('Invalid department');
+    if (name === 'saveDivision') {
+      const isReset = input.reset !== undefined && booleanValue(input.reset, 'reset');
+      if (!isReset && !DEPARTMENTS.includes(input.department)) throw new Error('Invalid department');
+    }
     for (const key of required[name] || []) {
       if (typeof input[key] !== 'string' || !input[key].trim()) throw new Error(`${key} is required`);
     }
@@ -539,6 +612,9 @@ const API_ROUTES = [
   ['DELETE', '/api/providers/variant', 'removeVariant'],
   ['POST', '/api/providers/toggle', 'toggleProvider'],
   ['POST', '/api/providers/custom', 'saveCustomProvider'],
+  ['GET', '/api/divisions', 'getDivisions'],
+  ['POST', '/api/divisions', 'saveDivision'],
+  ['POST', '/api/listener/translate', 'translateListener'],
   ['GET', '/api/swarm', 'getSwarm'],
   ['GET', '/api/swarm/messages', 'getSwarmMessages'],
   ['GET', '/api/swarm/raw', 'getRaw'],

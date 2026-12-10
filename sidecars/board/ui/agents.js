@@ -89,10 +89,10 @@
     return payload;
   }
 
-  function beeTileHtml(engineId, colorHex, size = 'md', idAttr = '') {
+  function beeTileHtml(engineId, colorHex, size = 'md', idAttr = '', state = 'landed') {
     const hive = window.SwarmHive;
     const bg = hive?.tileBgForEngine ? hive.tileBgForEngine(engineId, colorHex) : 'background:var(--sw-fill)';
-    const src = hive?.beeSrcForEngine ? hive.beeSrcForEngine(engineId, colorHex, 'landed') : '';
+    const src = hive?.beeSrcForEngine ? hive.beeSrcForEngine(engineId, colorHex, state) : '';
     const [w, h] = size === 'lg' ? [44, 36] : size === 'sm' ? [22, 18] : [33, 27];
     return `<span class="bs-bee-tile sz-${size}"${idAttr ? ` id="${idAttr}"` : ''} style="${bg}" aria-hidden="true">${src ? `<img src="${src}" width="${w}" height="${h}" alt="">` : ''}</span>`;
   }
@@ -1035,8 +1035,295 @@
     };
   }
 
+  function isCheapStrain(engId, v) {
+    const hay = `${v?.id || ''} ${v?.model || ''} ${v?.label || ''}`.toLowerCase();
+    return /flash[_-]?lite|haiku|mini|nano|lite|fast|\blow\b/.test(hay)
+      || (engId === 'antigravity' && (v?.model === 'flash' || v?.model === 'flash_lite'));
+  }
+
+  function createDivisions(host) {
+    const { $, esc, request, scoped, toast, ask } = host;
+    const gridEl = $('bs-divisions-grid');
+    const resetBtn = $('bs-reset-divisions');
+    if (!gridEl) return { update() {}, load: async () => {} };
+
+    let divisions = [];
+    let providers = [];
+    let openDept = '';
+    let savingDept = '';
+    let docListenerBound = false;
+
+    const engineLabel = (id) => ENGINE_META[id]?.name || id || 'CLI';
+    const capLabel = (c) => CAP_LABEL[c] || c || '默认';
+
+    function closeMenu() {
+      if (!openDept) return;
+      openDept = '';
+      render();
+    }
+
+    function ensureDocListener() {
+      if (docListenerBound) return;
+      docListenerBound = true;
+      document.addEventListener('mousedown', (ev) => {
+        if (!openDept) return;
+        if (!ev.target?.closest?.('.bs-div-picker')) closeMenu();
+      });
+      document.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape' && openDept) {
+          ev.preventDefault();
+          closeMenu();
+        }
+      });
+    }
+
+    async function load() {
+      try {
+        const res = await request(host.query('/api/divisions', scoped()));
+        if (Array.isArray(res?.divisions)) {
+          divisions = res.divisions;
+          render();
+        }
+      } catch (err) {
+        toast(`加载分工配置失败：${err.message}`);
+      }
+    }
+
+    function renderMenu(d) {
+      const sorted = sortEngines(providers).filter((p) => p.enabled !== false && (p.native || p.available));
+      const defaultSelected = !d.assignment;
+      const defaultOpt = d.id === 'listener'
+        ? `<button type="button" class="bs-combo-opt bs-div-opt${defaultSelected ? ' is-selected' : ''}" data-div-pick="${esc(d.id)}" data-eng="" data-var="" role="option" aria-selected="${defaultSelected}">
+            <div class="bs-combo-main">
+              <strong>⏸ 默认关闭（不启用监听蜂）</strong>
+              <small>零额外 Token 消耗 · 随时可在此开启群聊同声传译</small>
+            </div>
+            <div class="bs-combo-right">${defaultSelected ? '<span class="bs-check">✓</span>' : ''}</div>
+          </button>`
+        : `<button type="button" class="bs-combo-opt bs-div-opt${defaultSelected ? ' is-selected' : ''}" data-div-pick="${esc(d.id)}" data-eng="" data-var="" role="option" aria-selected="${defaultSelected}">
+            <div class="bs-combo-main">
+              <strong>👑 默认 · 交由蜂王自动分工</strong>
+              <small>发起 Swarm 时由蜂王根据任务复杂度动态挑选最合适的蜂种</small>
+            </div>
+            <div class="bs-combo-right">${defaultSelected ? '<span class="bs-check">✓</span>' : ''}</div>
+          </button>`;
+
+      const groups = sorted.map((eng) => {
+        const enabledVars = (eng.variants || []).filter((v) => v.enabled !== false);
+        if (!enabledVars.length) return '';
+        const items = enabledVars.map((v) => {
+          const selected = d.assignment?.engine === eng.id && d.assignment?.variant === v.id;
+          const cheapTag = d.id === 'listener' && isCheapStrain(eng.id, v)
+            ? '<span class="bs-tag ok">省钱推荐</span>'
+            : '';
+          const metaParts = [v.model || 'CLI 默认', v.reasoningEffort, v.capability && capLabel(v.capability)].filter(Boolean).join(' · ');
+          return `<button type="button" class="bs-combo-opt bs-div-opt${selected ? ' is-selected' : ''}" data-div-pick="${esc(d.id)}" data-eng="${esc(eng.id)}" data-var="${esc(v.id)}" role="option" aria-selected="${selected}">
+            <div class="bs-div-opt-left">
+              ${beeTileHtml(eng.id, eng.visual?.color, 'sm')}
+              <div class="bs-combo-main">
+                <strong class="mono">${esc(v.label || v.id)}</strong>
+                <small class="mono">${esc(metaParts)}</small>
+              </div>
+            </div>
+            <div class="bs-combo-right">
+              ${cheapTag}
+              ${selected ? '<span class="bs-check">✓</span>' : ''}
+            </div>
+          </button>`;
+        }).join('');
+        return `<div class="bs-combo-group">${esc(engineLabel(eng.id))}${eng.native ? ' · 原生/AGI' : ''}</div>${items}`;
+      }).filter(Boolean).join('');
+
+      return `<div class="bs-combo-menu bs-div-menu" role="listbox" aria-label="为${esc(d.name)}选择模型品系">
+        ${defaultOpt}
+        ${groups || '<div class="bs-combo-empty">暂无已就绪的可用蜂种，请先在「蜂种配置」启用或安装 CLI。</div>'}
+      </div>`;
+    }
+
+    function render() {
+      const list = divisions.length ? divisions : [];
+      if (!list.length) {
+        gridEl.innerHTML = '<p class="bs-muted">正在加载分工编制…</p>';
+        return;
+      }
+      const snap = host.getSnap?.() || null;
+      const listenerCount = snap?.listenerMeta?.count || 0;
+      const hasSwarm = Boolean(snap?.activeSwarmId);
+
+      gridEl.innerHTML = list.map((d) => {
+        const res = d.resolved || null;
+        const isAssigned = d.effectiveMode === 'assigned' && res;
+        const isQueen = d.effectiveMode === 'queen';
+        const isOff = d.effectiveMode === 'off';
+        const isUnavail = d.effectiveMode === 'unavailable';
+        const isOpen = openDept === d.id;
+        const isBusy = savingDept === d.id;
+
+        const tileHtml = isAssigned
+          ? beeTileHtml(res.engine, res.visual?.color, 'lg', '', 'landed')
+          : isQueen
+            ? beeTileHtml('queen', '#f5bd38', 'lg', '', 'landed')
+            : isOff
+              ? beeTileHtml('antigravity', '#64748b', 'lg', '', 'parked')
+              : beeTileHtml(res?.engine || 'codex', res?.visual?.color, 'lg', '', 'error');
+
+        const statusBadge = isAssigned
+          ? '<span class="bs-tag ok">已固定指派</span>'
+          : isQueen
+            ? '<span class="bs-tag info">👑 蜂王自动分工</span>'
+            : isOff
+              ? '<span class="bs-tag muted">未启用 · 0 消耗</span>'
+              : '<span class="bs-tag bad">品系已下线/不可用</span>';
+
+        const triggerTitle = isAssigned
+          ? `${engineLabel(res.engine)} · ${res.variantLabel || res.variant || '默认'}`
+          : isUnavail
+            ? `${engineLabel(res?.engine || d.assignment?.engine)} · ${res?.variantLabel || d.assignment?.variant}（当前不可用，请重选）`
+            : isQueen
+              ? '默认（交由蜂王按任务自动指派）'
+              : '默认关闭（点击选择一个便宜模型启用旁听）';
+
+        const triggerSub = isAssigned
+          ? [res.model || 'CLI 默认', res.reasoningEffort].filter(Boolean).join(' · ')
+          : '';
+
+        const guardTags = [
+          `<span class="bs-pill bs-cap-${esc(d.recommendedCapability || 'workspace')}">默认权限: ${esc(capLabel(d.recommendedCapability))}</span>`,
+          d.id === 'builder' ? '<span class="bs-pill">Worktree 隔离施工</span>' : '',
+          d.id === 'listener' ? '<span class="bs-pill">静默旁听 · 不占任务进度</span>' : '',
+        ].filter(Boolean).join('');
+
+        const listenerFooter = d.id === 'listener' && hasSwarm && (isAssigned || listenerCount > 0)
+          ? `<div class="bs-div-livebar">
+              <span class="bs-muted">${listenerCount ? `当前 Swarm 已同声传译 <strong>${listenerCount}</strong> 条群聊` : '监听蜂待命中（点右侧立即打开监工群聊）'}</span>
+              <div class="bs-btn-row">
+                <button type="button" class="bs-primary-btn sm" data-div-open-listener="1">💬 打开监工群聊 ↗</button>
+              </div>
+            </div>`
+          : '';
+
+        return `<article class="bs-div-card${isOff ? ' is-off' : ''}${isAssigned ? ' is-assigned' : ''}" data-div-id="${esc(d.id)}" style="--div-accent:${esc(d.accent || '#8b9cf7')}">
+          <div class="bs-div-head">
+            ${tileHtml}
+            <div class="bs-div-title">
+              <div class="bs-div-name-row">
+                <h3>${esc(d.icon || '')} ${esc(d.name)}</h3>
+                <span class="bs-div-dept">${esc(d.dept)}</span>
+                ${statusBadge}
+              </div>
+              <p class="bs-div-desc">${esc(d.summary)}</p>
+            </div>
+          </div>
+
+          <div class="bs-div-tags">${guardTags}<span class="bs-div-fit">${esc(d.fitHint || '')}</span></div>
+
+          <div class="bs-div-picker${isOpen ? ' is-open' : ''}">
+            <button type="button" class="bs-div-trigger" data-div-toggle="${esc(d.id)}" aria-expanded="${isOpen}"${isBusy ? ' disabled' : ''}>
+              <span class="bs-div-trig-left">
+                ${isAssigned ? `<span class="bs-vdot" style="background:${esc(safeHex(res.accent, ACCENTS[0]))}"></span>` : ''}
+                <span class="bs-div-trig-main">${esc(triggerTitle)}</span>
+                ${triggerSub ? `<span class="bs-div-trig-sub mono">${esc(triggerSub)}</span>` : ''}
+              </span>
+              <span class="bs-div-caret" aria-hidden="true">${isBusy ? '…' : (isOpen ? '▴' : '▾')}</span>
+            </button>
+            ${isOpen ? renderMenu(d) : ''}
+          </div>
+          ${listenerFooter}
+        </article>`;
+      }).join('');
+    }
+
+    gridEl.addEventListener('click', async (ev) => {
+      const toggleBtn = ev.target.closest('[data-div-toggle]');
+      if (toggleBtn) {
+        ensureDocListener();
+        const dept = toggleBtn.dataset.divToggle;
+        openDept = openDept === dept ? '' : dept;
+        render();
+        return;
+      }
+      const pickBtn = ev.target.closest('[data-div-pick]');
+      if (pickBtn) {
+        const dept = pickBtn.dataset.divPick;
+        const engine = pickBtn.dataset.eng || '';
+        const variant = pickBtn.dataset.var || '';
+        openDept = '';
+        savingDept = dept;
+        render();
+        try {
+          const res = await request('/api/divisions', 'POST', scoped({
+            department: dept,
+            engine,
+            variant,
+          }));
+          if (Array.isArray(res?.divisions)) divisions = res.divisions;
+          toast(engine ? `已固定指派：${engineLabel(engine)} (${variant || '默认'})` : '已恢复该部门默认分工策略');
+          await host.forcePoll();
+        } catch (err) {
+          toast(err.message);
+        } finally {
+          savingDept = '';
+          render();
+        }
+        return;
+      }
+      const openLisBtn = ev.target.closest('[data-div-open-listener]');
+      if (openLisBtn) {
+        const snap = host.getSnap?.();
+        const existing = host.getMember?.('listener');
+        if (existing && (existing.listenerChatCount > 0 || !snap?.closed)) {
+          host.openWorker?.('listener');
+          return;
+        }
+        openLisBtn.disabled = true;
+        openLisBtn.textContent = '正在生成群聊…';
+        try {
+          await request('/api/listener/translate', 'POST', scoped({}));
+          await host.forcePoll();
+          host.openWorker?.('listener');
+        } catch (err) {
+          toast(err.message);
+        } finally {
+          render();
+        }
+      }
+    });
+
+    if (resetBtn) {
+      resetBtn.addEventListener('click', async () => {
+        const ok = await ask('恢复默认分工？', '业务部门将交由蜂王自动调度，监听蜂将恢复默认关闭（0 消耗）。', '确认恢复');
+        if (!ok) return;
+        try {
+          const res = await request('/api/divisions', 'POST', scoped({ reset: true }));
+          if (Array.isArray(res?.divisions)) divisions = res.divisions;
+          toast('已恢复默认分工编制');
+          await host.forcePoll();
+          render();
+        } catch (err) {
+          toast(err.message);
+        }
+      });
+    }
+
+    function update(divList, provList) {
+      if (Array.isArray(divList)) divisions = divList;
+      if (Array.isArray(provList)) providers = provList;
+      render();
+    }
+
+    return {
+      update,
+      load,
+      open() {
+        if (!divisions.length) void load();
+        else render();
+      },
+    };
+  }
+
   window.BetterSwarmAgents = {
     createAgents,
+    createDivisions,
     getCachedProviders: () => cachedProviders,
     getCachedCatalog: () => cachedCatalog,
   };

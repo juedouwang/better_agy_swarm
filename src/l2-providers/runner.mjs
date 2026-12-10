@@ -13,6 +13,7 @@ import { summarizeError } from '../l0-foundation/error-summary.mjs';
 import { TERMINAL_TURN_STATES } from '../l0-foundation/board-routing.mjs';
 import * as board from '../l1-board/board.mjs';
 import { cleanupWorkspace, getWorkspaceChangeCount } from '../l1-board/worktree.mjs';
+import { divisionSummary } from './divisions.mjs';
 import { resolveAdapter } from './registry.mjs';
 import { isNativeAntigravityMember } from './adapters/antigravity.mjs';
 
@@ -32,6 +33,7 @@ function locations(swarmId, memberName, env) {
     log: path.join(dir, 'logs', `${memberName}.jsonl`),
     summary: path.join(dir, 'logs', `${memberName}.summary.json`),
     direct: path.join(dir, 'logs', `${memberName}.direct.jsonl`),
+    listenerChat: path.join(dir, 'logs', 'listener.chat.jsonl'),
   };
 }
 
@@ -138,11 +140,133 @@ function queued(queue) {
 }
 
 function unread(swarmId, member, env) {
+  if (member?.role === 'listener') {
+    return board.readMessages(swarmId, { sinceSeq: member.lastReadSeq || 0, all: true, env })
+      .filter(message => !message.control && message.sender !== member.name && String(message.text || '').trim());
+  }
   return board.readMessages(swarmId, { sinceSeq: member.lastReadSeq || 0, memberName: member.name, env })
     .filter(message => message.sender !== member.name && (message.recipients?.includes(member.name) || message.channels?.length));
 }
 
 const TERMINAL_STATE_SET = new Set(TERMINAL_TURN_STATES);
+const LISTENER_MOODS = new Set(['dispatch', 'progress', 'review', 'done', 'question', 'alert']);
+const DEPT_LABEL = {
+  coordinator: '👑 蜂王',
+  idea: '💡 点子蜂',
+  builder: '🔨 力工蜂',
+  inspector: '⚖️ 督察蜂',
+  listener: '🎧 监听蜂',
+};
+
+function listenerCleanFallback(rawText, max = 140) {
+  const s = String(rawText || '')
+    .replace(/^(@\S+\s+)+/g, '')
+    .replace(/^\[(done|review|checkpoint|blocked|failed)\]\s*/i, '')
+    .replace(/```[\s\S]*?```/g, '[代码片段]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!s) return '（无文字补充）';
+  return s.length <= max ? s : `${s.slice(0, Math.max(0, max - 1))}…`;
+}
+
+function inferListenerMood(msg) {
+  const sig = msg?.taskState || (msg?.done ? 'review' : '');
+  if (sig === 'done') return 'done';
+  if (sig === 'review') return 'review';
+  if (sig === 'blocked' || sig === 'failed') return 'alert';
+  if ((msg?.sender || 'coordinator') === 'coordinator') return 'dispatch';
+  if (String(msg?.text || '').includes('?') || String(msg?.text || '').includes('？')) return 'question';
+  return 'progress';
+}
+
+export function buildListenerPrompt({ swarm, unreadMessages = [], existingChat = [] }) {
+  const members = swarm?.members || {};
+  const rosterDesc = Object.values(members)
+    .filter(m => m && m.role !== 'listener' && m.status !== 'killed')
+    .map(m => {
+      const dept = m.name === 'coordinator' ? DEPT_LABEL.coordinator : (DEPT_LABEL[m.department] || '🐝 工蜂');
+      return `- @${m.name}（${dept}，${m.engine || 'antigravity'}）`;
+    })
+    .join('\n');
+  const recentLines = existingChat.slice(-3).map(it => `#${it.seq} @${it.speaker}: ${it.text}`).join('\n');
+  const batch = unreadMessages.map(m => {
+    const rec = Array.isArray(m.recipients) && m.recipients.length ? m.recipients.join(',') : 'all';
+    const snippet = String(m.text || '').replace(/\r\n/g, '\n').slice(0, 1400);
+    return `--- 消息 #${m.seq} ---\nsender: @${m.sender}\ntarget: ${rec}\ntime: ${m.timestamp || ''}\ntext:\n${snippet}`;
+  }).join('\n\n');
+
+  return [
+    '你是 Better Swarm 的「监听蜂（同声传译监工员）」。你的唯一职责是：把下列内部消息板原始技术消息，翻译成人类监工一眼看懂、自然鲜活的中文「团队群聊对话」。',
+    '严格约束：',
+    '1. 严禁调用任何工具、严禁读取或修改文件、严禁执行命令。',
+    '2. 忠于原文事实，绝不编造未提及的文件名、测试数字或报错原因；只把技术黑话/协议标签（[done]/[review]/[blocked]/[checkpoint]）和冗长参数翻译成口语化大白话（如谁给谁派活、改通了哪里、测试跑过多少、谁打回/卡住了）。',
+    '3. 只输出一个合法的 JSON 数组（不要包裹 Markdown 之外的多余说明），数组中每条对应上面一条消息：',
+    '[{"seq": 整数序号, "speaker": "发送者名", "to": "主要接收对象名或all", "mood": "dispatch|progress|review|done|question|alert", "text": "25~110字简洁人话群聊台词"}]',
+    rosterDesc ? `当前成员花名册：\n${rosterDesc}` : '',
+    recentLines ? `前情群聊摘要（保持口吻连贯）：\n${recentLines}` : '',
+    `待翻译新消息（共 ${unreadMessages.length} 条）：\n${batch}`,
+  ].filter(Boolean).join('\n\n');
+}
+
+export function parseListenerChatEntries(finalText, unreadMessages = [], swarmMembers = {}) {
+  const raw = String(finalText || '').trim();
+  let parsed = null;
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : raw;
+  const arrStart = candidate.indexOf('[');
+  const arrEnd = candidate.lastIndexOf(']');
+  if (arrStart >= 0 && arrEnd > arrStart) {
+    try {
+      const json = JSON.parse(candidate.slice(arrStart, arrEnd + 1));
+      if (Array.isArray(json)) parsed = json;
+    } catch {}
+  }
+  if (!parsed) {
+    const lineItems = [];
+    for (const line of candidate.split(/\r?\n/)) {
+      const m = line.trim().match(/^(?:[-*]\s*)?#?(\d+)\s+(?:@?([a-zA-Z0-9_-]+)\s*[:：\-]\s*)?(.+)$/);
+      if (m) lineItems.push({ seq: Number(m[1]), speaker: m[2] || undefined, text: m[3].trim() });
+    }
+    if (lineItems.length) parsed = lineItems;
+  }
+
+  const bySeq = new Map();
+  if (Array.isArray(parsed)) {
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const s = Number(item.seq);
+      if (Number.isInteger(s) && s > 0 && !bySeq.has(s)) bySeq.set(s, item);
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  return unreadMessages.map((msg, idx) => {
+    const s = Number(msg.seq) || 0;
+    const sender = String(msg.sender || msg.agent || 'coordinator');
+    const member = swarmMembers?.[sender] || null;
+    const matched = bySeq.get(s)
+      || (Array.isArray(parsed) && parsed.length === unreadMessages.length ? parsed[idx] : null);
+    const cleanText = typeof matched?.text === 'string' && matched.text.trim()
+      ? matched.text.trim().slice(0, 320)
+      : listenerCleanFallback(msg.text);
+    const rawTo = typeof matched?.to === 'string' ? matched.to.trim().replace(/^@+/, '') : '';
+    const defaultTo = Array.isArray(msg.recipients) && msg.recipients.length === 1 ? msg.recipients[0] : (msg.recipients?.length ? msg.recipients.join(',') : 'all');
+    const mood = typeof matched?.mood === 'string' && LISTENER_MOODS.has(matched.mood.trim())
+      ? matched.mood.trim()
+      : inferListenerMood(msg);
+    return {
+      seq: s,
+      speaker: sender,
+      department: member?.department || (sender === 'coordinator' ? 'coordinator' : null),
+      engine: member?.engine || (sender === 'coordinator' ? 'antigravity' : ''),
+      to: rawTo || defaultTo || 'all',
+      mood,
+      text: cleanText,
+      timestamp: msg.timestamp || nowIso,
+      translatedAt: nowIso,
+    };
+  });
+}
 
 function external(member) {
   return Boolean(member && member.name !== 'coordinator' && member.status !== 'killed' && !isNativeAntigravityMember(member));
@@ -375,6 +499,7 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
           for (const request of consumed) try { unlinkSync(request.file); } catch {}
           break;
         }
+        const isListener = member.role === 'listener';
         const turnId = randomUUID();
         const patch = async (values, extra = {}) => {
           const current = board.getSwarmState(swarmId, { env });
@@ -407,7 +532,7 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
           stopReason: null,
           errorSummary: null,
           activeTurnId: turnId,
-          ...(!direct ? { taskState: 'active', blockedOn: null } : {}),
+          ...(!direct && !isListener ? { taskState: 'active', blockedOn: null } : {}),
         }, { eventReason: 'turn_start', eventActor: 'runner' });
         const checkedStart = board.getSwarmState(swarmId, { env }).members[memberName];
         if (!direct && checkedStart?.taskState === 'cancelled') {
@@ -424,9 +549,9 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
             const adapterKind = adapter.provider.adapter || member.engine;
             const dataRoot = getDataRoot(env);
             const workerMcpArgs = [workerMcpFile, '--data-dir', dataRoot, '--swarm', swarmId, '--as', memberName];
-            const hasWorkerMcp = adapterKind === 'claude' || adapterKind === 'codex';
+            const hasWorkerMcp = !isListener && (adapterKind === 'claude' || adapterKind === 'codex');
             let workerMcp = null;
-            if (adapterKind === 'claude') {
+            if (!isListener && adapterKind === 'claude') {
               mcpConfigPath = loc.mcpConfig;
               writeJsonAtomic(mcpConfigPath, {
                 mcpServers: {
@@ -437,28 +562,50 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
                   },
                 },
               });
-            } else if (adapterKind === 'codex') {
+            } else if (!isListener && adapterKind === 'codex') {
               workerMcp = { command: process.execPath, args: [...workerMcpArgs, '--turn-id', turnId] };
             }
-            const prompt = buildTurnPrompt({
-              swarmId,
-              member,
-              unreadMessages: messages,
-              directMessage: direct?.directMessage,
-              isFirstTurn: !(member.turnCount > 0),
-              hasWorkerMcp,
-            });
+            const existingListenerChat = isListener && !direct ? readJsonl(loc.listenerChat).slice(-3) : [];
+            const prompt = direct?.directMessage != null
+              ? buildTurnPrompt({
+                  swarmId,
+                  member,
+                  unreadMessages: messages,
+                  directMessage: direct.directMessage,
+                  isFirstTurn: !(member.turnCount > 0),
+                  hasWorkerMcp,
+                })
+              : isListener
+                ? buildListenerPrompt({
+                    swarm,
+                    unreadMessages: messages,
+                    existingChat: existingListenerChat,
+                  })
+                : buildTurnPrompt({
+                    swarmId,
+                    member,
+                    unreadMessages: messages,
+                    isFirstTurn: !(member.turnCount > 0),
+                    hasWorkerMcp,
+                  });
+            const listenerEffort = isListener && member.engine === 'antigravity' && !member.reasoningEffort && (member.model === 'flash_lite' || member.model === 'flash')
+              ? 'low'
+              : member.reasoningEffort;
+            const baseExtraArgs = member.extraArgs || [];
+            const extraArgs = isListener && member.engine === 'antigravity' && !baseExtraArgs.includes('--disable-slash-commands')
+              ? [...baseExtraArgs, '--disable-slash-commands']
+              : baseExtraArgs;
             const command = adapter.buildTurnCommand({
               prompt,
               cwd: member.workspace,
               sessionId: state.sessionId,
               model: member.model,
               profile: member.profile,
-              reasoningEffort: member.reasoningEffort,
-              capability: member.capability || 'workspace',
+              reasoningEffort: listenerEffort,
+              capability: isListener ? 'readonly' : (member.capability || 'workspace'),
               mcpConfigPath,
               workerMcp,
-              extraArgs: member.extraArgs || [],
+              extraArgs,
               bin: adapter.provider.bin,
               workerName: memberName,
               swarmId,
@@ -550,6 +697,18 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
             stopReason,
             error: errorSummary,
           });
+        } else if (isListener) {
+          if (stillThisTurn && !failed && hasFinalText) {
+            const existing = readJsonl(loc.listenerChat);
+            const seenKeys = new Set(existing.map(item => `${item.seq}:${item.speaker}`));
+            const entries = parseListenerChatEntries(state.finalText, messages, current.members);
+            for (const entry of entries) {
+              const key = `${entry.seq}:${entry.speaker}`;
+              if (seenKeys.has(key)) continue;
+              seenKeys.add(key);
+              appendJsonl(loc.listenerChat, redactSecrets(entry));
+            }
+          }
         } else if (stillThisTurn
           && currentMember?.taskState !== 'cancelled'
           && shouldAutoPost({ turnPosts, failed, finalText: state.finalText, reply })) {
@@ -575,7 +734,7 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
         state.error = errorSummary;
         writeJsonAtomic(loc.summary, redactSecrets(state));
         await patch({
-          lastReadSeq: direct ? (member.lastReadSeq || 0) : readSeq,
+          lastReadSeq: direct ? (member.lastReadSeq || 0) : (isListener && failed ? (member.lastReadSeq || 0) : readSeq),
           pid: null,
           status: state.exitStatus,
           sessionId: state.sessionId,
@@ -587,27 +746,31 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
           error: state.errorSummary,
           activeTurnId: null,
           lastCompletedTurnId: turnId,
-          ...(!direct && failed ? { taskState: 'failed', taskNote: errorSummary, blockedOn: null } : {}),
+          ...(!direct && !isListener && failed ? { taskState: 'failed', taskNote: errorSummary, blockedOn: null } : {}),
         }, {
           expectedTurnId: turnId,
-          ...(!direct && failed ? { eventReason: 'turn_failed', eventActor: 'runner' } : {}),
+          ...(!direct && !isListener && failed ? { eventReason: 'turn_failed', eventActor: 'runner' } : {}),
         });
         for (const request of consumed) try { unlinkSync(request.file); } catch {}
-        if (!direct) wakeMentionedWorkers(swarmId, board.readMessages(swarmId, { sinceSeq: beforeSeq, all: true, env }).filter(message => message.sender === memberName && (!message.turnId || message.turnId === turnId)), env);
+        if (!direct && !isListener) wakeMentionedWorkers(swarmId, board.readMessages(swarmId, { sinceSeq: beforeSeq, all: true, env }).filter(message => message.sender === memberName && (!message.turnId || message.turnId === turnId)), env);
         completed++;
-        if (!stillThisTurn) {
-          const latest = board.getSwarmState(swarmId, { env }).members[memberName];
-          if (latest && latest.status !== 'killed' && latest.pid === process.pid) {
-            await board.updateMember(swarmId, {
-              name: memberName,
-              patch: {
-                pid: null,
-                ...(latest.taskState === 'cancelled' && latest.status === 'working' ? { status: 'waiting' } : {}),
-              },
-              env,
-            }).catch(() => {});
+        if (!stillThisTurn || (isListener && failed)) {
+          if (!stillThisTurn) {
+            const latest = board.getSwarmState(swarmId, { env }).members[memberName];
+            if (latest && latest.status !== 'killed' && latest.pid === process.pid) {
+              await board.updateMember(swarmId, {
+                name: memberName,
+                patch: {
+                  pid: null,
+                  ...(latest.taskState === 'cancelled' && latest.status === 'working' ? { status: 'waiting' } : {}),
+                },
+                env,
+              }).catch(() => {});
+            }
+            superseded = Boolean(currentMember?.activeTurnId && currentMember.activeTurnId !== turnId);
+          } else {
+            superseded = true;
           }
-          superseded = Boolean(currentMember?.activeTurnId && currentMember.activeTurnId !== turnId);
           break;
         }
       }
@@ -690,13 +853,220 @@ export function isWorkerProcessAlive(swarmId, memberName, member = null, { env =
   return { alive: false, hasLock: Boolean(owner), hasPendingWakeup, pid: owner?.pid ?? memberPid };
 }
 
+export function readListenerChat(swarmId, { limit = 200, env = process.env } = {}) {
+  if (!Number.isSafeInteger(limit) || limit < 0) throw new Error('Invalid chat limit');
+  return limit ? readJsonl(locations(swarmId, 'listener', env).listenerChat).slice(-limit) : [];
+}
+
+export async function ensureListenerForSwarm(swarmId, { env = process.env, triggerIfUnread = false } = {}) {
+  const swarm = board.getSwarmState(swarmId, { env });
+  const listenerDiv = divisionSummary({ repoRoot: swarm.repoRoot, env }).find(d => d.id === 'listener');
+  const existing = swarm.members?.listener || null;
+  if (!listenerDiv || listenerDiv.effectiveMode !== 'assigned' || !listenerDiv.resolved) {
+    return null;
+  }
+  if (swarm.closed) return existing;
+  const res = listenerDiv.resolved;
+  if (!existing) {
+    await board.addMember(swarmId, {
+      name: 'listener',
+      role: 'listener',
+      department: 'listener',
+      engine: res.engine,
+      variant: res.variant,
+      variantAccent: res.accent,
+      model: res.model,
+      profile: res.profile,
+      reasoningEffort: res.reasoningEffort,
+      capability: 'readonly',
+      workspace: swarm.repoRoot,
+      mode: 'inherit',
+      brief: '驻场旁听全局消息板，实时同声传译为人类可读的监工群聊。',
+      silentBrief: true,
+      env,
+    });
+  } else if (existing.status === 'killed' || existing.engine !== res.engine || existing.variant !== res.variant || (existing.model || null) !== (res.model || null)) {
+    if (existing.status !== 'killed') await stopWorkerProcess({ swarmId, memberName: 'listener', env }).catch(() => {});
+    await board.updateMember(swarmId, {
+      name: 'listener',
+      patch: {
+        role: 'listener',
+        department: 'listener',
+        engine: res.engine,
+        variant: res.variant || null,
+        variantAccent: res.accent || null,
+        model: res.model || null,
+        profile: res.profile || null,
+        reasoningEffort: res.reasoningEffort || null,
+        capability: 'readonly',
+        sessionId: existing.engine === res.engine ? (existing.sessionId || null) : null,
+        status: 'waiting',
+        error: null,
+        stopReason: null,
+        errorSummary: null,
+        activeTurnId: null,
+      },
+      eventReason: existing.status === 'killed' ? 'revive_listener' : 'switch',
+      eventActor: 'coordinator',
+      env,
+    });
+  }
+  if (triggerIfUnread) await maybeWakeListener(swarmId, env);
+  return board.getSwarmState(swarmId, { env }).members?.listener || null;
+}
+
+export async function maybeWakeListener(swarmId, env = process.env) {
+  let state;
+  try { state = board.getSwarmState(swarmId, { env }); } catch { return { queued: false }; }
+  if (state.closed) return { queued: false };
+  const listener = state.members?.listener;
+  if (!listener) {
+    const listenerDiv = divisionSummary({ repoRoot: state.repoRoot, env }).find(d => d.id === 'listener');
+    if (listenerDiv?.effectiveMode === 'assigned') {
+      await ensureListenerForSwarm(swarmId, { env, triggerIfUnread: true }).catch(() => {});
+      return { queued: true, attaching: true };
+    }
+    return { queued: false };
+  }
+  if (listener.status === 'killed') return { queued: false };
+  const msgs = unread(swarmId, listener, env);
+  if (!msgs.length) return { queued: false };
+  return triggerWorkerWakeup({ swarmId, memberName: 'listener', env });
+}
+
+export async function translateSwarmNow(swarmId, { env = process.env, forceRebuild = false } = {}) {
+  const swarm = board.getSwarmState(swarmId, { env });
+  const listenerDiv = divisionSummary({ repoRoot: swarm.repoRoot, env }).find(d => d.id === 'listener');
+  const member = swarm.members?.listener || null;
+  const spec = (listenerDiv?.effectiveMode === 'assigned' && listenerDiv.resolved)
+    ? listenerDiv.resolved
+    : (member && member.status !== 'killed'
+        ? {
+            engine: member.engine,
+            variant: member.variant,
+            model: member.model,
+            profile: member.profile,
+            reasoningEffort: member.reasoningEffort,
+            enabled: true,
+          }
+        : null);
+  if (!spec || !spec.engine || spec.enabled === false) {
+    throw new Error('请先在「分工」页为监听蜂指派一个可用模型品系。');
+  }
+
+  const loc = locations(swarmId, 'listener', env);
+  const allMsgs = board.readMessages(swarmId, { all: true, env })
+    .filter(m => !m.control && m.sender !== 'listener' && String(m.text || '').trim());
+  if (!allMsgs.length) return { translated: 0, total: 0, mode: swarm.closed ? 'sync' : 'async' };
+
+  if (!swarm.closed) {
+    await ensureListenerForSwarm(swarmId, { env });
+    if (forceRebuild) {
+      writeFileSync(loc.listenerChat, '', 'utf8');
+      await board.updateMember(swarmId, { name: 'listener', patch: { lastReadSeq: 0 }, env });
+    }
+    const wake = triggerWorkerWakeup({ swarmId, memberName: 'listener', env });
+    return { ...wake, mode: 'async' };
+  }
+
+  const existing = forceRebuild ? [] : readJsonl(loc.listenerChat);
+  const seenKeys = new Set(existing.map(item => `${item.seq}:${item.speaker}`));
+  const pending = forceRebuild
+    ? allMsgs
+    : allMsgs.filter(m => !seenKeys.has(`${Number(m.seq)}:${String(m.sender || 'coordinator')}`));
+  if (!pending.length) {
+    return { translated: 0, total: existing.length, mode: 'sync', alreadyUpToDate: true };
+  }
+
+  const adapter = resolveAdapter(spec.engine, { repoRoot: swarm.repoRoot, env });
+  const controller = new AbortController();
+  const timeoutMs = Number(env.BSWARM_LISTENER_TIMEOUT_MS ?? 60000);
+  const chunkSize = 25;
+  let added = 0;
+  let recent = [...existing];
+  await withWorkerLock(loc.lock, async () => {
+    await withConcurrencySlot(env, controller.signal, async () => {
+      for (let i = 0; i < pending.length; i += chunkSize) {
+        const chunk = pending.slice(i, i + chunkSize);
+        const turnState = {
+          sessionId: null,
+          steps: [],
+          lastActivity: null,
+          finalText: '',
+          usage: null,
+          error: null,
+          rawError: null,
+          stopReason: null,
+          errorSummary: null,
+          permissionDenied: false,
+          permissionDenialStreak: 0,
+          permissionDenialCount: 0,
+          permissionDenials: [],
+          abortedLoop: false,
+          turnFailed: false,
+        };
+        const prompt = buildListenerPrompt({ swarm, unreadMessages: chunk, existingChat: recent.slice(-3) });
+        const effort = spec.engine === 'antigravity' && !spec.reasoningEffort && (spec.model === 'flash_lite' || spec.model === 'flash')
+          ? 'low'
+          : spec.reasoningEffort;
+        const command = adapter.buildTurnCommand({
+          prompt,
+          cwd: swarm.repoRoot,
+          sessionId: null,
+          model: spec.model,
+          profile: spec.profile,
+          reasoningEffort: effort,
+          capability: 'readonly',
+          extraArgs: spec.engine === 'antigravity' ? ['--disable-slash-commands'] : [],
+          bin: adapter.provider.bin,
+          workerName: 'listener',
+          swarmId,
+          bswarmBin,
+        });
+        const childEnv = {
+          ...withPrependedPath(stripHostInternalEnv(env), repoBin),
+          BSWARM_SWARM_ID: swarmId,
+          BSWARM_AGENT: 'listener',
+          BSWARM_DATA_DIR: getDataRoot(env),
+          BSWARM_WORKER: '1',
+        };
+        const res = await executeTurn({
+          command,
+          adapter,
+          childEnv,
+          loc,
+          state: turnState,
+          patch: async () => {},
+          timeoutMs,
+          signal: controller.signal,
+        });
+        if (res.timedOut || turnState.turnFailed || (typeof res.code === 'number' && res.code !== 0) || !String(turnState.finalText || '').trim()) {
+          throw new Error(turnState.error || `监听蜂翻译失败 (${res.code ?? 'timeout'})`);
+        }
+        const entries = parseListenerChatEntries(turnState.finalText, chunk, swarm.members);
+        if (forceRebuild && i === 0) writeFileSync(loc.listenerChat, '', 'utf8');
+        for (const entry of entries) {
+          const clean = redactSecrets(entry);
+          const key = `${clean.seq}:${clean.speaker}`;
+          if (!forceRebuild && seenKeys.has(key)) continue;
+          seenKeys.add(key);
+          appendJsonl(loc.listenerChat, clean);
+          recent.push(clean);
+          added++;
+        }
+      }
+    });
+  });
+  return { translated: added, total: recent.length, mode: 'sync' };
+}
+
 export function pruneClosedSwarmLogs(swarmId, { env = process.env, maxLogBytes = 256 * 1024, keepTailLines = 200 } = {}) {
   const dir = getSwarmDir(swarmId, env);
   const logsDir = path.join(dir, 'logs');
   const pruned = [];
   try {
     for (const entry of readdirSync(logsDir, { withFileTypes: true })) {
-      if (!entry.isFile() || !entry.name.endsWith('.jsonl') || entry.name.endsWith('.direct.jsonl')) continue;
+      if (!entry.isFile() || !entry.name.endsWith('.jsonl') || entry.name.endsWith('.direct.jsonl') || entry.name.endsWith('.chat.jsonl')) continue;
       const full = path.join(logsDir, entry.name);
       try {
         const st = statSync(full);

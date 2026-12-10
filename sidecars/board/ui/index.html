@@ -6,60 +6,277 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'none'; child-src 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Better Swarm · 协作面板</title>
-  <link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/bswarm-ext.css">
-  <script defer src="/preload.js"></script><script defer src="/creatures.js"></script><script defer src="/hive-view.js"></script>
-  <script defer src="/agents.js"></script><script defer src="/inspector.js"></script><script defer src="/app.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/bswarm-ext.css">
+  <script defer src="/preload.js"></script>
+  <script defer src="/creatures.js"></script>
+  <script defer src="/hive-view.js"></script>
+  <script defer src="/agents.js"></script>
+  <script defer src="/inspector.js"></script>
+  <script defer src="/app.js"></script>
 </head>
 <body>
 <div id="bs-shell" class="bs-shell">
   <main id="board" class="board">
-    <header class="mast"><div class="identity"><span class="product">Better Swarm</span><h1 id="title">协作面板</h1></div>
-      <span id="closed" class="badge" hidden>已关闭</span><span id="live" role="status">正在连接</span>
-      <div class="actions"><button id="export" disabled>导出 Markdown</button><button id="add" class="primary" disabled>添加成员</button><button id="refresh">刷新</button></div>
-    </header>
-    <nav id="tabs" class="tabs" aria-label="面板页面" role="tablist">
-      <button id="nav-overview" data-tab="overview" role="tab" aria-controls="tab-overview" aria-selected="true">总览</button>
-      <button id="nav-feed" data-tab="feed" role="tab" aria-controls="tab-feed">消息板</button>
-      <button id="nav-members" data-tab="members" role="tab" aria-controls="tab-members">成员</button>
-      <button id="nav-graph" data-tab="graph" role="tab" aria-controls="tab-graph">蜂巢与协作图</button>
-      <button id="nav-agents" data-tab="agents" role="tab" aria-controls="tab-agents">蜂种配置</button>
-      <button id="nav-raw" data-tab="raw" role="tab" aria-controls="tab-raw" hidden>原始数据</button>
-    </nav>
+    <div class="chrome-top">
+      <header class="mast">
+        <div class="mast-inner">
+          <div class="identity">
+            <svg class="brand-hex" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 1.4L13.8 4.7V11.3L8 14.6L2.2 11.3V4.7L8 1.4Z" stroke="currentColor" stroke-width="1.4"/>
+              <circle cx="8" cy="8" r="1.9" fill="currentColor"/>
+            </svg>
+            <h1 id="title">协作面板</h1>
+            <span id="live" role="status">正在连接</span>
+            <span id="closed" class="badge" hidden>已归档</span>
+          </div>
+          <div class="actions">
+            <button id="export" type="button" class="ghost-btn sm" disabled title="导出 Markdown">↓ 导出</button>
+            <button id="refresh" type="button" class="ghost-btn sm" title="刷新面板">↻ 刷新</button>
+            <button id="add" type="button" class="bs-primary-btn sm" disabled>+ 成员</button>
+          </div>
+        </div>
+      </header>
+      <nav id="tabs" class="tabs" aria-label="面板页面" role="tablist">
+        <div class="tabs-inner">
+          <button id="nav-overview" type="button" data-tab="overview" role="tab" aria-controls="tab-overview" aria-selected="true">总览</button>
+          <button id="nav-feed" type="button" data-tab="feed" role="tab" aria-controls="tab-feed">消息板 <span id="cnt-feed" class="tab-cnt" hidden></span></button>
+          <button id="nav-members" type="button" data-tab="members" role="tab" aria-controls="tab-members">成员 <span id="cnt-members" class="tab-cnt" hidden></span></button>
+          <button id="nav-graph" type="button" data-tab="graph" role="tab" aria-controls="tab-graph">蜂巢</button>
+          <button id="nav-divisions" type="button" data-tab="divisions" role="tab" aria-controls="tab-divisions">分工</button>
+          <button id="nav-agents" type="button" data-tab="agents" role="tab" aria-controls="tab-agents">蜂种配置</button>
+          <button id="nav-raw" type="button" data-tab="raw" role="tab" aria-controls="tab-raw" hidden>原始数据</button>
+        </div>
+      </nav>
+    </div>
+
     <div class="content">
       <div id="loading" role="status">正在读取面板…<i></i><i></i></div>
-      <section id="empty" class="empty" hidden><h2 id="empty-title">暂无 Swarm</h2><p id="empty-note">当前会话还没有协作记录。</p></section>
-      <section id="tab-overview" class="pane" role="tabpanel" aria-labelledby="nav-overview" hidden><div id="overview-view"></div></section>
-      <section id="tab-feed" class="pane" role="tabpanel" aria-labelledby="nav-feed" hidden><div class="section-head"><h2>消息板</h2><button id="older" hidden>加载更早消息</button></div><ol id="messages"></ol></section>
-      <section id="tab-members" class="pane" role="tabpanel" aria-labelledby="nav-members" hidden><h2>成员</h2><div id="member-list"></div></section>
-      <section id="tab-graph" class="pane" role="tabpanel" aria-labelledby="nav-graph" hidden>
-        <div class="section-head"><h2>蜂巢与协作图</h2><div class="segments"><button id="hive-mode" aria-pressed="true">动态蜂巢</button><button id="mention-mode" aria-pressed="false">提及关系图</button></div></div>
-        <div id="hive-view"></div><div id="mention-view" hidden></div>
-        <div id="timeline"><label for="replay">时间线回放</label><input id="replay" type="range" min="0" max="0" value="0"><output id="position" for="replay">实时</output><button id="resume-live">回到实时</button></div>
+      <section id="empty" class="empty" hidden>
+        <h2 id="empty-title">暂无 Swarm</h2>
+        <p id="empty-note">当前会话还没有协作记录。</p>
       </section>
-      <section id="tab-agents" class="pane" role="tabpanel" aria-labelledby="nav-agents" hidden><div class="section-head"><h2>蜂种配置</h2><button id="bs-refresh-agents">刷新模型目录</button></div><div id="bs-agent-families" class="bs-egrid"></div><div id="bs-agent-detail" class="bs-shelf"></div><div id="bs-agent-editor" class="hidden"></div></section>
-      <section id="tab-raw" class="pane" role="tabpanel" aria-labelledby="nav-raw" hidden><h2>原始数据</h2><div id="raw-content"></div></section>
+
+      <section id="tab-overview" class="pane" role="tabpanel" aria-labelledby="nav-overview" hidden>
+        <div id="overview-view"></div>
+      </section>
+
+      <section id="tab-feed" class="pane" role="tabpanel" aria-labelledby="nav-feed" hidden>
+        <div id="feed-older-wrap" class="feed-older-wrap" hidden>
+          <button id="older" type="button" class="ghost-btn sm" hidden>↑ 加载更早消息</button>
+        </div>
+        <ol id="messages"></ol>
+      </section>
+
+      <section id="tab-members" class="pane" role="tabpanel" aria-labelledby="nav-members" hidden>
+        <div id="member-list"></div>
+      </section>
+
+      <section id="tab-graph" class="pane" role="tabpanel" aria-labelledby="nav-graph" hidden>
+        <div class="graph-toolbar">
+          <div class="segments" role="group" aria-label="关系视图筛选">
+            <button id="hive-links-all" type="button" aria-pressed="true">全部关系</button>
+            <button id="hive-links-peer" type="button" aria-pressed="false">工蜂互审 <span id="cnt-hive-peer" class="seg-cnt">0</span></button>
+            <button id="hive-links-issues" type="button" aria-pressed="false">阻塞与异常 <span id="cnt-hive-issues" class="seg-cnt">0</span></button>
+          </div>
+          <div id="timeline">
+            <label for="replay">回放</label>
+            <div class="tl-track-wrap">
+              <input id="replay" type="range" min="0" max="0" value="0" aria-label="时间轴回放">
+              <div id="replay-pins" class="tl-pins"></div>
+            </div>
+            <output id="position" for="replay">实时</output>
+            <button id="resume-live" type="button" class="ghost-btn sm" hidden>回到实时</button>
+          </div>
+        </div>
+        <div id="hive-view"></div>
+      </section>
+
+      <section id="tab-divisions" class="pane" role="tabpanel" aria-labelledby="nav-divisions" hidden>
+        <div class="section-head">
+          <span class="sec-kicker">四大部门分工编制 · 未指派业务部门由蜂王自动调度，监听蜂按需开启（0 额外消耗）</span>
+          <button id="bs-reset-divisions" type="button" class="ghost-btn sm">恢复默认分工</button>
+        </div>
+        <div id="bs-divisions-grid" class="bs-div-grid"></div>
+      </section>
+
+      <section id="tab-agents" class="pane" role="tabpanel" aria-labelledby="nav-agents" hidden>
+        <div class="section-head">
+          <span class="sec-kicker">已连接的 CLI 蜂种与模型品系</span>
+          <button id="bs-refresh-agents" type="button" class="ghost-btn sm">↻ 刷新模型目录</button>
+        </div>
+        <div id="bs-agent-families" class="bs-egrid"></div>
+        <div id="bs-agent-detail" class="bs-shelf"></div>
+        <div id="bs-agent-editor" class="hidden"></div>
+      </section>
+
+      <section id="tab-raw" class="pane" role="tabpanel" aria-labelledby="nav-raw" hidden>
+        <div id="raw-content"></div>
+      </section>
     </div>
-    <form id="composer" class="bs-composer" hidden><label for="compose-text">协调员消息</label><div class="bs-composer-row"><textarea id="compose-text" rows="2" placeholder="输入消息，可用 @成员 指定收件人" required></textarea><button type="submit" class="primary">发送</button></div></form>
+
+    <form id="composer" class="bs-composer" hidden>
+      <div class="composer-inner">
+        <div class="bs-composer-row">
+          <textarea id="compose-text" rows="2" placeholder="输入协调消息，可用 @成员 指定收件人（Ctrl+Enter 发送）" aria-label="协调员消息" required></textarea>
+          <button type="submit" class="bs-primary-btn">发送</button>
+        </div>
+      </div>
+    </form>
   </main>
+
   <div id="bs-inspector-backdrop" class="bs-inspector-backdrop hidden"></div>
   <aside id="bs-inspector" class="bs-inspector hidden" aria-labelledby="bs-inspector-title">
-    <header class="bs-ins-head"><h2 id="bs-inspector-title">成员详情</h2><div><button id="bs-worker-refresh">刷新</button> <button id="bs-inspector-close">关闭</button></div></header>
-    <div id="bs-inspector-member" class="bs-ins-member"></div><div id="bs-inspector-error" class="bs-ins-error hidden" role="status"></div>
-    <nav class="bs-ins-tabs" aria-label="成员详情"><button data-inspect-tab="stream">活动</button> <button data-inspect-tab="diff">文件变更</button> <button data-inspect-tab="controls">操作与私聊</button></nav>
-    <div class="bs-ins-body"><section data-inspect-panel="stream"><label>查看 <select id="bs-stream-kind"><option value="steps">执行步骤</option><option value="jsonl">原始日志</option><option value="native">原生会话记录</option></select></label><div id="bs-stream-content"></div></section>
-      <section data-inspect-panel="diff" class="hidden"><div id="bs-diff-content"></div></section>
-      <section data-inspect-panel="controls" class="hidden"><div id="bs-worker-controls" class="bs-ctrl-card"><div class="bs-btn-row"><button id="bs-worker-accept">验收完成</button><button id="bs-worker-retry">重试</button><button id="bs-worker-native">打开会话</button><button id="bs-worker-kill" class="ghost-btn danger">终止</button></div></div>
-        <form id="bs-switch-form" class="bs-ctrl-card"><h3>切换模型</h3><label>引擎<select id="bs-switch-engine"></select></label><label>品系<select id="bs-switch-variant"></select></label><label>权限<select id="bs-switch-cap"><option value="">保持当前权限</option><option value="readonly">只读</option><option value="workspace">工作区读写</option><option value="full">完全放行</option></select></label><label><input type="checkbox" id="bs-reset-session"> 重置会话</label><div id="bs-switch-preview"></div><button type="submit">应用切换</button></form>
-        <section id="bs-takeover" class="bs-ctrl-card hidden"><h3>终端接管</h3><span id="bs-takeover-shell"></span><pre id="bs-takeover-command"></pre><button id="bs-takeover-copy">复制命令</button></section>
-        <div id="bs-direct-history" class="bs-direct-list"></div><form id="bs-direct-form" class="bs-ctrl-card"><label for="bs-direct-text">私聊追问</label><textarea id="bs-direct-text" rows="3" required></textarea><button type="submit">发送私聊</button></form></section>
+    <header class="bs-ins-head">
+      <div>
+        <p class="bs-ins-eyebrow">Worker Inspector</p>
+        <h2 id="bs-inspector-title">成员详情</h2>
+      </div>
+      <div class="bs-btn-row">
+        <button id="bs-worker-refresh" type="button" class="ghost-btn sm">刷新</button>
+        <button id="bs-inspector-close" type="button" class="icon-btn" aria-label="关闭" title="关闭">✕</button>
+      </div>
+    </header>
+    <div id="bs-inspector-member" class="bs-ins-member"></div>
+    <div id="bs-inspector-error" class="bs-ins-error hidden" role="status"></div>
+    <nav class="bs-ins-tabs" aria-label="成员详情">
+      <button type="button" data-inspect-tab="stream">活动</button>
+      <button type="button" data-inspect-tab="diff">文件变更</button>
+      <button type="button" data-inspect-tab="controls">操作与私聊</button>
+    </nav>
+    <div class="bs-ins-body">
+      <section data-inspect-panel="stream">
+        <div class="bs-ins-toolbar">
+          <span class="bs-muted">查看范围</span>
+          <div class="bs-select">
+            <select id="bs-stream-kind" aria-label="查看范围">
+              <option value="steps">执行步骤</option>
+              <option value="jsonl">原始日志</option>
+              <option value="native">原生会话记录</option>
+            </select>
+          </div>
+        </div>
+        <div id="bs-stream-content"></div>
+      </section>
+
+      <section data-inspect-panel="diff" class="hidden">
+        <div id="bs-diff-content"></div>
+      </section>
+
+      <section data-inspect-panel="controls" class="hidden">
+        <div id="bs-worker-controls" class="bs-ctrl-card">
+          <h3>快捷操作</h3>
+          <div class="bs-btn-row">
+            <button id="bs-worker-accept" type="button" class="bs-primary-btn">验收完成</button>
+            <button id="bs-worker-retry" type="button" class="ghost-btn sm">重试</button>
+            <button id="bs-worker-native" type="button" class="ghost-btn sm">打开会话</button>
+            <button id="bs-worker-kill" type="button" class="ghost-btn sm danger">终止</button>
+          </div>
+        </div>
+
+        <form id="bs-switch-form" class="bs-ctrl-card">
+          <h3>切换模型</h3>
+          <div class="bs-field">
+            <label for="bs-switch-engine">引擎</label>
+            <div class="bs-select"><select id="bs-switch-engine"></select></div>
+          </div>
+          <div class="bs-field">
+            <label for="bs-switch-variant">品系</label>
+            <div class="bs-select"><select id="bs-switch-variant"></select></div>
+          </div>
+          <div class="bs-field">
+            <label for="bs-switch-cap">权限</label>
+            <div class="bs-select">
+              <select id="bs-switch-cap">
+                <option value="">保持当前权限</option>
+                <option value="readonly">只读</option>
+                <option value="workspace">工作区读写</option>
+                <option value="full">完全放行</option>
+              </select>
+            </div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="bs-reset-session" role="switch">
+            <span class="switch-track" aria-hidden="true"></span>
+            <span>切换时重置会话</span>
+          </label>
+          <div id="bs-switch-preview"></div>
+          <div class="bs-btn-row"><button type="submit" class="bs-primary-btn">应用切换</button></div>
+        </form>
+
+        <section id="bs-takeover" class="bs-ctrl-card hidden">
+          <div class="ov-ws-head">
+            <h3>终端接管</h3>
+            <span id="bs-takeover-shell" class="bs-tag mono"></span>
+          </div>
+          <pre id="bs-takeover-command" class="bs-code-pre mono"></pre>
+          <div class="bs-btn-row"><button id="bs-takeover-copy" type="button" class="ghost-btn sm">复制命令</button></div>
+        </section>
+
+        <div id="bs-direct-history" class="bs-direct-list"></div>
+        <form id="bs-direct-form" class="bs-ctrl-card">
+          <div class="bs-field">
+            <label for="bs-direct-text">私聊追问</label>
+            <textarea id="bs-direct-text" rows="3" placeholder="向该 Worker 私下追问（不上公共消息板，Ctrl+Enter 发送）" required></textarea>
+          </div>
+          <div class="bs-btn-row"><button type="submit" class="bs-primary-btn">发送私聊</button></div>
+        </form>
+      </section>
     </div>
   </aside>
 </div>
-<dialog id="confirm" class="bs-dialog" aria-labelledby="confirm-title"><form method="dialog"><h2 id="confirm-title"></h2><p id="confirm-message"></p><div class="bs-dialog-foot"><button value="cancel" autofocus>取消</button><button id="confirm-ok" class="primary" value="ok">确定</button></div></form></dialog>
-<dialog id="add-dialog" class="bs-dialog" aria-labelledby="add-title"><form id="add-form"><h2 id="add-title">添加成员</h2>
-  <label>成员名<input name="name" required autocomplete="off"></label><label>任务说明<textarea name="brief" rows="3" required></textarea></label>
-  <label>引擎<select name="engine" required></select></label><label>品系<select name="variant" required></select></label>
-  <p id="add-note" role="status"></p><div class="bs-dialog-foot"><button id="add-cancel" type="button">取消</button><button type="submit" class="primary">添加</button></div>
-</form></dialog>
+
+<dialog id="confirm" class="bs-dialog" aria-labelledby="confirm-title">
+  <form method="dialog">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-message"></p>
+    <div class="bs-dialog-foot">
+      <button type="submit" value="cancel" class="ghost-btn" autofocus>取消</button>
+      <button id="confirm-ok" type="submit" class="bs-primary-btn" value="ok">确定</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="add-dialog" class="bs-dialog" aria-labelledby="add-title">
+  <form id="add-form">
+    <h2 id="add-title">添加成员</h2>
+    <div class="bs-field">
+      <label for="add-name">成员名</label>
+      <input id="add-name" name="name" required autocomplete="off" placeholder="如：codex-fix">
+    </div>
+    <div class="bs-field">
+      <label for="add-department">部门分工（可选）</label>
+      <div class="bs-select">
+        <select id="add-department" name="department">
+          <option value="">自动 / 不指定部门</option>
+          <option value="idea">💡 点子蜂 · 策划与架构部</option>
+          <option value="builder">🔨 力工蜂 · 施工与搬砖部</option>
+          <option value="inspector">⚖️ 督察蜂 · 审查与风控部</option>
+        </select>
+      </div>
+    </div>
+    <div class="bs-field">
+      <label for="add-brief">任务说明</label>
+      <textarea id="add-brief" name="brief" rows="3" required placeholder="说明负责边界与验收标准"></textarea>
+    </div>
+    <div class="bs-form-grid">
+      <div class="bs-field">
+        <label for="add-engine">引擎</label>
+        <div class="bs-select"><select id="add-engine" name="engine" required></select></div>
+      </div>
+      <div class="bs-field">
+        <label for="add-variant">品系</label>
+        <div class="bs-select"><select id="add-variant" name="variant" required></select></div>
+      </div>
+    </div>
+    <p id="add-note" class="bs-muted" role="status"></p>
+    <div class="bs-dialog-foot">
+      <button id="add-cancel" type="button" class="ghost-btn">取消</button>
+      <button type="submit" class="bs-primary-btn">添加</button>
+    </div>
+  </form>
+</dialog>
+
 <div id="toasts" role="status" aria-live="polite"></div>
-</body></html>
+</body>
+</html>

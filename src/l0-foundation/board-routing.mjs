@@ -37,6 +37,7 @@ export const PROCESS_STATUSES = Object.freeze(['working', 'waiting', 'error', 'k
 export const TASK_STATES = Object.freeze(['queued', 'active', 'review', 'done', 'blocked', 'failed', 'cancelled']);
 export const WORKER_POST_TASK_STATES = Object.freeze(['active', 'review', 'blocked', 'failed']);
 export const TERMINAL_TURN_STATES = Object.freeze(['review', 'done', 'blocked', 'failed', 'cancelled']);
+export const DEPARTMENTS = Object.freeze(['idea', 'builder', 'inspector', 'listener']);
 
 const TASK_STATE_SET = new Set(TASK_STATES);
 const DONE_TAG_RE = /^\[(done)\]/i;
@@ -174,8 +175,10 @@ function roster(members) { return Array.isArray(members) ? members : Object.valu
 export function resolveRecipients(text, members, channels = {}, sender) {
   const mentions = extractMentions(text);
   const active = roster(members).filter(member => member.status !== 'killed');
+  const isBroadcastEligible = member => !member.role || member.role === 'worker' || member.role === 'coordinator';
   const targets = mentions.channels.filter(name => Object.hasOwn(channels, name) && !channels[name].archived);
-  const recipients = active.filter(member => mentions.names.some(name => name === 'all' || name === member.name
+  const recipients = active.filter(member => mentions.names.some(name => (name === 'all' && isBroadcastEligible(member))
+    || name === member.name
     || (member.name.startsWith(`${name}-`) && /^\d+$/.test(member.name.slice(name.length + 1)))))
     .map(member => member.name);
   for (const name of targets) {

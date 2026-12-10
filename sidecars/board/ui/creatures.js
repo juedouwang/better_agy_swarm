@@ -1,239 +1,509 @@
-/* SPDX-License-Identifier: MIT — Original Better Swarm 22x18 Pixel-Art Canvas Engine. */
+/* SPDX-License-Identifier: MIT — Original Better Swarm 22x18 3D Normal-Shaded Pixel-Art Engine. */
 (() => {
   'use strict';
 
   const W = 22, H = 18, MAX_CACHE = 320, STYLE_ID = 'bswarm-creatures-css';
   const SIZES = new Set(['xs', 'sm', 'md', 'lg']);
   const STATES = new Set(['working', 'landed', 'waiting', 'parked', 'waiting_on', 'error', 'killed']);
+  const N4 = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 
-  // Built-in species ramps matching backend registry visuals
+  // Top-left directional light vector for 3D ellipsoid normal shading
+  const LIGHT = (() => {
+    const lx = -0.42, ly = -0.62, lz = 0.66;
+    const len = Math.hypot(lx, ly, lz) || 1;
+    return [lx / len, ly / len, lz / len];
+  })();
+
+  // Built-in species metadata matching backend registry visuals
   const SPECIES = {
-    queen:       { creature: 'bee',   color: '#f5bd38', highlight: '#fff2a6', accent: '#f43f5e' },
-    antigravity: { creature: 'bee',   color: '#a78bfa', highlight: '#ddd0ff', accent: '#7c5ce6' },
-    codex:       { creature: 'bee',   color: '#f4f1e8', highlight: '#ffffff', accent: '#8ca9d3' },
-    claude:      { creature: 'bee',   color: '#d58363', highlight: '#ffd1a6', accent: '#ef8f66' },
-    opencode:    { creature: 'bee',   color: '#2b303c', highlight: '#c9d4e8', accent: '#7283a6' },
-    pi:          { creature: 'bee',   color: '#b2cf86', highlight: '#e6f7c8', accent: '#7fb347' },
-    dsh:         { creature: 'whale', color: '#4b9cdd', highlight: '#b2e6ff', accent: '#7acbd1' },
+    queen:       { creature: 'bee',   color: '#f5bd38', highlight: '#fff9d6', accent: '#f43f5e' },
+    antigravity: { creature: 'bee',   color: '#a78bfa', highlight: '#efeaff', accent: '#7c5ce6' },
+    codex:       { creature: 'bee',   color: '#ede8da', highlight: '#ffffff', accent: '#525d76' },
+    claude:      { creature: 'bee',   color: '#d58363', highlight: '#ffe6cc', accent: '#9d533c' },
+    opencode:    { creature: 'bee',   color: '#262934', highlight: '#c5d4ef', accent: '#4c546c' },
+    pi:          { creature: 'bee',   color: '#b2cf86', highlight: '#f2fde0', accent: '#7e9b59' },
+    dsh:         { creature: 'whale', color: '#4b9cdd', highlight: '#ecfbff', accent: '#7acbd1' },
   };
 
-  // 22-column x 10-row bee body (y=6 resting, y=5 lifted)
-  const BEE_BODY = [
-    '......OOOOOOOOOOO.....',
-    '....OOHHHTTBBaASHBO...',
-    '...OHBBBTTTBBaATBBHO..',
-    '...OBBBBTTTBBBATBIEBO.',
-    '..OOBBBBTTTBBBATBEEBO.',
-    '.OOOBBBBTTTBBBATBCeBO.',
-    '...ODBBBTTTBBBATBBBBO.',
-    '...ODDDDTTTBBBvvBBDBO.',
-    '....OODDTTDDDDvVDDDO..',
-    '.....OOOOOOOOOOOOOO...',
-  ];
-  const BEE_WINGS = [
-    [[2, 5, 'mmm..mmm'], [3, 4, 'mwwmmWwWm'], [4, 4, 'mwWWmmwWWm'], [5, 5, 'mWWmmWWm']],
-    [[3, 2, 'mmmm..mmmm'], [4, 1, 'mwwWWmmWwWWm'], [5, 2, 'mmWWWWWWmm']],
-  ];
-  const BEE_ANT = [
-    [[3, 13, 'm...m'], [4, 14, 'm.m'], [5, 14, 'm.m']],
-    [[2, 13, 'm...m'], [3, 14, 'm.m'], [4, 14, 'm.m']],
-  ];
-  const CROWN = [
-    '.g...g.',
-    'gkgkgkg',
-    'gkKkkKg',
-    'gKARKKg',
-    'ggggggg',
-  ];
+  // Original clean-room MIT 3D multi-stop hybrid ramps (bee_style_comparison.html + companion species)
+  const HYBRID_RAMPS = {
+    opencode: {
+      spec: '#dce7ff', hi: '#6d7c9f', mid: '#485370', sh: '#2b3246',
+      ol: '#cdd9f2', skh: '#536080', sk: '#23293b', skd: '#131722',
+      darkBody: true,
+    },
+    codex: {
+      spec: '#ffffff', hi: '#fcfaf4', mid: '#ede8da', sh: '#c9c2b0',
+      ol: '#2a3040', skh: '#525d76', sk: '#303748', skd: '#1b202c',
+    },
+    claude: {
+      spec: '#fff0dd', hi: '#f7b994', mid: '#e28f6e', sh: '#ad5b42',
+      ol: '#3b1d19', skh: '#5b393e', sk: '#351f26', skd: '#1e1117',
+    },
+    pi: {
+      spec: '#f2fde0', hi: '#d3eab0', mid: '#b2cf86', sh: '#7e9b59',
+      ol: '#263420', skh: '#3c4a38', sk: '#232d22', skd: '#131a13',
+    },
+    antigravity: {
+      spec: '#efeaff', hi: '#c9b7ff', mid: '#a78bfa', sh: '#6f55c9',
+      ol: '#241c44', skh: '#4e3f80', sk: '#2e2452', skd: '#191331',
+    },
+    queen: {
+      spec: '#fffbe0', hi: '#ffe478', mid: '#f5bd38', sh: '#bf7f14',
+      ol: '#3d2306', skh: '#633d14', sk: '#3c230a', skd: '#211205',
+    },
+  };
 
-  // 22-column mirrored facing-left Blue Whale for DSH (y=4 resting, y=3 lifted)
-  const WHALE_BODY = [
-    '.....OOOOOOOO.........',
-    '...OOHHSSHHHHHOO......',
-    '..OHHBBBBBBBaABBOO....',
-    '..OBBBBBBBBBAABBBO....',
-    '.OOBBBBBBBBBBBBBBO....',
-    '.OOBBIEBBBBBBBBBBBO...',
-    '.OOBBEEBBBBBaAABBBO...',
-    '..OOUUUUUUBBAABBBDO...',
-    '...OOUUPUUUAvDBBDO....',
-    '....OOUUUUUUUDDOO.....',
-    '.....OOOOOOOOOO.......',
-  ];
-  const WHALE_TAIL = [
-    [[5, 19, 'OO'], [6, 18, 'OBO'], [7, 18, 'OBHO'], [8, 17, 'OBBO'], [9, 17, 'BBBO'], [10, 18, 'OBBO'], [11, 18, 'OBO'], [12, 19, 'OO']],
-    [[4, 19, 'OO'], [5, 18, 'OBO'], [6, 18, 'OBHO'], [7, 17, 'OBBO'], [8, 17, 'BBBO'], [9, 18, 'OBBO'], [10, 18, 'OBO'], [11, 19, 'OO']],
-  ];
-  const WHALE_SPOUT = [
-    [[1, 5, 'pp..pp'], [2, 4, 'P..PP..P'], [3, 7, 'PP']],
-    [[0, 4, 'P......P'], [1, 3, 'p.PP..PP.p'], [2, 7, 'PP']],
-  ];
+  const WHALE_RAMP = {
+    spec: '#f2fcff', hi: '#8cd6ff', mid: '#56a8e8', sh: '#2b6cb0',
+    ol: '#183052',
+    bHi: '#eefaff', bMid: '#c6ecff', bSh: '#8bc4e8',
+    eye: '#0c162b',
+    fin: '#7acbd1',
+    spoutBase: '#7ed0ff',
+    spoutMid: '#b2e6ff',
+    spoutTip: '#ffffff',
+  };
+
   const SLEEP_Z = ['ZZZ', '..Z', '.Z.', 'ZZZ'];
   const ERR_DOT = ['.qq.', 'qXSq', 'qXXq', '.qq.'];
   const WAIT_DOT = ['.nn.', 'nYSn', 'nYYn', '.nn.'];
 
   const hex = (v, fb) => (typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v.trim()) ? v.trim().toLowerCase() : fb);
-  const parse = h => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+  const parseHex = h => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
   const mix = (a, b, t) => [
     Math.round(a[0] + (b[0] - a[0]) * t),
     Math.round(a[1] + (b[1] - a[1]) * t),
     Math.round(a[2] + (b[2] - a[2]) * t),
   ];
   const rgb = (c, a) => (a === undefined ? `rgb(${c[0]},${c[1]},${c[2]})` : `rgba(${c[0]},${c[1]},${c[2]},${a})`);
-  const rgbaArr = (c, a = 255) => [c[0], c[1], c[2], a];
   const lum = c => (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255;
-
-  function parseRgbaCss(str) {
-    if (!str) return null;
-    if (str[0] === '#') {
-      const c = parse(hex(str, '#000000'));
-      return [c[0], c[1], c[2], 255];
-    }
-    const m = str.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
-    if (!m) return null;
-    const a = m[4] === undefined ? 255 : Math.max(0, Math.min(255, Math.round(Number(m[4]) * 255)));
-    return [Number(m[1]) | 0, Number(m[2]) | 0, Number(m[3]) | 0, a];
-  }
-
-  function resolveSpecies(engineId, colorHex, queen = false) {
-    const id = String(engineId || '').toLowerCase();
-    if (queen || id === 'coordinator' || id === 'queen') {
-      return { ...SPECIES.queen };
-    }
-    const preset = Object.hasOwn(SPECIES, id) ? SPECIES[id] : null;
-    const customColor = hex(colorHex, '');
-    if (preset) {
-      if (customColor && customColor !== preset.color) {
-        const c = parse(customColor);
-        const hi = rgbToHex(mix(c, [255, 255, 255], lum(c) < 0.3 ? 0.66 : 0.52));
-        return { creature: preset.creature, color: customColor, highlight: hi, accent: preset.accent };
-      }
-      return { ...preset };
-    }
-    const baseHex = customColor || '#7aa2f7';
-    const base = parse(baseHex);
-    const isDark = lum(base) < 0.30;
-    return {
-      creature: 'bee',
-      color: baseHex,
-      highlight: rgbToHex(mix(base, [255, 255, 255], isDark ? 0.70 : 0.56)),
-      accent: rgbToHex(mix(base, isDark ? [140, 200, 255] : [64, 96, 176], 0.42)),
-    };
-  }
 
   function rgbToHex(c) {
     return '#' + c.slice(0, 3).map(v => Math.max(0, Math.min(255, v | 0)).toString(16).padStart(2, '0')).join('');
   }
 
-  function buildPalette(colorHex, hiHex, accHex, mode) {
-    if (mode === 'kill') {
-      const s = a => `rgba(128,136,154,${a})`;
-      return {
-        O: s(0.86), m: s(0.74), g: s(0.78), E: s(0.82), I: s(0.32), e: s(0.32),
-        T: s(0.28), B: s(0.13), H: s(0.18), S: s(0.24), D: s(0.15), C: s(0.12),
-        W: s(0.18), w: s(0.26), A: s(0.22), a: s(0.26), v: s(0.18), V: s(0.18),
-        U: s(0.15), P: s(0.34), p: s(0.24), K: s(0.22), k: s(0.30), R: s(0.28),
-        Z: s(0.65), G: 'rgba(18,22,34,0.12)',
-      };
+  function toRgba(col, alphaOverride) {
+    if (!col) return null;
+    if (Array.isArray(col)) {
+      return [col[0] | 0, col[1] | 0, col[2] | 0, alphaOverride ?? (col[3] ?? 255)];
     }
-
-    const base = parse(colorHex), hi = parse(hiHex), acc = parse(accHex);
-    const L = lum(base), isDark = L < 0.28, isVeryLight = L > 0.85;
-    const white = [255, 255, 255], ink = [24, 26, 40];
-
-    let outline = isDark
-      ? (lum(hi) > 0.62 ? mix(hi, [215, 224, 240], 0.55) : mix(base, [224, 232, 244], 0.82))
-      : mix(base, ink, isVeryLight ? 0.78 : 0.84);
-    if (mode === 'err') {
-      outline = mix(outline, isDark ? [248, 82, 88] : [220, 38, 38], isDark ? 0.76 : 0.72);
-    } else if (mode === 'wait') {
-      outline = mix(outline, isDark ? [245, 180, 62] : [184, 114, 14], 0.42);
+    const s = String(col).trim();
+    if (s[0] === '#') {
+      const c = parseHex(hex(s, '#000000'));
+      return [c[0], c[1], c[2], alphaOverride ?? 255];
     }
+    const m = s.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+    if (!m) return null;
+    const a = alphaOverride ?? (m[4] === undefined ? 255 : Math.max(0, Math.min(255, Math.round(Number(m[4]) * 255))));
+    return [Number(m[1]) | 0, Number(m[2]) | 0, Number(m[3]) | 0, a];
+  }
 
-    const wingEdge = isDark ? mix(hi, [82, 96, 126], 0.40) : outline;
-    const wingBody = isDark ? mix(hi, [154, 168, 198], 0.26) : hi;
-    const bodyHi = isDark ? mix(base, hi, 0.40) : isVeryLight ? white : mix(base, hi, 0.72);
-    const shade = isDark ? mix(base, [8, 10, 16], 0.52) : mix(base, [36, 30, 62], isVeryLight ? 0.17 : 0.34);
-    const stripe = isDark ? mix(base, [10, 11, 18], 0.66) : mix(base, [24, 22, 38], isVeryLight ? 0.82 : 0.74);
-    const eye = isDark ? [12, 14, 22] : [20, 22, 34];
-    const accShade = mix(acc, [30, 26, 48], 0.32);
+  function blendPixel(buf, x, y, rgba) {
+    if (!rgba) return;
+    const px = x | 0, py = y | 0;
+    if (px < 0 || px >= W || py < 0 || py >= H) return;
+    const sa = rgba[3];
+    if (sa <= 0) return;
+    const idx = (py * W + px) * 4;
+    const da = buf[idx + 3];
+    if (sa >= 255 || da === 0) {
+      buf[idx] = rgba[0];
+      buf[idx + 1] = rgba[1];
+      buf[idx + 2] = rgba[2];
+      buf[idx + 3] = sa;
+      return;
+    }
+    const a = sa / 255;
+    const inv = 1 - a;
+    const outA = sa + da * inv;
+    if (outA <= 0) return;
+    buf[idx] = Math.round((rgba[0] * sa + buf[idx] * da * inv) / outA);
+    buf[idx + 1] = Math.round((rgba[1] * sa + buf[idx + 1] * da * inv) / outA);
+    buf[idx + 2] = Math.round((rgba[2] * sa + buf[idx + 2] * da * inv) / outA);
+    buf[idx + 3] = Math.round(outA);
+  }
 
+  function stampMask(buf, x0, y0, rows, table) {
+    for (let dy = 0; dy < rows.length; dy++) {
+      const line = rows[dy];
+      for (let dx = 0; dx < line.length; dx++) {
+        const ch = line[dx];
+        if (ch === '.' || !table[ch]) continue;
+        blendPixel(buf, x0 + dx, y0 + dy, table[ch]);
+      }
+    }
+  }
+
+  function resolveSpecies(engineId, colorHex, queen = false) {
+    const id = String(engineId || '').toLowerCase();
+    if (queen || id === 'coordinator' || id === 'queen') {
+      return { ...SPECIES.queen, id: 'queen' };
+    }
+    const preset = Object.hasOwn(SPECIES, id) ? SPECIES[id] : null;
+    const customColor = hex(colorHex, '');
+    if (preset) {
+      if (customColor && customColor !== preset.color) {
+        const c = parseHex(customColor);
+        const hi = rgbToHex(mix(c, [255, 255, 255], lum(c) < 0.3 ? 0.72 : 0.56));
+        return { id, creature: preset.creature, color: customColor, highlight: hi, accent: preset.accent };
+      }
+      return { id, ...preset };
+    }
+    const baseHex = customColor || '#7aa2f7';
+    const base = parseHex(baseHex);
+    const isDark = lum(base) < 0.30;
     return {
-      O: rgb(outline), m: rgb(wingEdge), B: rgb(base), H: rgb(bodyHi), S: '#ffffff',
-      D: rgb(shade), T: rgb(stripe), W: rgb(wingBody), w: rgb(mix(wingBody, white, 0.56)),
-      A: rgb(acc), a: rgb(mix(acc, white, 0.44)), v: rgb(accShade), V: rgb(mix(accShade, ink, 0.18)),
-      E: rgb(eye), I: rgb(isVeryLight ? [184, 204, 236] : white), e: rgb(isDark ? [146, 168, 206] : eye),
-      C: rgb(isDark ? mix(base, acc, 0.44) : mix(base, [255, 114, 140], 0.38)),
-      U: rgb(mix(hi, white, 0.46)), P: rgb(mix(base, hi, 0.36)), p: rgb(mix(base, hi, 0.72)),
-      K: '#f5bd38', k: '#fff1a8', g: '#8b5110', R: '#f43f5e',
-      X: '#ef4444', q: '#7f1d1d',
-      Y: '#f59e0b', n: '#78350f',
-      Z: isDark ? '#cbd5e1' : '#64748b',
-      G: 'rgba(18,22,34,0.20)',
+      id: id || 'custom',
+      creature: 'bee',
+      color: baseHex,
+      highlight: rgbToHex(mix(base, [255, 255, 255], isDark ? 0.72 : 0.58)),
+      accent: rgbToHex(mix(base, isDark ? [140, 200, 255] : [48, 56, 86], 0.48)),
     };
   }
 
-  function stamp(grid, x0, y0, rows) {
-    for (let dy = 0; dy < rows.length; dy++) {
-      const y = y0 + dy;
-      if (y < 0 || y >= H) continue;
-      const line = rows[dy];
-      for (let dx = 0; dx < line.length; dx++) {
-        const ch = line[dx], x = x0 + dx;
-        if (ch !== '.' && x >= 0 && x < W) grid[y][x] = ch;
-      }
-    }
-  }
-
-  function stampRows(grid, entries) {
-    for (let i = 0; i < entries.length; i++) stamp(grid, entries[i][1], entries[i][0], [entries[i][2]]);
-  }
-
-  function composeGrid(creature, frame, queen, mode) {
-    const grid = Array.from({ length: H }, () => Array(W).fill('.'));
-    const lift = frame === 1 ? 1 : 0;
-
-    if (creature === 'whale') {
-      stamp(grid, 0, 4 - lift, WHALE_BODY);
-      stampRows(grid, WHALE_TAIL[lift]);
-      stampRows(grid, WHALE_SPOUT[lift]);
-      stamp(grid, lift ? 4 : 5, 16, [lift ? 'GGG.GGGGGG.GGG' : 'GGGGGGGGGGGG']);
-      if (mode === 'parked' || mode === 'kill') {
-        const ey = 4 - lift + 5;
-        grid[ey][5] = grid[ey][6] = 'B';
-        grid[ey + 1][5] = grid[ey + 1][6] = 'O';
-      }
+  function buildBeeRamp(speciesId, colorHex, hiHex, accHex, queen, mode) {
+    const presetKey = queen ? 'queen' : (Object.hasOwn(HYBRID_RAMPS, speciesId) ? speciesId : '');
+    const presetColor = presetKey ? SPECIES[presetKey]?.color : '';
+    let baseRamp;
+    if (presetKey && (!colorHex || colorHex === presetColor)) {
+      baseRamp = HYBRID_RAMPS[presetKey];
     } else {
-      stamp(grid, 0, 6 - lift, BEE_BODY);
-      stampRows(grid, BEE_WINGS[lift]);
-      if (queen) stamp(grid, 12, 1 - lift, CROWN);
-      else stampRows(grid, BEE_ANT[lift]);
-      stamp(grid, lift ? 5 : 4, 16, [lift ? 'GGGGGGGGGGGG' : 'GGGGGGGGGGGGGG']);
-      if (mode === 'parked' || mode === 'kill') {
-        const ey = 6 - lift + 3;
-        grid[ey][17] = grid[ey][18] = 'B';
-        grid[ey + 1][17] = grid[ey + 1][18] = 'O';
-        grid[ey + 2][18] = 'B';
+      const base = parseHex(hex(colorHex, '#7aa2f7'));
+      const hi = parseHex(hex(hiHex, '#d6e4ff'));
+      const acc = parseHex(hex(accHex, '#475569'));
+      const isDark = lum(base) < 0.28;
+      const isVeryLight = lum(base) > 0.85;
+      const ink = [24, 26, 40];
+      baseRamp = {
+        darkBody: isDark,
+        spec: rgbToHex(mix(hi, [255, 255, 255], isDark ? 0.56 : 0.74)),
+        hi: rgbToHex(isDark ? mix(base, hi, 0.36) : isVeryLight ? mix(base, [255, 255, 255], 0.82) : mix(base, hi, 0.55)),
+        mid: rgbToHex(base),
+        sh: rgbToHex(isDark ? mix(base, [8, 10, 16], 0.45) : mix(base, [34, 28, 56], isVeryLight ? 0.18 : 0.34)),
+        ol: rgbToHex(isDark ? mix(hi, [224, 232, 244], 0.68) : mix(base, ink, isVeryLight ? 0.78 : 0.84)),
+        skh: rgbToHex(mix(acc, [92, 104, 134], isDark ? 0.25 : 0.42)),
+        sk: rgbToHex(mix(acc, [18, 20, 32], isDark ? 0.62 : 0.66)),
+        skd: rgbToHex(mix(acc, [8, 10, 18], 0.82)),
+      };
+    }
+
+    let ol = parseHex(baseRamp.ol);
+    if (mode === 'err') ol = mix(ol, [239, 68, 68], 0.78);
+    else if (mode === 'wait') ol = mix(ol, [245, 158, 11], 0.54);
+
+    return {
+      darkBody: Boolean(baseRamp.darkBody),
+      spec: toRgba(baseRamp.spec),
+      hi: toRgba(baseRamp.hi),
+      mid: toRgba(baseRamp.mid),
+      sh: toRgba(baseRamp.sh),
+      ol: [ol[0], ol[1], ol[2], 255],
+      skh: toRgba(baseRamp.skh),
+      sk: toRgba(baseRamp.sk),
+      skd: toRgba(baseRamp.skd),
+    };
+  }
+
+  function ellipsoidIntensity(x, y, cx, cy, rx, ry) {
+    const nx = (x + 0.5 - cx) / rx;
+    const ny = (y + 0.5 - cy) / ry;
+    const rr = Math.min(1, nx * nx + ny * ny);
+    const nz = Math.sqrt(Math.max(0, 1 - rr));
+    return { I: nx * LIGHT[0] + ny * LIGHT[1] + nz * LIGHT[2], nx, ny, nz, rr };
+  }
+
+  // Original 22x18 3D normal-shaded facing-left Honeybee
+  function renderBeePixels(buf, ramp, queen, mode, frame) {
+    const asleep = mode === 'parked' || mode === 'kill';
+    const dy = (!asleep && frame === 1) ? -1 : 0;
+
+    // Ground shadow beneath body
+    const shY = 16;
+    const shStart = dy === -1 ? 6 : 5;
+    const shEnd = dy === -1 ? 16 : 17;
+    const shCol = [18, 22, 34, 50];
+    for (let x = shStart; x <= shEnd; x++) blendPixel(buf, x, shY, shCol);
+
+    // Three volumetric segments facing left: Head -> Thorax -> Rounded Striped Abdomen
+    const hx = 6.1, hy = 10.1 + dy, hrx = 3.05, hry = 3.05;
+    const tx = 10.3, ty = 10.3 + dy, trx = 2.85, try_ = 3.15;
+    const ax = 15.1, ay = 10.6 + dy, arx = 4.25, ary = 3.65;
+
+    const inHead = (x, y) => {
+      const nx = (x + 0.5 - hx) / hrx, ny = (y + 0.5 - hy) / hry;
+      return nx * nx + ny * ny <= 1;
+    };
+    const inThorax = (x, y) => {
+      const nx = (x + 0.5 - tx) / trx, ny = (y + 0.5 - ty) / try_;
+      return nx * nx + ny * ny <= 1;
+    };
+    const inAbdomen = (x, y) => {
+      const nx = (x + 0.5 - ax) / arx, ny = (y + 0.5 - ay) / ary;
+      return nx * nx + ny * ny <= 1;
+    };
+    const inside = (x, y) => inHead(x, y) || inThorax(x, y) || inAbdomen(x, y);
+
+    // 1. Fill 3D normal-shaded body + curved chitin stripes
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        if (!inside(x, y)) continue;
+        if (inHead(x, y)) {
+          const { I } = ellipsoidIntensity(x, y, hx, hy, hrx, hry);
+          blendPixel(buf, x, y, I > 0.90 ? ramp.spec : I > 0.62 ? ramp.hi : I > 0.16 ? ramp.mid : ramp.sh);
+        } else if (inThorax(x, y)) {
+          const { I } = ellipsoidIntensity(x, y, tx, ty, trx, try_);
+          if (I > 0.72) blendPixel(buf, x, y, ramp.hi);
+          else blendPixel(buf, x, y, I > 0.54 ? ramp.skh : I > 0.12 ? ramp.sk : ramp.skd);
+        } else {
+          const { I, ny } = ellipsoidIntensity(x, y, ax, ay, arx, ary);
+          // Wrap-around 3D stripe coordinate curving along vertical normal
+          const u = (x + 0.5 - 11.4) - 0.88 * ny * ny;
+          const isStripe = Math.floor(u / 1.9) % 2 === 0;
+          if (isStripe) {
+            blendPixel(buf, x, y, I > 0.58 ? ramp.skh : I > 0.14 ? ramp.sk : ramp.skd);
+          } else {
+            blendPixel(buf, x, y, I > 0.90 ? ramp.spec : I > 0.62 ? ramp.hi : I > 0.16 ? ramp.mid : ramp.sh);
+          }
+        }
       }
     }
 
-    if (mode === 'parked') stamp(grid, 18, 1, SLEEP_Z);
-    else if (mode === 'err') stamp(grid, 18, 13, ERR_DOT);
-    else if (mode === 'wait') stamp(grid, 18, 13, WAIT_DOT);
+    // 2. Crisp 4-neighbor 1px outline + tiny stinger tip on tail
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        if (inside(x, y)) continue;
+        if (N4.some(([dx, dy2]) => inside(x + dx, y + dy2))) {
+          blendPixel(buf, x, y, ramp.ol);
+        }
+      }
+    }
+    blendPixel(buf, 20, 10 + dy, ramp.ol);
 
-    return grid;
+    // 3. Cute face (left side): glossy 2x2 eye + rosy cheek
+    if (asleep) {
+      const lash = ramp.darkBody ? [184, 196, 220, 255] : ramp.ol;
+      blendPixel(buf, 4, 10 + dy, lash);
+      blendPixel(buf, 5, 10 + dy, lash);
+    } else {
+      const eyeInk = ramp.darkBody ? [12, 14, 22, 255] : [18, 20, 32, 255];
+      const eyeRim = ramp.darkBody ? [146, 168, 206, 255] : eyeInk;
+      blendPixel(buf, 4, 9 + dy, [255, 255, 255, 255]);
+      blendPixel(buf, 5, 9 + dy, eyeRim);
+      blendPixel(buf, 4, 10 + dy, eyeInk);
+      blendPixel(buf, 5, 10 + dy, eyeRim);
+    }
+    blendPixel(buf, 6, 11 + dy, [255, 146, 170, 142]);
+
+    // 4. Double translucent wings above thorax (frame 0 spread / frame 1 flapped)
+    const wingEdge = ramp.darkBody ? [168, 188, 224, 205] : [ramp.ol[0], ramp.ol[1], ramp.ol[2], 185];
+    const wingFill = [222, 238, 255, 152];
+    const wingGlint = [255, 255, 255, 225];
+    const wings = (!asleep && frame === 1)
+      ? [
+          [13, 3, wingEdge], [14, 3, wingGlint], [15, 3, wingEdge],
+          [12, 4, wingEdge], [13, 4, wingGlint], [14, 4, wingFill], [15, 4, wingEdge],
+          [12, 5, wingFill], [13, 5, wingFill], [14, 5, wingEdge],
+          [9, 4, wingEdge], [10, 4, wingGlint], [11, 4, wingGlint],
+          [8, 5, wingEdge], [9, 5, wingGlint], [10, 5, wingFill], [11, 5, wingFill], [12, 5, wingEdge],
+          [8, 6, wingEdge], [9, 6, wingFill], [10, 6, wingFill], [11, 6, wingEdge],
+        ]
+      : [
+          [14, 2, wingEdge], [15, 2, wingGlint], [16, 2, wingEdge],
+          [13, 3, wingEdge], [14, 3, wingGlint], [15, 3, wingFill], [16, 3, wingEdge],
+          [13, 4, wingFill], [14, 4, wingFill], [15, 4, wingEdge],
+          [10, 3, wingEdge], [11, 3, wingGlint], [12, 3, wingGlint],
+          [9, 4, wingEdge], [10, 4, wingGlint], [11, 4, wingFill], [12, 4, wingFill], [13, 4, wingEdge],
+          [9, 5, wingEdge], [10, 5, wingFill], [11, 5, wingFill], [12, 5, wingEdge],
+          [10, 6, wingEdge], [11, 6, wingEdge],
+        ];
+    for (let i = 0; i < wings.length; i++) blendPixel(buf, wings[i][0], wings[i][1], wings[i][2]);
+
+    // 5. Golden 3-prong Queen crown OR twin worker antennae
+    if (queen) {
+      stampMask(buf, 3, 2 + dy, [
+        '.k...k.',
+        'gKgKgKg',
+        'gKARKKg',
+        'ggggggg',
+      ], {
+        k: [255, 246, 178, 255],
+        K: [245, 189, 56, 255],
+        g: [139, 81, 16, 255],
+        R: [244, 63, 94, 255],
+        A: [255, 182, 198, 255],
+      });
+    } else {
+      const antCol = ramp.darkBody ? ramp.spec : ramp.ol;
+      blendPixel(buf, 4, 5 + dy, antCol);
+      blendPixel(buf, 5, 6 + dy, antCol);
+      blendPixel(buf, 6, 5 + dy, antCol);
+      blendPixel(buf, 7, 6 + dy, antCol);
+    }
   }
 
-  function extractRuns(grid, pal) {
+  // Original 22x18 3D-shaded facing-left Blue Whale for DSH (MIT drawWhaleV4)
+  function renderWhalePixels(buf, mode, frame) {
+    const asleep = mode === 'parked' || mode === 'kill';
+    const err = mode === 'err';
+    const wait = mode === 'wait';
+    const dy = (!asleep && frame === 1) ? -1 : 0;
+
+    // Ground shadow
+    const shCol = [18, 22, 34, 48];
+    for (let x = 4; x <= 16; x++) blendPixel(buf, x, 16, shCol);
+
+    let ol = parseHex(WHALE_RAMP.ol);
+    if (err) ol = [239, 68, 68];
+    else if (wait) ol = mix(ol, [245, 158, 11], 0.65);
+
+    const R = {
+      spec: toRgba(WHALE_RAMP.spec),
+      hi: toRgba(WHALE_RAMP.hi),
+      mid: toRgba(WHALE_RAMP.mid),
+      sh: toRgba(WHALE_RAMP.sh),
+      ol: [ol[0], ol[1], ol[2], 255],
+      bHi: toRgba(WHALE_RAMP.bHi),
+      bMid: toRgba(WHALE_RAMP.bMid),
+      bSh: toRgba(WHALE_RAMP.bSh),
+      eye: toRgba(WHALE_RAMP.eye),
+      fin: toRgba(WHALE_RAMP.fin),
+      spoutBase: toRgba(WHALE_RAMP.spoutBase),
+      spoutMid: toRgba(WHALE_RAMP.spoutMid),
+      spoutTip: toRgba(WHALE_RAMP.spoutTip),
+    };
+
+    const cx = 8.6, cy = 11.1 + dy, rx = 6.3, ry = 4.5;
+    const inBody = (x, y) => {
+      const nx = (x + 0.5 - cx) / rx, ny = (y + 0.5 - cy) / ry;
+      if (nx * nx + ny * ny <= 1) return true;
+      if (x >= 14 && x <= 16 && y >= 10 + dy && y <= 13 + dy) return true;
+      if (x === 17 && y >= 10 + dy && y <= 12 + dy) return true;
+      return false;
+    };
+    const flukePts = (!asleep && frame === 1)
+      ? [[18, 8 + dy], [19, 7 + dy], [20, 7 + dy], [18, 9 + dy], [19, 8 + dy], [20, 8 + dy], [18, 10 + dy], [19, 9 + dy],
+         [18, 11 + dy], [19, 12 + dy], [20, 12 + dy], [18, 12 + dy], [19, 13 + dy]]
+      : [[18, 9 + dy], [19, 8 + dy], [20, 8 + dy], [18, 10 + dy], [19, 9 + dy], [20, 9 + dy], [18, 11 + dy],
+         [18, 12 + dy], [19, 12 + dy], [20, 13 + dy], [19, 13 + dy]];
+    const flukeSet = new Set(flukePts.map(p => `${p[0]},${p[1]}`));
+    const inside = (x, y) => inBody(x, y) || flukeSet.has(`${x},${y}`);
+
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        if (!inside(x, y)) continue;
+        if (flukeSet.has(`${x},${y}`)) {
+          blendPixel(buf, x, y, y <= 9 + dy ? R.hi : y <= 11 + dy ? R.mid : R.sh);
+          continue;
+        }
+        const { I } = ellipsoidIntensity(x, y, cx, cy, rx, ry);
+        const belly = (y >= 13 + dy && x >= 3 && x <= 12) || (y === 12 + dy && x >= 3 && x <= 7);
+        if (belly) {
+          blendPixel(buf, x, y, y === 12 + dy ? R.bHi : (x % 3 === 1 && y === 14 + dy) ? R.bSh : R.bMid);
+        } else {
+          blendPixel(buf, x, y, I > 0.94 ? R.spec : I > 0.72 ? R.hi : I > 0.24 ? R.mid : R.sh);
+        }
+      }
+    }
+
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        if (inside(x, y)) continue;
+        if (N4.some(([dx, dy2]) => inside(x + dx, y + dy2))) blendPixel(buf, x, y, R.ol);
+      }
+    }
+
+    // Side pectoral fin (cyan accent)
+    blendPixel(buf, 10, 13 + dy, R.fin);
+    blendPixel(buf, 11, 13 + dy, R.fin);
+    blendPixel(buf, 11, 14 + dy, R.sh);
+    blendPixel(buf, 12, 14 + dy, R.ol);
+
+    // Cute face (left side)
+    if (asleep) {
+      blendPixel(buf, 4, 10 + dy, R.ol);
+      blendPixel(buf, 5, 10 + dy, R.ol);
+    } else {
+      blendPixel(buf, 4, 9 + dy, R.eye);
+      blendPixel(buf, 5, 9 + dy, [255, 255, 255, 255]);
+      blendPixel(buf, 4, 10 + dy, R.eye);
+      blendPixel(buf, 5, 10 + dy, R.eye);
+    }
+    blendPixel(buf, 3, 11 + dy, [255, 146, 170, 122]);
+
+    // Iconic water spout on top
+    if (!asleep) {
+      const sp = frame === 0
+        ? [[7, 5 + dy, R.spoutBase], [7, 4 + dy, R.spoutMid], [6, 3 + dy, R.spoutMid], [8, 3 + dy, R.spoutMid], [5, 2 + dy, R.spoutTip], [9, 2 + dy, R.spoutTip]]
+        : [[7, 5 + dy, R.spoutBase], [7, 4 + dy, R.spoutMid], [7, 3 + dy, R.spoutMid], [5, 2 + dy, R.spoutMid], [9, 2 + dy, R.spoutMid], [4, 1 + dy, R.spoutTip], [10, 1 + dy, R.spoutTip]];
+      for (let i = 0; i < sp.length; i++) blendPixel(buf, sp[i][0], sp[i][1], sp[i][2]);
+    } else {
+      blendPixel(buf, 7, 5 + dy, R.spoutBase);
+    }
+  }
+
+  function composePixels(creature, speciesId, colorHex, hiHex, accHex, queen, mode, frame, showBadge = true) {
+    const buf = new Uint8ClampedArray(W * H * 4);
+    if (creature === 'whale') {
+      renderWhalePixels(buf, mode, frame);
+    } else {
+      const ramp = buildBeeRamp(speciesId, colorHex, hiHex, accHex, queen, mode);
+      renderBeePixels(buf, ramp, queen, mode, frame);
+    }
+
+    if (mode === 'kill') {
+      for (let i = 0; i < buf.length; i += 4) {
+        const a = buf[i + 3];
+        if (!a) continue;
+        const g = Math.round(0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2]);
+        const slate = Math.round(g * 0.55 + 62);
+        buf[i] = slate;
+        buf[i + 1] = slate + 4;
+        buf[i + 2] = Math.min(255, slate + 14);
+        buf[i + 3] = Math.round(a * 0.56);
+      }
+    }
+
+    if (showBadge) {
+      if (mode === 'parked' && !queen) {
+        stampMask(buf, 18, 1, SLEEP_Z, { Z: [148, 163, 184, 240] });
+      } else if (mode === 'err') {
+        stampMask(buf, 18, 13, ERR_DOT, {
+          q: [127, 29, 29, 255],
+          X: [239, 68, 68, 255],
+          S: [255, 255, 255, 255],
+        });
+      } else if (mode === 'wait') {
+        stampMask(buf, 18, 13, WAIT_DOT, {
+          n: [120, 53, 15, 255],
+          Y: [245, 158, 11, 255],
+          S: [255, 255, 255, 255],
+        });
+      }
+    }
+
+    return buf;
+  }
+
+  function rgbaCss(r, g, b, a) {
+    return a >= 255 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${(a / 255).toFixed(3)})`;
+  }
+
+  function extractPixelRuns(buf) {
     const runs = [];
     for (let y = 0; y < H; y++) {
-      const row = grid[y];
       for (let x = 0; x < W;) {
-        const ch = row[x], fill = ch === '.' ? '' : pal[ch];
-        if (!fill) { x++; continue; }
+        const idx = (y * W + x) * 4;
+        const a = buf[idx + 3];
+        if (!a) { x++; continue; }
+        const r = buf[idx], g = buf[idx + 1], b = buf[idx + 2];
         let len = 1;
-        while (x + len < W && row[x + len] === ch) len++;
-        runs.push([x, y, len, fill]);
+        while (x + len < W) {
+          const nIdx = (y * W + x + len) * 4;
+          if (buf[nIdx] !== r || buf[nIdx + 1] !== g || buf[nIdx + 2] !== b || buf[nIdx + 3] !== a) break;
+          len++;
+        }
+        runs.push([x, y, len, rgbaCss(r, g, b, a)]);
         x += len;
       }
     }
@@ -267,17 +537,16 @@
   }
 
   const cache = new Map();
-  function getSpriteAsset(creature, colorHex, hiHex, accHex, queen, stateOrPhase, explicitPhase) {
+  function getSpriteAsset(creature, speciesId, colorHex, hiHex, accHex, queen, stateOrPhase, explicitPhase, showBadge = true) {
     const isPhaseNum = stateOrPhase === 0 || stateOrPhase === 1;
     const mode = isPhaseNum ? 'norm' : modeFromState(stateOrPhase);
     const frame = explicitPhase !== undefined ? (explicitPhase ? 1 : 0) : (stateOrPhase === 1 ? 1 : 0);
-    const key = `${creature}|${colorHex}|${hiHex}|${accHex}|${queen ? 1 : 0}|${mode}|${frame}`;
+    const key = `${creature}|${speciesId}|${colorHex}|${hiHex}|${accHex}|${queen ? 1 : 0}|${mode}|${frame}|${showBadge ? 1 : 0}`;
     const hit = cache.get(key);
     if (hit) return hit;
 
-    const pal = buildPalette(colorHex, hiHex, accHex, mode);
-    const grid = composeGrid(creature, frame, queen, mode);
-    const runs = extractRuns(grid, pal);
+    const buf = composePixels(creature, speciesId, colorHex, hiHex, accHex, queen, mode, frame, showBadge);
+    const runs = extractPixelRuns(buf);
     const svgMarkup = `<svg class="cf-layer" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" shape-rendering="crispEdges" aria-hidden="true">${
       runs.map(([x, y, len, fill]) => `<rect x="${x}" y="${y}" width="${len}" height="1" fill="${fill}"/>`).join('')
     }</svg>`;
@@ -289,20 +558,7 @@
       try {
         if (typeof ctx.createImageData === 'function' && typeof ctx.putImageData === 'function') {
           const img = ctx.createImageData(W, H);
-          const data = img.data;
-          const rgbaCache = new Map();
-          for (let y = 0; y < H; y++) {
-            const row = grid[y];
-            for (let x = 0; x < W; x++) {
-              const ch = row[x];
-              const css = ch === '.' ? '' : pal[ch];
-              if (!css) continue;
-              let c = rgbaCache.get(css);
-              if (!c) { c = parseRgbaCss(css) || rgbaArr([0, 0, 0], 0); rgbaCache.set(css, c); }
-              const idx = (y * W + x) * 4;
-              data[idx] = c[0]; data[idx + 1] = c[1]; data[idx + 2] = c[2]; data[idx + 3] = c[3];
-            }
-          }
+          img.data.set(buf);
           ctx.putImageData(img, 0, 0);
         } else {
           if (typeof ctx.clearRect === 'function') ctx.clearRect(0, 0, W, H);
@@ -370,7 +626,7 @@
   function beeSrcForEngine(engineId, colorHex, state = 'landed', phase = 0) {
     const isQueen = engineId === 'coordinator' || engineId === 'queen';
     const sp = resolveSpecies(engineId, colorHex, isQueen);
-    const asset = getSpriteAsset(sp.creature, sp.color, sp.highlight, sp.accent, isQueen, state, phase);
+    const asset = getSpriteAsset(sp.creature, sp.id, sp.color, sp.highlight, sp.accent, isQueen, state, phase);
     return asset.src;
   }
 
@@ -403,13 +659,13 @@
     const acc = hex(meta?.accent, sp.accent);
     const st = resolveMemberState(meta, stateOrOpts);
     const ph = typeof stateOrOpts === 'object' && stateOrOpts?.phase !== undefined ? stateOrOpts.phase : phase;
-    return getSpriteAsset(creature, sp.color, sp.highlight, acc, isQueen, st, ph).src;
+    return getSpriteAsset(creature, sp.id, sp.color, sp.highlight, acc, isQueen, st, ph).src;
   }
 
   function tileBgForEngine(engineId, colorHex) {
     const isQueen = engineId === 'coordinator' || engineId === 'queen';
     const sp = resolveSpecies(engineId, colorHex, isQueen);
-    let c = parse(sp.color);
+    let c = parseHex(sp.color);
     const L = lum(c);
     if (L < 0.22) c = mix(c, [148, 163, 184], 0.45);
     else if (L > 0.85) c = mix(c, [148, 163, 184], 0.24);
@@ -443,7 +699,8 @@
     const creature = cfg.creature === 'whale' || meta?.creature === 'whale' ? 'whale' : sp.creature;
     const mode = modeFromState(cfg.state || resolveMemberState(meta, cfg));
     const frame = cfg.frame ? 1 : 0;
-    const runs = extractRuns(composeGrid(creature, frame, isQueen, mode), buildPalette(sp.color, sp.highlight, hex(cfg.accent, sp.accent), mode));
+    const buf = composePixels(creature, sp.id, sp.color, sp.highlight, hex(cfg.accent, sp.accent), isQueen, mode, frame);
+    const runs = extractPixelRuns(buf);
     let last = '';
     for (let i = 0; i < runs.length; i++) {
       const [rx, ry, len, fill] = runs[i];
@@ -510,7 +767,7 @@
     syncMotion();
   }
 
-  function render({ visual = {}, status = 'landed', queen = false, size = 'md', engine = '', name = '', taskState = '' } = {}) {
+  function render({ visual = {}, status = 'landed', queen = false, size = 'md', engine = '', name = '', taskState = '', badge = true } = {}) {
     ensureStyles();
     const v = visual && typeof visual === 'object' ? visual : {};
     const meta = name ? memberMeta.get(name) : null;
@@ -525,11 +782,12 @@
     const colorHex = sp.color;
     const hiHex = hex(v.highlight, sp.highlight);
     const accHex = hex(v.accent || meta?.accent, sp.accent);
+    const showBadge = badge !== false;
 
     const inner = resolvedState === 'working'
-      ? layerHtml(getSpriteAsset(creature, colorHex, hiHex, accHex, isQueen, 'working', 0), 'cf-f0')
-        + layerHtml(getSpriteAsset(creature, colorHex, hiHex, accHex, isQueen, 'working', 1), 'cf-f1')
-      : layerHtml(getSpriteAsset(creature, colorHex, hiHex, accHex, isQueen, resolvedState, 0), 'cf-f0');
+      ? layerHtml(getSpriteAsset(creature, sp.id, colorHex, hiHex, accHex, isQueen, 'working', 0, showBadge), 'cf-f0')
+        + layerHtml(getSpriteAsset(creature, sp.id, colorHex, hiHex, accHex, isQueen, 'working', 1, showBadge), 'cf-f1')
+      : layerHtml(getSpriteAsset(creature, sp.id, colorHex, hiHex, accHex, isQueen, resolvedState, 0, showBadge), 'cf-f0');
 
     return `<span class="creature-frame creature-${sz} is-${resolvedState}${isQueen ? ' is-queen' : ''} is-${creature}" aria-hidden="true">${inner}</span>`;
   }

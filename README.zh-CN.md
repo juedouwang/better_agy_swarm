@@ -79,9 +79,9 @@ node scripts/install.mjs --uninstall
 
 | 部门 | 用途 | 锁定后的权限与工作区 |
 | --- | --- | --- |
-| `idea` 点子蜂 | 策划、架构和产品方案 | `readonly` 只读权限，`inherit` 当前工作区 |
-| `builder` 力工蜂 | 实现与测试 | `workspace` 写入权限，`share` 独立 worktree |
-| `inspector` 督察蜂 | 审查与安全检查 | `readonly` 只读权限，`inherit` 当前工作区 |
+| `idea` 点子蜂 | 策划、架构和产品方案 | 强制 `readonly` 只读权限，锁定 `inherit` 当前工作区 |
+| `builder` 力工蜂 | 实现与测试 | 默认 `workspace` 写入与 `share` worktree；拒绝升级为 `full`，允许降级 `readonly` 或指定 `share` / `branch` / `inherit` |
+| `inspector` 督察蜂 | 审查与安全检查 | 强制 `readonly` 只读权限，锁定 `inherit` 当前工作区 |
 
 例如，在同一个 **builder** 部门添加两个蜂位。
 
@@ -105,7 +105,7 @@ node scripts/install.mjs --uninstall
 
 关键词匹配忽略大小写。ASCII 关键词要求词边界，中文关键词按子串匹配。正分相同则按配置顺序取第一个候选；没有正分匹配时，取候选中的默认蜂位，仍无则取第一个。路由在本地完成。
 
-只要任一部门已分配模型，新增成员时就需要填写 `department`。锁定部门会执行保存的模型选择、权限与工作区约束。未分配的部门由协调者选择引擎。成员记录会保存最终的 `slotId` 与 `slotLabel`。
+只要任一部门已分配模型，新增成员时就需要填写 `department`。锁定部门会严格执行保存的模型选择与安全护栏（`idea`/`inspector` 拒绝突破 `readonly` 权限或切出 `inherit` 工作区；`builder` 默认 `workspace` + `share` 且拒绝升权到 `full`，仍支持降级 `readonly` 或按需选择 `share`/`branch`/`inherit` 工作区）。未分配的部门由协调者选择引擎。成员记录会保存最终的 `slotId` 与 `slotLabel`。
 
 ~~~mermaid
 flowchart TD

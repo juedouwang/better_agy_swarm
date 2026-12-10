@@ -68,7 +68,7 @@ A slot carries an ID, label, keywords, default flag, and provider selection. Pub
 3. Without an explicit slot, filter ready slots by supplied engine, variant, model, profile, and reasoning-effort fields. An empty candidate set fails. Select a unique candidate immediately.
 4. When multiple candidates remain, score `specialty + " " + name + " " + brief` against their IDs, labels, and keywords. Select the highest positive score, using configuration order to break equal positive scores.
 5. Without a positive keyword match, choose the default slot among the remaining candidates, or the first candidate.
-6. Apply the department's locked provider selection and guardrails. Persist `slotId` and `slotLabel` with the member before dispatch.
+6. Apply the department's locked provider selection and guardrails (`idea`/`inspector` stay locked to `readonly` + `inherit`; `builder` defaults to `workspace` + `share`, rejects `full`, and allows explicit `workspace` overrides or `readonly` narrowing). Persist `slotId` and `slotLabel` with the member before dispatch.
 
 ~~~mermaid
 flowchart TD
@@ -93,11 +93,11 @@ flowchart TD
 
 Keyword routing is local, deterministic, and case-insensitive. ASCII keywords require word boundaries. Chinese keywords use substring matching. Batch additions run this resolution independently for each worker.
 
-| Department | Locked capability | Locked workspace |
+| Department | Enforced capability | Enforced / default workspace |
 | --- | --- | --- |
-| `idea` | `readonly` | `inherit` |
-| `builder` | `workspace` | `share` |
-| `inspector` | `readonly` | `inherit` |
+| `idea` | Locked `readonly` (rejects `workspace` / `full`) | Locked `inherit` |
+| `builder` | Defaults `workspace` (rejects `full`; allows `readonly`) | Defaults `share` (allows `share` / `branch` / `inherit`) |
+| `inspector` | Locked `readonly` (rejects `workspace` / `full`) | Locked `inherit` |
 
 An unassigned department uses `queen` mode, leaving provider choice to the coordinator. Assigned but unusable selections are surfaced as unavailable. Switch operations also enforce the saved department policy.
 

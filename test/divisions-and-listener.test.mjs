@@ -714,3 +714,51 @@ test('multi-bee explicit variants select unique ready slots and reject unavailab
   assert.throws(() => selectDivisionSlot(item, { roleSlot: 'offline' }), /unavailable/);
   assert.throws(() => selectDivisionSlot(item, { roleSlot: 'frontend', variant: 'codex-api' }), /conflicts/);
 });
+
+test('locked division guardrails block escalation on add and switch across policy, MCP, and Sidecar', async t => {
+  const f = makeFixture(t);
+  await f.api.saveDivision({ department: 'inspector', slotId: 'security', engine: 'antigravity', variant: 'antigravity-pro' });
+  await f.api.saveDivision({ department: 'inspector', slotId: 'logic', engine: 'codex', variant: 'codex-default' });
+  await f.api.saveDivision({ department: 'builder', slotId: 'backend', engine: 'antigravity', variant: 'antigravity-pro' });
+
+  // Unit policy checks
+  assert.throws(() => enforceDivisionPolicy({ department: 'inspector', capability: 'full' }, { repoRoot: f.repo, env: f.env }), /exceeds department "inspector" guardrail/);
+  assert.throws(() => enforceDivisionPolicy({ department: 'inspector', capability: 'workspace' }, { repoRoot: f.repo, env: f.env }), /exceeds department "inspector" guardrail/);
+  assert.throws(() => enforceDivisionPolicy({ department: 'inspector', workspace: 'share' }, { repoRoot: f.repo, env: f.env }), /conflicts with read-only department "inspector" guardrail/);
+  assert.throws(() => enforceDivisionPolicy({ department: 'builder', capability: 'full' }, { repoRoot: f.repo, env: f.env }), /exceeds department "builder" guardrail/);
+  assert.equal(enforceDivisionPolicy({ department: 'builder', capability: 'readonly', workspace: 'inherit' }, { repoRoot: f.repo, env: f.env }).defaults.capability, 'readonly');
+
+  const call = async (name, args) => {
+    const response = await f.mcp({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+    return response.result;
+  };
+  const init = (await call('bswarm_init', { title: 'Guardrail check', repo_root: f.repo, conversation_id: 'guardrail-check' })).structuredContent;
+  const swarmId = init.swarm.swarmId;
+
+  // MCP add rejections & switch guardrail enforcement
+  const badMcpInspCap = await call('bswarm_add', { swarm_id: swarmId, name: 'bad-insp-cap', department: 'inspector', capability: 'full', brief: 'Audit', no_spawn: true });
+  assert.equal(badMcpInspCap.isError, true);
+  assert.match(badMcpInspCap.content[0].text, /guardrail/);
+  const badMcpInspWs = await call('bswarm_add', { swarm_id: swarmId, name: 'bad-insp-ws', department: 'inspector', workspace: 'share', brief: 'Audit', no_spawn: true });
+  assert.equal(badMcpInspWs.isError, true);
+  assert.match(badMcpInspWs.content[0].text, /guardrail/);
+
+  const okInsp = (await call('bswarm_add', { swarm_id: swarmId, name: 'ok-insp', department: 'inspector', brief: 'Security review', no_spawn: true })).structuredContent;
+  assert.equal(okInsp.member.capability, 'readonly');
+  assert.equal(okInsp.member.mode, 'inherit');
+
+  const badSwitchInsp = await call('bswarm_manage', { swarm_id: swarmId, action: 'switch', name: 'ok-insp', capability: 'full' });
+  assert.equal(badSwitchInsp.isError, true);
+  assert.match(badSwitchInsp.content[0].text, /guardrail/);
+
+  const okSwitchInsp = (await call('bswarm_manage', { swarm_id: swarmId, action: 'switch', name: 'ok-insp', role_slot: 'logic' })).structuredContent;
+  assert.equal(okSwitchInsp.slotId, 'logic');
+  assert.equal(okSwitchInsp.capability, 'readonly');
+
+  // Sidecar add & switch rejections
+  await assert.rejects(() => f.api.addWorker({ swarmId, name: 'bad-sidecar-insp', department: 'inspector', capability: 'workspace', brief: 'Audit', no_spawn: true }), /guardrail/);
+  await assert.rejects(() => f.api.addWorker({ swarmId, name: 'bad-sidecar-bld', department: 'builder', capability: 'full', brief: 'Build', no_spawn: true }), /guardrail/);
+  const okBld = await f.api.addWorker({ swarmId, name: 'ok-sidecar-bld', department: 'builder', workspace: 'inherit', brief: 'Build API', no_spawn: true });
+  assert.equal(okBld.member.capability, 'workspace');
+  await assert.rejects(() => f.api.workerAction({ swarmId, action: 'switch', name: 'ok-sidecar-bld', capability: 'full' }), /guardrail/);
+});

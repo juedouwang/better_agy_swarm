@@ -490,7 +490,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
         const reqEffort = data.reasoningEffort ?? data.reasoning_effort;
         const hasSelection = data.engine !== undefined || data.variant !== undefined || data.model !== undefined
           || data.profile !== undefined || reqEffort !== undefined || data.roleSlot !== undefined || data.role_slot !== undefined || data.specialty !== undefined;
-        const switchPolicy = member.department && hasSelection
+        const switchPolicy = member.department && (hasSelection || data.capability !== undefined)
           ? enforceDivisionPolicy({
               department: member.department, roleSlot: data.roleSlot || data.role_slot, specialty: data.specialty, name: member.name, brief: member.brief,
               engine: data.engine || undefined,
@@ -498,12 +498,13 @@ export function createBoardApiHandler({ env = process.env } = {}) {
               model: data.model || undefined,
               profile: data.profile || undefined,
               reasoningEffort: reqEffort || undefined,
+              capability: data.capability || undefined,
             }, { repoRoot: state.repoRoot, env: reqEnv })
           : null;
         const selection = hasSelection
           ? resolveEngineAndVariant(
               switchPolicy?.locked
-                ? { ...switchPolicy.enforced, capability: data.capability || undefined }
+                ? { ...switchPolicy.enforced, capability: switchPolicy.defaults.capability }
                 : {
                     engine: data.engine || (data.variant && data.engine === undefined ? undefined : member.engine),
                     variant: data.variant || (data.engine === undefined || data.engine === member.engine ? member.variant : undefined),
@@ -521,9 +522,13 @@ export function createBoardApiHandler({ env = process.env } = {}) {
           const { visual, ...fields } = selection;
           Object.assign(patch, fields);
         }
-        if (switchPolicy?.locked) { patch.slotId = switchPolicy.slotId; patch.slotLabel = switchPolicy.slotLabel; }
         if (data.model !== undefined && !switchPolicy?.locked) patch.model = data.model || null;
-        if (data.capability !== undefined) patch.capability = data.capability;
+        if (switchPolicy?.locked) {
+          patch.capability = switchPolicy.defaults.capability;
+          if (hasSelection) { patch.slotId = switchPolicy.slotId; patch.slotLabel = switchPolicy.slotLabel; }
+        } else if (data.capability !== undefined) {
+          patch.capability = data.capability;
+        }
         if ([true, 'true', '1'].includes(data.resetSession) || (selection && selection.engine !== member.engine)) patch.sessionId = null;
         if (['failed', 'cancelled'].includes(member.taskState)) {
           patch.taskState = 'queued';
@@ -577,8 +582,8 @@ export function createBoardApiHandler({ env = process.env } = {}) {
         { repoRoot: state.repoRoot, env: reqEnv },
       );
       const role = 'worker';
-      const capability = selection.capability;
-      const workspaceMode = data.workspace || policy.defaults.workspace || 'inherit';
+      const capability = policy.locked ? policy.defaults.capability : selection.capability;
+      const workspaceMode = policy.defaults.workspace || data.workspace || 'inherit';
       const workspace = provisionWorkspace({ mode: workspaceMode, repoRoot: state.repoRoot, swarmId: id, memberName: data.name, env: reqEnv });
       let result;
       try {

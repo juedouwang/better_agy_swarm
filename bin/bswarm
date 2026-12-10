@@ -97,8 +97,8 @@ async function main({ options: o, positional: p }) {
       );
       const role = 'worker';
       const engine = selection.engine;
-      const capability = o.capability || selection.capability || policy.defaults.capability || 'workspace';
-      const workspaceMode = o.workspace || policy.defaults.workspace || 'inherit';
+      const capability = policy.locked ? policy.defaults.capability : (o.capability || selection.capability || policy.defaults.capability || 'workspace');
+      const workspaceMode = policy.defaults.workspace || o.workspace || 'inherit';
       const name = o.name || p[0] || `${engine}-${Object.keys(state.members).length}`;
       if (!isSafeMemberName(name)) throw new Error('Unsafe or reserved member name');
       if (state.closed || Object.hasOwn(state.members, name)) throw new Error('Swarm closed or member already exists');
@@ -176,7 +176,7 @@ async function main({ options: o, positional: p }) {
       const member = state.members[name];
       const hasModelSwitch = o.engine !== undefined || o.variant !== undefined || o.model !== undefined
         || o.profile !== undefined || o['reasoning-effort'] !== undefined || o['role-slot'] !== undefined || o.specialty !== undefined;
-      const switchPolicy = member.department && hasModelSwitch
+      const switchPolicy = member.department && (hasModelSwitch || o.capability !== undefined)
         ? enforceDivisionPolicy({
             department: member.department, roleSlot: o['role-slot'], specialty: o.specialty, name: member.name, brief: member.brief,
             engine: o.engine,
@@ -184,13 +184,14 @@ async function main({ options: o, positional: p }) {
             model: o.model,
             profile: o.profile,
             reasoningEffort: o['reasoning-effort'],
+            capability: o.capability,
           }, { repoRoot: state.repoRoot, env: dataEnv })
         : null;
       const patch = {};
       if (hasModelSwitch) {
         const { visual, ...selection } = resolveEngineAndVariant(
           switchPolicy?.locked
-            ? { ...switchPolicy.enforced, capability: o.capability }
+            ? { ...switchPolicy.enforced, capability: switchPolicy.defaults.capability }
             : {
                 engine: o.engine || (o.variant ? undefined : member.engine),
                 variant: o.variant || (o.engine === undefined || o.engine === member.engine ? member.variant : undefined),
@@ -203,9 +204,13 @@ async function main({ options: o, positional: p }) {
         );
         Object.assign(patch, selection);
       }
-      if (switchPolicy?.locked) { patch.slotId = switchPolicy.slotId; patch.slotLabel = switchPolicy.slotLabel; }
       if (o.model !== undefined && !switchPolicy?.locked) patch.model = o.model || null;
-      if (o.capability !== undefined) patch.capability = o.capability;
+      if (switchPolicy?.locked) {
+        patch.capability = switchPolicy.defaults.capability;
+        if (hasModelSwitch) { patch.slotId = switchPolicy.slotId; patch.slotLabel = switchPolicy.slotLabel; }
+      } else if (o.capability !== undefined) {
+        patch.capability = o.capability;
+      }
       if (o['reset-session'] || (patch.engine && patch.engine !== member.engine)) patch.sessionId = null;
       await stopWorkerProcess({ swarmId: id, memberName: name, env: dataEnv });
       if (['failed', 'cancelled'].includes(member.taskState)) {

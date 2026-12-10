@@ -222,7 +222,7 @@ export function createMcpHandler({ env = process.env } = {}) {
     }
     const hasModelSwitch = args.engine !== undefined || args.variant !== undefined || args.model !== undefined
       || args.profile !== undefined || args.reasoning_effort !== undefined || args.role_slot !== undefined || args.specialty !== undefined;
-    const switchPolicy = member.department && hasModelSwitch
+    const switchPolicy = member.department && (hasModelSwitch || args.capability !== undefined)
       ? enforceDivisionPolicy({
           department: member.department, roleSlot: args.role_slot, specialty: args.specialty, name: member.name, brief: member.brief,
           engine: args.engine,
@@ -230,12 +230,13 @@ export function createMcpHandler({ env = process.env } = {}) {
           model: args.model,
           profile: args.profile,
           reasoningEffort: args.reasoning_effort,
+          capability: args.capability,
         }, { repoRoot: state.repoRoot, env })
       : null;
     const selection = hasModelSwitch
       ? resolveEngineAndVariant(
           switchPolicy?.locked
-            ? { ...switchPolicy.enforced, capability: args.capability }
+            ? { ...switchPolicy.enforced, capability: switchPolicy.defaults.capability }
             : {
                 engine: args.engine || (args.variant && args.engine === undefined ? undefined : member.engine),
                 variant: args.variant || (args.engine === undefined || args.engine === member.engine ? member.variant : undefined),
@@ -256,8 +257,12 @@ export function createMcpHandler({ env = process.env } = {}) {
     const patch = { status: 'waiting', error: null, stopReason: null, errorSummary: null, activeTurnId: null };
     if (selection) { const { visual, ...fields } = selection; Object.assign(patch, fields); }
     if (args.model !== undefined && !switchPolicy?.locked) patch.model = args.model || null;
-    if (args.capability !== undefined) patch.capability = args.capability;
-    if (switchPolicy?.locked) { patch.slotId = switchPolicy.slotId; patch.slotLabel = switchPolicy.slotLabel; }
+    if (switchPolicy?.locked) {
+      patch.capability = switchPolicy.defaults.capability;
+      if (hasModelSwitch) { patch.slotId = switchPolicy.slotId; patch.slotLabel = switchPolicy.slotLabel; }
+    } else if (args.capability !== undefined) {
+      patch.capability = args.capability;
+    }
     if (args.reset_session || (selection && selection.engine !== member.engine)) patch.sessionId = null;
     if (['failed', 'cancelled'].includes(member.taskState)) {
       patch.taskState = 'queued';
@@ -448,8 +453,8 @@ export function createMcpHandler({ env = process.env } = {}) {
             },
         { repoRoot: state.repoRoot, env },
       );
-      const capability = reqCapability || resolvedSelection.capability || policy.defaults.capability || 'workspace';
-      const workspaceMode = plan.workspace || args.workspace || policy.defaults.workspace || 'inherit';
+      const capability = policy.locked ? policy.defaults.capability : (reqCapability || resolvedSelection.capability || policy.defaults.capability || 'workspace');
+      const workspaceMode = policy.defaults.workspace || plan.workspace || args.workspace || 'inherit';
       specs.push({
         plan,
         department, slotId: policy.slotId, slotLabel: policy.slotLabel,

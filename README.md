@@ -79,9 +79,9 @@ A **department** describes the kind of work. A **slot** describes a specialist i
 
 | Department | Purpose | Locked guardrails |
 | --- | --- | --- |
-| `idea` | Planning, architecture, product ideas | `readonly` capability, `inherit` workspace |
-| `builder` | Implementation and tests | `workspace` capability, `share` worktree |
-| `inspector` | Review and security inspection | `readonly` capability, `inherit` workspace |
+| `idea` | Planning, architecture, product ideas | Locked `readonly` capability & `inherit` workspace |
+| `builder` | Implementation and tests | Defaults to `workspace` + `share` worktree; rejects `full`, allows narrowing (`readonly`) or `share` / `branch` / `inherit` workspace |
+| `inspector` | Review and security inspection | Locked `readonly` capability & `inherit` workspace |
 
 For example, add two slots to **builder**.
 
@@ -105,7 +105,7 @@ Send the object to `bswarm_add`. An explicit `role_slot` selects an exact slot I
 
 Keyword matching is case-insensitive. ASCII keywords use word boundaries, and Chinese keywords use substring matching. Equal positive scores select the first candidate in configuration order. Without a positive match, the default candidate, or first candidate, is selected. Routing runs locally.
 
-Once any department is assigned, include `department` when adding workers. A locked department enforces its saved provider selection and guardrails. An unassigned department leaves engine selection to the coordinator. The selected `slotId` and `slotLabel` are saved with each member.
+Once any department is assigned, include `department` when adding workers. A locked department enforces its saved provider selection and guardrails (`idea`/`inspector` reject non-`readonly` capability or non-`inherit` workspace; `builder` defaults to `workspace` + `share` and rejects `full` capability while permitting `readonly` narrowing or explicit `share`/`branch`/`inherit` workspaces). An unassigned department leaves engine selection to the coordinator. The selected `slotId` and `slotLabel` are saved with each member.
 
 ~~~mermaid
 flowchart TD

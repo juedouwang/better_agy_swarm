@@ -6,6 +6,7 @@ import { providerSummary, resolveEngineAndVariant } from './registry.mjs';
 
 const VALID_DEPARTMENTS = new Set(DEPARTMENTS);
 const BUSINESS_DEPARTMENTS = ['idea', 'builder', 'inspector'];
+const CAPABILITY_RANK = Object.freeze({ readonly: 0, workspace: 1, full: 2 });
 
 export const SLOT_PRESETS = Object.freeze({
   idea: [
@@ -387,9 +388,17 @@ export function enforceDivisionPolicy(request = {}, { repoRoot, env = process.en
   }
   if (!VALID_DEPARTMENTS.has(department)) throw new Error(`Invalid department: ${department}`);
   const item = summary.find(d => d.id === department);
-  const defaults = { capability: request.capability || item.recommendedCapability, workspace: request.workspace || item.recommendedWorkspace };
+  const reqCap = normOpt(request.capability);
+  const reqWs = normOpt(request.workspace);
+  const defaults = { capability: reqCap || item.recommendedCapability, workspace: reqWs || item.recommendedWorkspace };
   if (item.effectiveMode === 'unavailable') throw new Error(`Division lock: department "${item.id}" (${item.name}) is currently unavailable. Ask the user to update or reset it in the 分工 tab.`);
   if (item.effectiveMode === 'assigned') {
+    if (reqCap && Object.hasOwn(CAPABILITY_RANK, reqCap) && CAPABILITY_RANK[reqCap] > CAPABILITY_RANK[item.recommendedCapability]) {
+      throw new Error(`Division lock: capability "${reqCap}" exceeds department "${item.id}" guardrail (${item.recommendedCapability})`);
+    }
+    if (item.recommendedCapability === 'readonly' && reqWs && reqWs !== item.recommendedWorkspace) {
+      throw new Error(`Division lock: workspace "${reqWs}" conflicts with read-only department "${item.id}" guardrail (${item.recommendedWorkspace})`);
+    }
     const slot = selectDivisionSlot(item, request);
     const enforced = { engine: slot.engine, ...(slot.variant ? { variant: slot.variant } : {}),
       ...(slot.model ? { model: slot.model } : {}), ...(slot.profile ? { profile: slot.profile } : {}),

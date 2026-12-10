@@ -7,6 +7,50 @@
   const selectedSwarm = params.get('swarmId') || '';
   const rawAllowed = () => Boolean(snap?.rawTab || /^(1|true)$/.test(params.get('raw')));
   const PAGE = 80;
+  const themeRoot = document.documentElement;
+  const themeButton = $('theme');
+  const themes = [
+    ['obsidian', 'dark', '烟熏黑曜石'],
+    ['warm', 'dark', '暖调炭黑'],
+    ['crystal', 'light', '日光水晶'],
+  ];
+  const themeKey = 'bswarm.board.theme';
+  const hostThemeVars = [
+    '--background', '--content', '--card', '--card-border', '--border', '--secondary',
+    '--secondary-foreground', '--muted', '--muted-foreground', '--foreground', '--primary',
+    '--primary-foreground', '--link', '--error', '--warning', '--success', '--ag-cs-tonal-0',
+    '--ag-cs-tonal-1', '--ag-cs-tonal-2', '--ag-cs-tonal-3', '--ag-cs-tonal-4', '--font-sans',
+  ];
+  let localTheme = 0;
+  try { localTheme = Math.max(0, themes.findIndex(([id]) => id === localStorage.getItem(themeKey))); } catch {}
+  function showTheme(palette, mode, label, vars) {
+    for (const key of hostThemeVars) {
+      const raw = vars && Object.hasOwn(vars, key) ? vars[key] : null;
+      const value = typeof raw === 'string' && raw.length <= 512 ? raw.trim() : '';
+      const valid = key === '--font-sans'
+        ? value && !/[();{}\\]/.test(value) && CSS.supports('font-family', value)
+        : value && !/[;{}\\]/.test(value) && !/\b(?:var|env|attr)\s*\(/i.test(value) && CSS.supports('color', value);
+      if (valid) themeRoot.style.setProperty(key, value);
+      else themeRoot.style.removeProperty(key);
+    }
+    themeRoot.dataset.palette = palette;
+    themeRoot.dataset.theme = mode;
+    themeButton.title = `主题：${label} · 点击切换`;
+    themeButton.setAttribute('aria-label', themeButton.title);
+  }
+  showTheme(...themes[localTheme]);
+  themeButton.onclick = () => {
+    localTheme = (localTheme + 1) % themes.length;
+    showTheme(...themes[localTheme]);
+    try { localStorage.setItem(themeKey, themes[localTheme][0]); } catch {}
+  };
+  window.addEventListener('message', ev => {
+    if (window.parent === window || ev.source !== window.parent || ev.data?.type !== 'theme-change') return;
+    const { themeType, cssVariables } = ev.data.payload || {};
+    if (themeType !== 'light' && themeType !== 'dark') return;
+    if (!cssVariables || typeof cssVariables !== 'object' || Array.isArray(cssVariables)) return;
+    showTheme('host', themeType, '跟随宿主', cssVariables);
+  });
   let snap = null, tab = 'overview', hiveLinkMode = 'all', feedFilter = 'all', feedLang = 'translated', replay = null;
   let providers = [], offset = 0, polling = null, paging = null, rawVersion = 0;
   let pollTimer = null, fastUntil = Date.now() + 12000;
@@ -214,6 +258,7 @@
         : (taskTagCls[m.taskState] || (m.status === 'error' ? 'bad' : 'muted'));
       const deptKey = m.department && deptShort[m.department] ? m.department : '';
       const deptPill = deptKey ? `<span class="hv-dept-tag is-${esc(deptKey)}">${esc(deptShort[deptKey])}</span>` : '';
+      const slotPill = !isCoord && m.slotLabel ? `<span class="bs-slot-badge">${esc(m.slotLabel)}</span>` : '';
       const metaParts = isCoord
         ? ['协调者', engineLabel(m.engine)]
         : [engineLabel(m.engine), m.variant, capLabels[m.capability]].filter(Boolean);
@@ -223,7 +268,7 @@
         <span class="bs-bee-tile sz-md"${tileBg ? ` style="${esc(tileBg)}"` : ''} aria-hidden="true"><img alt="" width="33" height="27" src="${esc(src)}"></span>
         <div class="member-main">
           <div class="member-top">${memberLink(m.name)}<span class="bs-tag ${cls}">${esc(statusText)}</span></div>
-          <div class="member-sub">${deptPill}<span>${esc(metaParts.join(' · ') || m.role)}</span></div>
+          <div class="member-sub">${deptPill}${slotPill}<span>${esc(metaParts.join(' · ') || m.role)}</span></div>
           ${note ? `<div class="member-note" title="${esc(note)}">${esc(note)}</div>` : ''}
         </div>
         ${canAccept ? `<button type="button" class="ov-accept-btn" data-accept="${esc(m.name)}">验收</button>` : ''}
@@ -706,50 +751,56 @@
     form.querySelector('[type="submit"]').disabled = !choices.length;
     $('add-note').textContent = choices.length ? '' : '暂无可用蜂种，请先检查 CLI 安装或授权状态。';
   }
-  function syncAddDepartmentLock() {
-    if (!fields.department) return;
+  function syncAddDepartmentLock({ refreshSlots = true } = {}) {
+    const submit = form.querySelector('[type="submit"]');
+    const note = $('add-note');
+    const slotSelect = $('add-slot');
+    const deptVal = fields.department.value;
+    const list = snap?.divisions || [];
+    const d = list.find(item => item.id === deptVal);
+    const slots = d?.slots || [];
+    const visible = slots.length > 0;
+    if (refreshSlots) {
+      const previous = slotSelect.dataset.department === deptVal ? slotSelect.value : '';
+      slotSelect.replaceChildren(new Option('自动按任务内容匹配', ''), ...slots.map(slot =>
+        new Option(`${slot.label || slot.id}${slot.isDefault ? ' · 默认' : ''}`, slot.id)));
+      slotSelect.value = slots.some(slot => slot.id === previous) ? previous : '';
+      slotSelect.dataset.department = deptVal;
+      $('add-slot-wrap').hidden = !visible;
+      slotSelect.disabled = !visible;
+    }
     fields.engine.disabled = false;
     fields.variant.disabled = false;
-    const deptVal = fields.department.value;
-    const hasBusinessLock = (snap?.divisions || []).some(item => ['idea', 'builder', 'inspector'].includes(item.id) && item.effectiveMode !== 'queen');
-    if (!deptVal && hasBusinessLock) {
+    if (!deptVal && list.some(item => item.slots?.length || item.effectiveMode !== 'queen')) {
       fields.engine.disabled = true;
       fields.variant.disabled = true;
-      form.querySelector('[type="submit"]').disabled = true;
-      $('add-note').textContent = '🔒 当前已锁定部门分工，请先选择具体部门（点子蜂 / 力工蜂 / 督察蜂）。';
+      submit.disabled = true;
+      note.textContent = '🔒 已配置部门分工，请先选择部门。';
       return;
     }
-    const d = (snap?.divisions || []).find(item => item.id === deptVal);
-    if (d?.effectiveMode === 'unavailable') {
+    const selected = slots.find(slot => slot.id === slotSelect.value);
+    const resolved = visible ? selected : d?.resolved;
+    const mode = visible ? (selected?.ready === false ? 'unavailable' : 'assigned') : d?.effectiveMode;
+    if (visible || mode === 'assigned' || mode === 'unavailable') {
+      fields.engine.value = resolved?.engine || '';
+      const modelLabel = resolved?.modelLabel || resolved?.variantLabel || resolved?.model || resolved?.variant;
+      fields.variant.replaceChildren(new Option(
+        modelLabel || (visible ? '按蜂位自动选择' : '默认'),
+        resolved?.variant || ''));
       fields.engine.disabled = true;
       fields.variant.disabled = true;
-      form.querySelector('[type="submit"]').disabled = true;
-      $('add-note').textContent = '⚠ 该部门在「分工」中指派的模型当前不可用，请先到「分工」调整或恢复默认。';
+      submit.disabled = mode === 'unavailable' || (visible && !selected && slots.every(slot => slot.ready === false));
+      note.textContent = submit.disabled ? '⚠ 所选蜂位或部门当前不可用，请到「分工」调整。' :
+        visible && !selected ? '将按任务说明匹配蜂位，未命中时使用部门默认蜂位。' :
+        `🔒 使用「分工」指定的 ${engineLabel(resolved?.engine)} · ${fields.variant.options[0].text}。`;
       return;
     }
-    if (d?.effectiveMode === 'assigned' && d.resolved?.engine) {
-      const hasOpt = [...fields.engine.options].some(o => o.value === d.resolved.engine);
-      if (hasOpt) fields.engine.value = d.resolved.engine;
-      variants();
-      if (d.resolved.variant && [...fields.variant.options].some(o => o.value === d.resolved.variant)) {
-        fields.variant.value = d.resolved.variant;
-      } else if (!d.resolved.variant && d.resolved.model) {
-        const directOpt = new Option(d.resolved.variantLabel || d.resolved.model, '');
-        fields.variant.prepend(directOpt);
-        fields.variant.value = '';
-      }
-      fields.engine.disabled = true;
-      fields.variant.disabled = true;
-      form.querySelector('[type="submit"]').disabled = !hasOpt;
-      $('add-note').textContent = `🔒 该部门已在「分工」锁定为 ${engineLabel(d.resolved.engine)} · ${d.resolved.variantLabel || d.resolved.model || d.resolved.variant || '默认'}。`;
-      return;
-    }
+    if (fields.engine.selectedIndex === -1 && fields.engine.options.length) fields.engine.selectedIndex = 0;
     variants();
   }
   fields.engine.onchange = variants;
-  if (fields.department) {
-    fields.department.onchange = syncAddDepartmentLock;
-  }
+  fields.department.onchange = () => syncAddDepartmentLock();
+  $('add-slot').onchange = () => syncAddDepartmentLock({ refreshSlots: false });
   $('add').onclick = () => {
     form.reset();
     const options = providers.filter(p => p.enabled !== false && (p.native || p.available));
@@ -763,6 +814,7 @@
     const submit = form.querySelector('[type="submit"]');
     if (submit.disabled) return;
     const payload = Object.fromEntries(new FormData(form));
+    if (!payload.role_slot) delete payload.role_slot;
     submit.disabled = true;
     run(async () => {
       try {

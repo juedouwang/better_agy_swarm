@@ -1,4 +1,4 @@
-/* Better Swarm — Divisions & Horizontal Strain Strip UI (native-matched, offline). */
+/* SPDX-License-Identifier: MIT */
 (() => {
   'use strict';
 
@@ -65,6 +65,7 @@
     let providers = [];
     let catalog = {};
     let openDept = '';
+    let slotDraft = null;
     let engineFilter = '';
     let savingDept = '';
     let catalogLoaded = false;
@@ -80,6 +81,7 @@
     function closeShelf() {
       if (!openDept) return;
       openDept = '';
+      slotDraft = null;
       engineFilter = '';
       stripScrollLeft = 0;
       render();
@@ -90,7 +92,7 @@
       docListenerBound = true;
       document.addEventListener('click', (ev) => {
         if (!openDept || ev.target?.isConnected === false) return;
-        if (ev.target?.closest?.('.bs-div-shelf, [data-div-toggle], [data-div-reset], #bs-refresh-divisions, #bs-reset-divisions')) return;
+        if (ev.target?.closest?.('.bs-div-shelf, [data-div-toggle], [data-div-reset], [data-div-remove], #bs-refresh-divisions, #bs-reset-divisions')) return;
         closeShelf();
       });
       document.addEventListener('keydown', (ev) => {
@@ -261,8 +263,34 @@
       return { items: filtered, totalCount: allItems.length, engineCounts };
     }
 
+    function renderSlotFields(d) {
+      const { slot, slotLabel, keywords } = slotDraft;
+      const presets = (d.presets || []).map(p => `<button type="button" class="bs-shelf-pill" data-slot-preset="${esc(p.id)}">${esc(p.label)}</button>`).join('');
+      return `<div class="bs-slot-fields">
+        ${presets ? `<div class="bs-slot-presets" role="group" aria-label="常用专长">${presets}</div>` : ''}
+        <label>专长名称 <input data-slot-field="slotLabel" value="${esc(slotLabel)}" maxlength="120" placeholder="如：前端界面" required></label>
+        <label>匹配关键词 <input data-slot-field="keywords" value="${esc(keywords)}" placeholder="如：前端，UI，CSS"></label>
+        ${slot ? `<small class="bs-muted">当前品系 · ${esc(slot.modelLabel || slot.model || slot.variant || engineLabel(slot.engine))}</small>` : ''}
+      </div>`;
+    }
+
+    function renderSlotControls() {
+      const { slot, strain, reasoningEffort, isDefault } = slotDraft;
+      const picked = strain || slot;
+      const efforts = effortsFor(picked?.engine, picked?.model);
+      const options = [...new Set([...efforts, reasoningEffort].filter(Boolean))];
+      return `<div class="bs-slot-controls">
+        <label class="bs-slot-effort">思考强度 <select data-slot-field="reasoningEffort"${options.length ? '' : ' disabled'}>
+          <option value="">模型默认</option>${options.map(ef => `<option value="${esc(ef)}"${reasoningEffort === ef ? ' selected' : ''}>${esc(ef)}</option>`).join('')}
+        </select></label>
+        <label class="bs-slot-default"><input type="checkbox" role="switch" data-slot-field="isDefault"${isDefault ? ' checked' : ''}>设为部门默认</label>
+        <button type="button" class="bs-primary-btn sm" data-slot-save${savingDept || !picked ? ' disabled' : ''}>${savingDept ? '正在保存…' : '保存蜂位'}</button>
+      </div>`;
+    }
+
     function renderShelf(d, slotIdx = 0) {
-      const { items, totalCount, engineCounts } = collectStrains(d);
+      const source = slotDraft ? { assignment: slotDraft.strain || slotDraft.slot } : d;
+      const { items, totalCount, engineCounts } = collectStrains(source);
       const isDefault = !d.assignment;
       const filterPills = [
         `<button type="button" class="bs-shelf-pill${engineFilter === '' ? ' is-active' : ''}" data-eng-filter="" aria-pressed="${engineFilter === ''}">全部 <span>${totalCount}</span></button>`,
@@ -281,6 +309,7 @@
 
       const strainCards = items.map((s) => `<button type="button" class="bs-strain-card${s.selected ? ' is-selected' : ''}"
           data-div-pick="${esc(d.id)}"
+          aria-pressed="${s.selected}"${savingDept ? ' disabled' : ''}
           data-eng="${esc(s.engine)}"
           data-var="${esc(s.variant)}"
           data-model="${esc(s.model)}"
@@ -300,7 +329,7 @@
         </button>`).join('');
 
       let effortHtml = '';
-      if (d.effectiveMode === 'assigned' && d.resolved) {
+      if (!slotDraft && d.effectiveMode === 'assigned' && d.resolved) {
         const res = d.resolved;
         const efforts = effortsFor(res.engine, res.model);
         if (efforts.length) {
@@ -316,53 +345,81 @@
         }
       }
 
-      const lockDesc = '选定后将锁定该部门：蜂王拉起此部门时严格按所选蜂种与品系执行，不支持越权切换。';
+      const lockDesc = slotDraft
+        ? '按任务关键词匹配蜂位，未命中时使用部门默认蜂位。'
+        : '选定后将锁定该部门，并按所选蜂种与品系执行。';
 
-      return `<div class="bs-div-shelf" data-div-shelf="${esc(d.id)}" data-shelf-slot="${slotIdx}" style="--div-accent:${esc(d.accent || '#8b9cf7')}">
+      return `<div class="bs-div-shelf" data-div-shelf="${esc(d.id)}" data-shelf-slot="${slotIdx}" style="--div-accent:${safeHex(d.accent, ACCENTS[0])}">
         <div class="bs-shelf-head">
           <div class="bs-shelf-title">
-            <strong>${esc(d.icon || '')} ${esc(d.name)} · 横向品系选择器</strong>
+            <strong>${esc(d.icon || '')} ${esc(d.name)} · ${slotDraft ? (slotDraft.slot ? '编辑蜂位' : '新增专长蜂位') : '选择品系'}</strong>
             <span class="bs-muted">${esc(lockDesc)}${catalogLoading && !catalogLoaded ? '（正在同步 CLI /model…）' : ''}</span>
           </div>
           <button type="button" class="icon-btn" data-shelf-close="1" aria-label="收起品系选择器" title="收起">✕</button>
         </div>
+        ${slotDraft ? renderSlotFields(d) : ''}
         <div class="bs-shelf-filters" role="group" aria-label="按蜂种筛选">${filterPills}</div>
         <div class="bs-div-strip-wrap">
           <button type="button" class="bs-strip-nav prev" data-strip-scroll="-1" aria-label="向左滚动">‹</button>
-          <div class="bs-div-strip" role="listbox" aria-label="${esc(d.name)}可用品系">${defaultCard}${strainCards || '<div class="bs-combo-empty">该蜂种暂无可用模型，请点击上方「刷新可用模型」。</div>'}</div>
+          <div class="bs-div-strip" data-dept="${esc(d.id)}" data-filter="${esc(engineFilter)}" role="group" aria-label="${esc(d.name)}可用品系">${slotDraft ? '' : defaultCard}${strainCards || '<div class="bs-combo-empty">该蜂种暂无可用模型，请点击上方「刷新可用模型」。</div>'}</div>
           <button type="button" class="bs-strip-nav next" data-strip-scroll="1" aria-label="向右滚动">›</button>
         </div>
-        ${effortHtml}
+        ${slotDraft ? renderSlotControls() : effortHtml}
       </div>`;
     }
 
-    function renderCard(d, snap, slotIdx = 0) {
+    function renderSlots(d) {
+      const isNew = openDept === d.id && slotDraft && !slotDraft.slot;
+      return `<div class="bs-slot-list">
+        ${d.slots.map(slot => {
+          const current = openDept === d.id && slotDraft?.slot?.id === slot.id;
+          const modelLabel = slot.modelLabel || slot.model || slot.variant || 'CLI 默认';
+          return `<div class="bs-slot-row">
+            <button type="button" class="bs-slot-open" data-div-toggle="${esc(d.id)}" data-slot-edit="${esc(slot.id)}" aria-expanded="${current}"${savingDept ? ' disabled' : ''}>
+              ${beeTileHtml(slot.engine, slot.visual?.color, 'sm', '', slot.ready === false ? 'error' : 'landed')}
+              <span class="bs-slot-text">
+                <span class="bs-slot-name">${esc(slot.label || slot.id)}${slot.isDefault ? ' <span class="bs-slot-star" title="部门默认" aria-label="部门默认">★</span>' : ''}${slot.ready === false ? ' <span class="bs-tag bad">不可用</span>' : ''}</span>
+                <span class="bs-slot-model" title="${esc(modelLabel)}">${esc(engineLabel(slot.engine))} · ${esc(modelLabel)}</span>
+                ${slot.keywords?.length ? `<span class="bs-slot-keywords">${slot.keywords.map(k => `<span>${esc(k)}</span>`).join('')}</span>` : ''}
+              </span>
+            </button>
+            <button type="button" class="icon-btn bs-slot-remove" data-div-remove="${esc(d.id)}" data-slot-id="${esc(slot.id)}" aria-label="${esc(`移除蜂位 ${slot.label || slot.id}`)}" title="移除蜂位"${savingDept ? ' disabled' : ''}>×</button>
+          </div>`;
+        }).join('') || '<p class="bs-muted">由蜂王按任务自动调度</p>'}
+        <button type="button" class="ghost-btn bs-slot-add" data-div-toggle="${esc(d.id)}" data-slot-new aria-expanded="${Boolean(isNew)}"${savingDept ? ' disabled' : ''}>+ 新增专长蜂位</button>
+      </div>`;
+    }
+
+    function renderCard(d, slotIdx = 0) {
       const res = d.resolved || null;
-      const isAssigned = d.effectiveMode === 'assigned' && res;
+      const isAssigned = d.effectiveMode === 'assigned';
+      const supportsSlots = Array.isArray(d.slots);
       const isQueen = d.effectiveMode === 'queen';
       const isUnavail = d.effectiveMode === 'unavailable';
       const isOpen = openDept === d.id;
-      const isBusy = savingDept === d.id;
+      const isBusy = Boolean(savingDept);
 
       const tileHtml = isAssigned
-        ? beeTileHtml(res.engine, res.visual?.color, 'lg', '', 'landed')
+        ? beeTileHtml(res?.engine || d.slots?.[0]?.engine, res?.visual?.color || d.slots?.[0]?.visual?.color, 'lg', '', 'landed')
         : isQueen
           ? beeTileHtml('queen', '#f5bd38', 'lg', '', 'landed')
           : beeTileHtml(res?.engine || 'codex', res?.visual?.color, 'lg', '', 'error');
 
-      const statusBadge = isAssigned
+      const statusBadge = supportsSlots && d.slots.length
+        ? `<span class="bs-tag ${isUnavail ? 'bad' : 'ok'}">${d.slots.length} 个蜂位</span>`
+        : isAssigned
         ? '<span class="bs-tag ok">🔒 已锁定指派</span>'
         : isQueen
           ? '<span class="bs-tag info">👑 蜂王自动分工</span>'
           : '<span class="bs-tag bad">指派不可用</span>';
 
-      const triggerTitle = isAssigned
+      const triggerTitle = isAssigned && res
         ? `${engineLabel(res.engine)} · ${res.variantLabel || res.model || res.variant || '默认'}`
         : isUnavail
           ? `${engineLabel(res?.engine || d.assignment?.engine)} · ${res?.variantLabel || d.assignment?.variant || d.assignment?.model || '未知'}（不可用）`
           : '默认（交由蜂王按任务自动指派）';
 
-      const triggerSub = isAssigned
+      const triggerSub = isAssigned && res
         ? [res.model || 'CLI 默认', res.profile ? `profile:${res.profile}` : '', res.reasoningEffort].filter(Boolean).join(' · ')
         : '';
 
@@ -373,7 +430,10 @@
 
       let footStatusHtml = '';
       let footActionHtml = '';
-      if (isAssigned) {
+      if (supportsSlots && d.slots.length) {
+        footStatusHtml = isUnavail ? '当前无可用蜂位' : '已启用专长分工';
+        footActionHtml = `<button type="button" class="ghost-btn sm" data-div-reset="${esc(d.id)}"${isBusy ? ' disabled' : ''}>解除锁定</button>`;
+      } else if (isAssigned && res) {
         footStatusHtml = `🔒 已锁定 · ${esc(engineLabel(res.engine))} / ${esc(res.model || res.variantLabel || '默认')}`;
         footActionHtml = `<button type="button" class="ghost-btn sm" data-div-reset="${esc(d.id)}"${isBusy ? ' disabled' : ''}>解除锁定</button>`;
       } else if (isUnavail) {
@@ -385,7 +445,7 @@
       }
 
       const trigFull = triggerSub ? `${triggerTitle} (${triggerSub})` : triggerTitle;
-      return `<article class="bs-div-card${isAssigned ? ' is-assigned' : ''}${isOpen ? ' is-open' : ''}" data-div-id="${esc(d.id)}" data-div-slot="${slotIdx}" style="--div-accent:${esc(d.accent || '#8b9cf7')}">
+      return `<article class="bs-div-card${isAssigned ? ' is-assigned' : ''}${isOpen ? ' is-open' : ''}" data-div-id="${esc(d.id)}" data-div-slot="${slotIdx}" style="--div-accent:${safeHex(d.accent, ACCENTS[0])}">
         <div class="bs-div-head">
           ${tileHtml}
           <div class="bs-div-title">
@@ -403,7 +463,7 @@
           ${d.fitHint ? `<p class="bs-div-fit">${esc(d.fitHint)}</p>` : ''}
         </div>
 
-        <div class="bs-div-picker${isOpen ? ' is-open' : ''}">
+        ${supportsSlots ? renderSlots(d) : `<div class="bs-div-picker${isOpen ? ' is-open' : ''}">
           <button type="button" class="bs-div-trigger" data-div-toggle="${esc(d.id)}" title="${esc(trigFull)}" aria-expanded="${isOpen}"${isBusy ? ' disabled' : ''}>
             <span class="bs-div-trig-left">
               ${isAssigned ? `<span class="bs-vdot" style="background:${esc(safeHex(res.accent, ACCENTS[0]))}"></span>` : ''}
@@ -412,12 +472,12 @@
             </span>
             <span class="bs-div-caret" aria-hidden="true">${isBusy ? '…' : CHEVRON_SVG}</span>
           </button>
-        </div>
+        </div>`}
 
-        <div class="bs-div-foot">
+        ${!supportsSlots || d.slots.length ? `<div class="bs-div-foot">
           <span class="bs-div-foot-status" title="${esc(footStatusHtml.replace(/<[^>]+>/g, ''))}">${footStatusHtml}</span>
           ${footActionHtml}
-        </div>
+        </div>` : ''}
       </article>`;
     }
 
@@ -452,6 +512,8 @@
         catalogVersion,
         catalogLoading,
         openDept,
+        slotEdit: slotDraft ? slotDraft.slot?.id ?? null : false,
+        strain: slotDraft?.strain,
         engineFilter,
         savingDept,
         activeSwarmId: snap?.activeSwarmId || '',
@@ -460,18 +522,27 @@
       if (!force && sig === lastRenderSig) return;
       lastRenderSig = sig;
 
+      const focused = document.activeElement;
+      const retainedField = focused?.dataset?.slotField;
+      const selection = retainedField && focused.type === 'text' ? [focused.selectionStart, focused.selectionEnd] : null;
+
       const prevStrip = gridEl.querySelector('.bs-div-strip');
-      if (prevStrip) stripScrollLeft = prevStrip.scrollLeft;
+      if (prevStrip?.dataset?.dept === openDept && prevStrip.dataset.filter === engineFilter) stripScrollLeft = prevStrip.scrollLeft;
 
       const rows = [list];
       gridEl.innerHTML = rows.map((row) => {
         const activeIdx = row.findIndex((d) => d.id === openDept);
         return `<div class="bs-div-row-group">
-          <div class="bs-div-row">${row.map((d, idx) => renderCard(d, snap, idx)).join('')}</div>
+          <div class="bs-div-row">${row.map((d, idx) => renderCard(d, idx)).join('')}</div>
           ${activeIdx >= 0 ? renderShelf(row[activeIdx], activeIdx) : ''}
         </div>`;
       }).join('');
 
+      if (slotDraft && ['slotLabel', 'keywords', 'isDefault', 'reasoningEffort'].includes(retainedField)) {
+        const nextField = gridEl.querySelector(`[data-slot-field="${retainedField}"]`);
+        nextField?.focus?.({ preventScroll: true });
+        if (selection) nextField?.setSelectionRange?.(...selection);
+      }
       const nextStrip = gridEl.querySelector('.bs-div-strip');
       if (nextStrip) {
         if (stripScrollLeft > 0) nextStrip.scrollLeft = stripScrollLeft;
@@ -492,22 +563,15 @@
       }
     }
 
-    async function assignDepartment(dept, { engine = '', variant = '', model = '', profile = '', reasoningEffort = '', label = '', keepOpen = false } = {}) {
-      if (!keepOpen) openDept = '';
+    async function saveDivision(dept, fields, success, closeDraft = null) {
+      if (savingDept) return;
       savingDept = dept;
       render();
       try {
-        const res = await request('/api/divisions', 'POST', scoped({
-          department: dept,
-          engine,
-          variant,
-          model,
-          profile,
-          reasoningEffort,
-          label,
-        }));
+        const res = await request('/api/divisions', 'POST', scoped({ department: dept, ...fields }));
         if (Array.isArray(res?.divisions)) divisions = res.divisions;
-        toast(engine ? `已锁定指派：${engineLabel(engine)} · ${label || model || variant || '默认'}` : '已恢复该部门默认分工策略');
+        if (closeDraft?.()) closeShelf();
+        toast(success);
         await host.forcePoll();
       } catch (err) {
         toast(err.message);
@@ -515,6 +579,41 @@
         savingDept = '';
         render();
       }
+    }
+
+    function slotPayload(draft) {
+      const slotLabel = draft.slotLabel.trim();
+      if (!slotLabel) {
+        gridEl.querySelector('[data-slot-field="slotLabel"]')?.focus?.();
+        toast('请输入专长名称');
+        return null;
+      }
+      const slots = divisions.find(d => d.id === openDept)?.slots || [];
+      const presetId = draft.presetId && !slots.some(slot => slot.id === draft.presetId) ? draft.presetId : '';
+      const uniqueId = () => Array.from(globalThis.crypto.getRandomValues(new Uint32Array(3)), part => part.toString(36)).join('-');
+      const slotId = draft.slot?.id || presetId || `slot-${uniqueId()}`;
+      const fields = {
+        slotId, slotLabel, isDefault: draft.isDefault,
+        keywords: [...new Set(draft.keywords.split(/[,，]/).map(k => k.trim()).filter(Boolean))],
+      };
+      const strain = draft.strain || draft.slot;
+      if (draft.strain || draft.reasoningEffort !== (draft.slot?.reasoningEffort || '')) {
+        Object.assign(fields, {
+          engine: strain.engine, variant: strain.variant || '', model: strain.model || '',
+          profile: strain.profile || '', reasoningEffort: draft.reasoningEffort,
+          label: draft.strain?.label || draft.slot?.modelLabel || '',
+        });
+      }
+      return fields;
+    }
+
+    function assignDepartment(dept, { engine = '', variant = '', model = '', profile = '', reasoningEffort = '', label = '', keepOpen = false } = {}) {
+      const opened = openDept === dept;
+      const success = engine
+        ? `已锁定指派：${engineLabel(engine)} · ${label || model || variant || '默认'}`
+        : '已恢复该部门默认分工策略';
+      return saveDivision(dept, { engine, variant, model, profile, reasoningEffort, label }, success,
+        () => opened && openDept === dept && !keepOpen);
     }
 
     gridEl.addEventListener('wheel', (ev) => {
@@ -528,7 +627,42 @@
       }
     }, { passive: false });
 
+    function updateSlotDraft(ev) {
+      const field = ev.target.dataset?.slotField;
+      if (!slotDraft || !field) return;
+      if (field === 'isDefault') slotDraft.isDefault = ev.target.checked;
+      else if (['slotLabel', 'keywords', 'reasoningEffort'].includes(field)) slotDraft[field] = ev.target.value;
+    }
+    gridEl.addEventListener('input', updateSlotDraft);
+    gridEl.addEventListener('change', updateSlotDraft);
+
     gridEl.addEventListener('click', async (ev) => {
+      const remove = ev.target.closest('[data-div-remove]');
+      if (remove) {
+        const { divRemove, slotId } = remove.dataset;
+        const draft = openDept === divRemove && slotDraft?.slot?.id === slotId ? slotDraft : null;
+        await saveDivision(divRemove, { slotId, removeSlot: true }, '已移除专长蜂位', () => draft && slotDraft === draft);
+        return;
+      }
+      const presetBtn = ev.target.closest('[data-slot-preset]');
+      if (presetBtn && slotDraft) {
+        const department = divisions.find(d => d.id === openDept);
+        const preset = department?.presets?.find(p => p.id === presetBtn.dataset.slotPreset);
+        if (preset) {
+          slotDraft.slotLabel = preset.label;
+          slotDraft.keywords = (preset.keywords || []).join(', ');
+          slotDraft.presetId = preset.id;
+          gridEl.querySelector('[data-slot-field="slotLabel"]').value = slotDraft.slotLabel;
+          gridEl.querySelector('[data-slot-field="keywords"]').value = slotDraft.keywords;
+        }
+        return;
+      }
+      if (ev.target.closest('[data-slot-save]') && slotDraft) {
+        const draft = slotDraft;
+        const fields = slotPayload(draft);
+        if (fields) await saveDivision(openDept, fields, '已保存专长蜂位', () => slotDraft === draft);
+        return;
+      }
       const closeBtn = ev.target.closest('[data-shelf-close]');
       if (closeBtn) {
         closeShelf();
@@ -553,11 +687,20 @@
       const toggleBtn = ev.target.closest('[data-div-toggle]');
       if (toggleBtn) {
         ensureDocListener();
-        const dept = toggleBtn.dataset.divToggle;
-        if (openDept === dept) {
+        const { divToggle: dept, slotEdit, slotNew } = toggleBtn.dataset;
+        const isSlotEditor = slotNew !== undefined || Boolean(slotEdit);
+        const slot = slotEdit ? divisions.find(d => d.id === dept)?.slots?.find(s => s.id === slotEdit) : null;
+        if (slotEdit && !slot) return;
+        const sameEditor = isSlotEditor ? slotDraft && slotDraft.slot?.id === slot?.id : !slotDraft;
+        if (openDept === dept && sameEditor) {
           closeShelf();
         } else {
+          const slots = divisions.find(d => d.id === dept)?.slots;
           openDept = dept;
+          slotDraft = isSlotEditor ? {
+            slot, slotLabel: slot?.label || '', keywords: (slot?.keywords || []).join(', '),
+            reasoningEffort: slot?.reasoningEffort || '', isDefault: slot?.isDefault ?? !slots?.length,
+          } : null;
           engineFilter = '';
           stripScrollLeft = 0;
           if (!catalogLoaded && !catalogLoading) void loadCatalog();
@@ -570,15 +713,21 @@
       }
       const pickBtn = ev.target.closest('[data-div-pick]');
       if (pickBtn) {
-        await assignDepartment(pickBtn.dataset.divPick, {
+        const strain = {
           engine: pickBtn.dataset.eng || '',
           variant: pickBtn.dataset.var || '',
           model: pickBtn.dataset.model || '',
           profile: pickBtn.dataset.profile || '',
           reasoningEffort: pickBtn.dataset.effort || '',
           label: pickBtn.dataset.label || '',
-          keepOpen: false,
-        });
+        };
+        if (slotDraft) {
+          slotDraft.strain = strain;
+          slotDraft.reasoningEffort = strain.reasoningEffort;
+          render();
+        } else {
+          await assignDepartment(pickBtn.dataset.divPick, strain);
+        }
         return;
       }
       const effBtn = ev.target.closest('[data-div-effort]');
@@ -611,19 +760,22 @@
 
     if (resetBtn) {
       resetBtn.addEventListener('click', async () => {
+        if (savingDept) return;
         const ok = await ask('恢复默认分工？', '三大部门将全部解除锁定并交由蜂王按任务自动调度。', '确认恢复');
-        if (!ok) return;
-        openDept = '';
-        engineFilter = '';
-        stripScrollLeft = 0;
+        if (!ok || savingDept) return;
+        closeShelf();
+        savingDept = 'all';
+        render();
         try {
           const res = await request('/api/divisions', 'POST', scoped({ reset: true }));
           if (Array.isArray(res?.divisions)) divisions = res.divisions;
           toast('已恢复默认分工编制');
           await host.forcePoll();
-          render();
         } catch (err) {
           toast(err.message);
+        } finally {
+          savingDept = '';
+          render();
         }
       });
     }

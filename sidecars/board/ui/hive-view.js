@@ -739,14 +739,11 @@
     const counts = stInfo.counts;
     const done = counts.done;
     const total = counts.total;
-    const pct = total > 0 ? Math.min(1, Math.max(0, done / total)) : 0;
-    const ringCirc = (2 * Math.PI * 6.5).toFixed(2);
-    const ringDash = (2 * Math.PI * 6.5 * pct).toFixed(2);
-
     const swarmTitle = snap.title || snap.swarm?.title || '';
     const goalTitle = snap.plan?.goal?.title || '';
-    const rawLine = snap.plan?.goal?.line || (goalTitle && goalTitle !== swarmTitle ? goalTitle : '');
-    const line = rawLine && rawLine !== swarmTitle ? rawLine : '';
+    const missionTitle = swarmTitle || goalTitle || '协作进度';
+    const rawLine = snap.plan?.goal?.line || goalTitle;
+    const line = rawLine !== missionTitle ? rawLine : '';
 
     const badgeOrder = ['active', 'review', 'blocked', 'failed', 'cancelled', 'done', 'queued'];
     const dotsHtml = badgeOrder
@@ -755,6 +752,10 @@
         const meta = STATE_META[k];
         return `<span class="ov-dot-item"><i class="ov-dot ${meta.cls}" aria-hidden="true"></i>${meta.label} ${counts[k]}</span>`;
       }).join('');
+
+    const progressHtml = ['done', 'active', 'review', 'blocked', 'failed', 'cancelled', 'queued']
+      .filter(k => counts[k] > 0)
+      .map(k => `<span class="${STATE_META[k].cls}" style="flex-grow:${counts[k]}" title="${STATE_META[k].label} ${counts[k]}"></span>`).join('');
 
     const alerts = [];
     for (const item of snap.systemAttention || []) {
@@ -869,16 +870,11 @@
     const queenTileBg = rootGlobal.SwarmHive?.tileBgForEngine
       ? rootGlobal.SwarmHive.tileBgForEngine(coordMember?.engine || 'antigravity', '#f5bd38')
       : '';
-    const queenHtml = coordMember ? `<div class="ov-top-pair">
-      <div class="ov-queen-card">
-        <svg class="ov-queen-hex" viewBox="0 0 96 80" fill="none" aria-hidden="true">
-          <path d="M24 6L42 16V36L24 46L6 36V16L24 6ZM60 6L78 16V36L60 46L42 36V16L60 6ZM42 36L60 46V66L42 76L24 66V46L42 36Z" stroke="currentColor" stroke-width="1.2"/>
-        </svg>
-        <span class="bs-bee-tile sz-md"${queenTileBg ? ` style="${esc(queenTileBg)}"` : ''}>${spriteHtml(coordMember, stInfo.members.coordinator?.visualState || 'idle', 'md')}</span>
-        <div class="ov-queen-info">
-          <div class="ov-queen-top"><strong>Coordinator</strong><span class="bs-tag">协调者</span></div>
-          <div class="ov-queen-sub">${esc(queenSummary)}</div>
-        </div>
+    const queenHtml = coordMember ? `<div class="ov-queen-card">
+      <span class="bs-bee-tile sz-md"${queenTileBg ? ` style="${esc(queenTileBg)}"` : ''}>${spriteHtml(coordMember, stInfo.members[coordMember.name]?.visualState || 'idle', 'md')}</span>
+      <div class="ov-queen-info">
+        <div class="ov-queen-top"><strong>Coordinator</strong><span class="bs-tag">协调者</span></div>
+        <div class="ov-queen-sub" title="${esc(queenSummary)}">${esc(queenSummary)}</div>
       </div>
     </div>` : '';
 
@@ -897,20 +893,22 @@
           <i class="ov-m-dot ${stMeta.cls}" aria-hidden="true"></i>
         </span>
         <span class="bs-crew-name">@${esc(m.name)}</span>
-        <em class="bs-crew-eng">${deptInfo ? `${esc(deptInfo.short)} · ` : ''}${esc(engName)}</em>
+        ${(deptInfo || m.slotLabel) ? `<span class="bs-slot-badge" title="${esc([deptInfo?.short, m.slotLabel].filter(Boolean).join(' · '))}">${esc([deptInfo?.short, m.slotLabel].filter(Boolean).join(' · '))}</span>` : ''}
+        <em class="bs-crew-eng">${esc(engName)}</em>
       </button>`;
     }).join('');
 
-    wrap.innerHTML = `<section class="ov-bar-strip" aria-label="进度摘要">
-      <div class="ov-bar-left">
-        <svg class="ov-ring" width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-          <circle cx="9" cy="9" r="6.5" stroke="var(--sw-fill)" stroke-width="2.2"/>
-          <circle cx="9" cy="9" r="6.5" stroke="${done === total && total > 0 ? 'var(--sw-success)' : 'var(--sw-primary)'}" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="${ringDash} ${ringCirc}" transform="rotate(-90 9 9)"/>
-        </svg>
-        <span class="ov-ratio-txt"><strong>${done} / ${total}</strong> 项任务已完成</span>
-        ${line ? `<span class="ov-goal-line">${esc(line)}</span>` : ''}
+    wrap.innerHTML = `<section class="ov-mission" aria-label="任务总览">
+      <div class="ov-mission-title">
+        <h2>${esc(missionTitle)}</h2>
+        ${line ? `<p>${esc(line)}</p>` : ''}
       </div>
-      <div class="ov-dots">${dotsHtml}</div>
+      ${queenHtml}
+      <div class="ov-telemetry">
+        <div class="ov-bar-left"><span class="ov-ratio-txt"><strong>${done} / ${total}</strong> 项任务已完成</span></div>
+        <div class="ov-mission-progress" role="progressbar" aria-label="已完成任务" aria-valuemin="0" aria-valuemax="${Math.max(1, total)}" aria-valuenow="${Math.min(done, Math.max(1, total))}" aria-valuetext="${done} / ${total} 项任务已完成">${progressHtml}</div>
+        <div class="ov-dots">${dotsHtml}</div>
+      </div>
     </section>
     ${alertsHtml}
     <section aria-label="任务线">
@@ -920,7 +918,6 @@
     <section aria-label="团队成员">
       <div class="ov-sec-head"><h3>团队成员</h3><span class="ov-sec-cnt">${members.length}</span></div>
       <div class="ov-team-wrap">
-        ${queenHtml}
         ${workersHtml ? `<div class="ov-team o2-crew">${workersHtml}</div>` : ''}
       </div>
     </section>`;
@@ -1593,8 +1590,10 @@
           ? (ENGINE_LABEL[m.engine] || 'Antigravity')
           : (m.variant || ENGINE_LABEL[m.engine] || m.engine || 'worker');
         const deptInfo = !isCoord && m.department && DEPT_META[m.department] ? DEPT_META[m.department] : null;
-        const deptTagHtml = deptInfo ? `<span class="hv-dept-tag is-${deptInfo.cls}">${deptInfo.short}</span>` : '';
-        const titleParts = [`@${m.name}`, deptInfo ? deptInfo.label : '', stText, subText].filter(Boolean);
+        const specialty = !isCoord ? m.slotLabel : '';
+        const roleLabel = [deptInfo?.short, specialty].filter(Boolean).join(' · ');
+        const deptTagHtml = roleLabel ? `<span class="hv-dept-tag${deptInfo ? ` is-${deptInfo.cls}` : ''}${specialty ? ' has-slot' : ''}">${esc(roleLabel)}</span>` : '';
+        const titleParts = [`@${m.name}`, deptInfo?.label, specialty, stText, subText].filter(Boolean);
         if (rec.note) titleParts.push(cleanSnippet(rec.note, 80));
         btn.title = titleParts.join(' · ');
 

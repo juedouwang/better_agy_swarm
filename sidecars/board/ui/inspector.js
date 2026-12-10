@@ -502,6 +502,7 @@
             <span class="bs-tag ${stCls}">${esc(stText)}</span>
             ${taskMeta ? `<span class="bs-tag ${taskMeta[1]}">${esc(taskMeta[0])}</span>` : ''}
             ${deptTag}
+            ${m.slotLabel ? `<span class="bs-slot-badge">${esc(m.slotLabel)}</span>` : ''}
             <span class="bs-pill mono">${ac ? `<span class="bs-vdot" style="background:${ac}"></span>` : ''}${esc(m.variant || engineLabel(m.engine))}</span>
             <span class="bs-pill bs-cap-${esc(cap)}">权限: ${esc(CAP_LABEL[cap] || cap)}</span>
           </div>

@@ -15,5 +15,28 @@
     "install:plugin": "node scripts/install.mjs",
     "status:plugin": "node scripts/install.mjs --status",
     "uninstall:plugin": "node scripts/install.mjs --uninstall"
-  }
+  },
+  "description": "Coordinate Antigravity, Codex, Claude Code, OpenCode, DSH, and Pi with a shared board, Multi-Bee divisions, and an offline Sidecar UI.",
+  "homepage": "https://github.com/juedouwang/better_agy_swarm#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/juedouwang/better_agy_swarm.git"
+  },
+  "bugs": {
+    "url": "https://github.com/juedouwang/better_agy_swarm/issues"
+  },
+  "author": "Better Swarm contributors",
+  "keywords": [
+    "antigravity",
+    "multi-agent",
+    "swarm",
+    "codex",
+    "claude-code",
+    "opencode",
+    "dsh",
+    "pi",
+    "mcp",
+    "worktree",
+    "sidecar"
+  ]
 }

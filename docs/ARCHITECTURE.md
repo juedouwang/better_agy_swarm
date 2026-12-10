@@ -1,55 +1,197 @@
-# `better_agy_swarm` — Architecture & Engineering Specification
+# Better Swarm v0.4.0 architecture
 
-> Zero-ASAR, zero-runtime-dependency Google Antigravity (AGY) plugin that preserves native `/swarm` organization, board semantics, and restrained visual fidelity while seamlessly spawning external coding CLIs (**Claude Code** & **Codex CLI** as MVP first-class adapters, plus **DSH / OpenCode / Pi / custom CLIs** via declarative `providers.json`) alongside **AGY native subagents** on one shared message board.
+Better Swarm is an MIT-licensed, clean-room Antigravity plugin for coordinating native subagents and local coding CLIs. It uses official plugin, MCP, skill, rule, and Sidecar surfaces. Runtime modules use Node.js 20+ built-ins. The host supplies `sidecar_sdk` for official Sidecar transport.
 
-## 1. Core Design Charter
+## Dependency direction
 
-1. **Zero-ASAR & Stock-First Deference**: Pure official Antigravity plugin (`plugin.json`, `mcp_config.json`, `skills/`, `rules/`, `sidecars/`). Zero CDP injection, zero host binary/signature edits, zero credential touching. Coexists cleanly with native `/swarm` and Obsidian Prism themes.
-2. **Layered Microkernel & Zero-Cost When Idle/Off**: Strict L0–L3 unidirectional dependency layering in pure Node.js (`>= 20`) ESM with zero third-party runtime npm dependencies. Uninstalled external CLIs stay hidden with zero overhead; external CLI workers exit immediately at turn end (0 RAM / 0 CPU / 0 tokens while `waiting`).
-3. **Shared board and isolated workspaces**. The `/bswarm` workflow uses append-only `board.jsonl`, atomic `members.json`, mention routing, and `inherit` / `share` (Git worktree) / `branch` (Git clone) workspaces. The Board & Wake Sidecar serves the English Hive, Board, Members, Agents, and Raw tabs. Native `/swarm` remains available for Antigravity-only teams.
-4. **Local CLI defaults**. Base engines use local CLI settings and permissions. An explicitly chosen variant can override model, profile, reasoning effort, and arguments. Workers exit between turns. Permission failures appear on the board. `BSWARM_WORKER=1` blocks recursive swarm creation.
-5. **Defense-in-Depth & Verification Gates**: Strict path/ID sanitization, fail-closed git repository & worktree boundaries, no credential leakage in logs/outputs, automated zero-dep / layering / UI-budget / security / unit / E2E test gates.
+The import contract is **`L0 <- L1 <- L2 <- L3/sidecars`**. A module can import its own layer or a lower layer. CLI and Sidecar entry points are treated as L3. Architecture gates enforce this direction across runtime modules.
 
-## 2. Layered Module Map (Strict Unidirectional Imports: L3 -> L2 -> L1 -> L0)
+~~~mermaid
+flowchart TD
+  L3["L3 · MCP, CLI, view model, Sidecar"] --> L2["L2 · Divisions, registry, adapters, runner"]
+  L3 --> L1["L1 · Board, waits, Git workspaces"]
+  L3 --> L0["L0 · Paths, atomic I/O, redaction, routing helpers"]
+  L2 --> L1
+  L2 --> L0
+  L1 --> L0
+~~~
 
-- **L0 (`src/l0-foundation/`)**:
-  - `paths.mjs`: Safe ID validation, data root resolution (`BSWARM_DATA_DIR` / `PLUGIN_DATA` / `~/.gemini/antigravity/better_agy_swarm`), conversation-to-swarm index lookup, `realpath` boundary checks.
-  - `fs-atomic.mjs`: Atomic temp-file + rename JSON writes (`0600` for sensitive config), append-only JSONL writes, stale-recovering directory lockfile (`.lock`).
-  - `redact.mjs`: Environment secret redaction & internal Antigravity env var stripping before spawning child CLIs.
-- **L1 (`src/l1-board/`)**:
-  - `channels.mjs`: Pure `@name`, `@prefix` numbered group, `@all`, `@#channel` mention parser, channel membership, unread visibility, and `[done]`/`#seq` parsing.
-  - `board.mjs`: Swarm creation (`title`, `repoRoot`, `conversationId`), `members.json` roster lifecycle (`working` / `waiting` / `killed` / `error`), `board.jsonl` posting, incremental `read --since <seq>`, `join` (binding AGY native subagent `conversationId`), `close`, and `kill`.
-  - `waiter.mjs`: Reactive zero-polling `fs.watch` waiter with lightweight fallback timer; supports waiting for `@mention` or `--all`, cleanly exits on `closed` / `killed`.
-  - `worktree.mjs`: Safe Git repo checks, `inherit` / `share` (`git worktree add` on `bswarm/<shortId>/<name>`) / `branch` (local `git clone`), worker diff summary (`git status --short` + bounded `git diff`), and safe cleanup on `kill`.
-- **L2 (`src/l2-providers/`)**:
-  - `discover.mjs` extracts allowlisted model names and Codex profiles/reasoning effort from local CLI configs. It caches the extracted fields by size and mtime, and degrades silently when files are missing, oversized, or unreadable.
-  - `registry.mjs` combines built-in variants, detected models, and custom overrides. The base engine uses its default variant. Each named variant supplies its persisted dispatch fields and shares the engine's visual family.
-    - First-class built-in adapters: `antigravity` (native `invoke_subagent`), `claude` (`claude -p --output-format stream-json --verbose` / `--resume`), `codex` (`codex exec --json` / `codex exec resume`).
-    - Built-in declarative templates in `providers.json` schema for `dsh`, `opencode`, `pi`, and arbitrary custom CLIs (loaded in order from `~/.gemini/config/better-agy-swarm/providers.json`, `${PLUGIN_DATA}/providers.json`, and `<repo>/.agents/bswarm-providers.json`).
-  - `adapters/claude.mjs`: Builds Turn-1 & Resume CLI args (passthrough user config by default, optional `--model` / `extraArgs`), parses Claude `stream-json` events into unified step summaries, captures `session_id`, generates one-click `claude --resume <id>` takeover command.
-  - `adapters/codex.mjs`: Builds Turn-1 (`codex exec --json -C <ws>`) & Resume (`codex exec resume --json <tid>`) args (passthrough user `~/.codex/config.toml` by default, optional `-p <profile>`, `-m <model>`, `-c model_reasoning_effort=…`, and `extraArgs`), parses Codex JSONL events (`thread.started`, `command_execution`, `file_change`, `reasoning`, `agent_message`, `turn.failed`), captures `thread_id`, generates one-click `codex resume <tid>` takeover command.
-  - `adapters/generic.mjs`: Template interpolation (`{{prompt}}`, `{{cwd}}`, `{{sessionId}}`, `{{model}}`, conditional `{{?model:--flag}}`) for `dsh`, `opencode`, `pi`, and custom CLIs (NDJSON or plain text output).
-  - `runner.mjs`: Detached per-worker serialized turn executor (`locks/<name>.lock` + `wakeups/<name>/` queue). Runs Turn 1 or Resume, writes live event stream to `logs/<name>.jsonl` + normalized summary to `logs/<name>.summary.json`, updates member state atomically, auto-posts final reply if worker didn't call `bswarm post`, and chains wakeups to any `@mentioned` external peers.
-- **L3 (`src/l3-surfaces/`)**:
-  - `bin/bswarm`: Fast zero-dependency CLI (`init`, `title`, `add`, `join`, `post`, `read`, `wait`, `status`, `switch`, `kill`, `close`, `providers`, `channel`, `diff`). Auto-resolves active swarm via `BSWARM_SWARM_ID` or `ANTIGRAVITY_CONVERSATION_ID`.
-  - `src/l3-surfaces/mcp-server.mjs` serves seven JSON-RPC stdio tools: `bswarm_init`, `bswarm_add`, `bswarm_post`, `bswarm_read`, `bswarm_status`, `bswarm_wait`, and `bswarm_manage`. The init and status results provide the Sidecar link and provider variant summaries. Add and switch resolve both engine IDs and variant IDs.
-  - `src/l3-surfaces/board-view-model.mjs` reads snapshots and worker detail. The view model supplies ETags, sequenced messages, graph edges, family colors, cached changed-file counts, log tails, native transcript, diff, and takeover commands.
-  - `sidecars/board/main.mjs` uses the host-provided `sidecar_sdk` during normal use. `BSWARM_STANDALONE_PORT` enables the localhost HTTP mode for testing. Both entry points share route handlers and request validation. Provider writes from Agents use a directory lock and atomic replacement with mode `0600`. This process also watches active swarms, deduplicates alerts, and calls `agentapi send-message` for coordinator mentions, worker errors, and external team completion.
-  - `sidecars/board/ui/` ships vanilla HTML/CSS/JavaScript and original MIT pixel SVGs. Hive links to filtered handoffs on Board. Inspector shows steps, native transcript, diff, and direct controls in a split pane at 900px or wider and in a drawer below that width. The client stores messages by sequence, merges `since_seq` increments, and suspends polling when hidden. Agents loads independently of the active swarm.
+| Layer | Modules | Responsibility |
+| --- | --- | --- |
+| L0 | `src/l0-foundation/paths.mjs` | Safe IDs, data-root resolution, conversation index paths, filesystem boundaries |
+| L0 | `fs-atomic.mjs`, `process-exec.mjs` | Atomic JSON writes, append-only JSONL, directory locks, process-launch helpers |
+| L0 | `redact.mjs`, `error-summary.mjs`, `board-routing.mjs` | Redaction, error normalization, shared routing and task-state helpers |
+| L1 | `src/l1-board/board.mjs`, `channels.mjs` | Swarm/member state, sequence-numbered messages, channels, mention visibility |
+| L1 | `waiter.mjs`, `worktree.mjs` | Reactive waits, workspace provisioning, diff inspection, bounded cleanup |
+| L2 | `src/l2-providers/divisions.mjs` | Multi-Bee slot normalization, deterministic routing, locked department policy, translator preference |
+| L2 | `registry.mjs`, `discover.mjs` | Provider catalog, enabled variants, allowlisted local configuration discovery |
+| L2 | `adapters/*.mjs`, `runner.mjs`, `runner-worker.mjs` | CLI argument generation, stream parsing, detached turns, wakeups, translator execution |
+| L3 | `src/l3-surfaces/mcp-server.mjs`, `worker-mcp.mjs` | Coordinator and scoped worker MCP surfaces |
+| L3 | `board-view-model.mjs`, `bin/bswarm` | UI snapshots, summaries, CLI dispatch |
+| L3 | `sidecars/board/main.mjs`, `sidecars/board/ui/*` | Official Sidecar transport, standalone HTTP, wake bridge, offline UI |
 
-## 3. Plugin Manifest, Skill & Routing
+## Plugin and process boundaries
 
-- `plugin.json`: Official Antigravity v1 schema (`name: "better-agy-swarm"`, `displayName: "Better Swarm"`).
-- `mcp_config.json`: Launches `node ${PLUGIN_ROOT}/src/l3-surfaces/mcp-server.mjs` with `${PLUGIN_DATA}`.
-- `skills/bswarm/SKILL.md`: Concise `/bswarm` coordinator skill mirroring native `/swarm` discipline (split non-colliding tracks, public briefs, verifiers, `[done]`/`#seq`, native AGY dispatch and named external variants).
-- `rules/bswarm-routing.md`: Ultra-short `trigger: model_decision` rule that triggers ONLY when the user explicitly asks to run a swarm involving external coding CLIs (`claude`, `codex`, `dsh`, `opencode`, `pi`); stays completely silent on normal chats and native `/swarm`.
+`plugin.json` identifies the plugin. `mcp_config.json` launches the coordinator MCP server with `BSWARM_DATA_DIR=${PLUGIN_DATA}`. `skills/bswarm/SKILL.md` defines the coordinator workflow, and `rules/bswarm-routing.md` provides routing guidance. `sidecars/board/sidecar.json` declares the Board & Wake Sidecar.
 
-## 4. Engineering and verification
+~~~mermaid
+flowchart LR
+  Host[Antigravity conversation] --> MCP[Coordinator MCP server]
+  Host --> Sidecar[Official Board and Wake Sidecar]
+  Sidecar --> Wake[agentapi coordinator wakeup]
+  MCP --> Policy[Division policy and provider selection]
+  Sidecar --> Policy
+  Policy --> Native[Native invoke_subagent handoff]
+  Policy --> Worker[Detached external CLI turn]
+  Native --> Board[Local board and member state]
+  Worker --> Board
+  Board --> Sidecar
+  Board --> Translator[Optional Antigravity flash translator]
+  Translator --> Chat[Separate translation entries]
+  Chat --> Sidecar
+~~~
 
-1. **Gate 1 — Runtime dependencies**. The package has zero runtime npm dependencies. The Antigravity host supplies `sidecar_sdk`.
-2. **Gate 2 — L0–L3 layering**. Imports stay in the same layer or point down.
-3. **Gate 3 — Offline UI**. Valid Sidecar scripts, no external assets or dynamic code evaluation, and a total asset budget under 180 KiB.
-4. **Gate 4 — Security and manifests**. ID validation, Git/path boundaries, environment hygiene, and plugin, MCP, Sidecar, skill, and routing contract checks.
-5. **Gate 5 — Functional and integration tests**. Board concurrency, cleanup of real Git worktrees, Windows and POSIX mock CLI turns, MCP stdio, model discovery, variant dispatch, Wake, and Sidecar HTTP.
+Codex and Claude Code have dedicated stream adapters. OpenCode, DSH, Pi, and custom engines use declarative generic templates. Base engines pass through local CLI configuration. Explicit variants carry model, profile, reasoning effort, and additional arguments.
 
-Run `npm run test:gates` for the architecture checks and `npm test` for the complete suite.
+External workers exit after each turn. The runner retains session IDs and launches resumed turns on subsequent wakeups. Worker process state, task state, and the coordinator's acceptance decision are stored independently.
+
+## Single-pass Multi-Bee Division Lock
+
+The business departments are `idea`, `builder`, and `inspector`. Each department can contain several named specialty slots. Existing single-assignment configuration entries normalize into the slot representation so previously saved preferences can be read.
+
+A slot carries an ID, label, keywords, default flag, and provider selection. Public division summaries include `presets` and `slots` alongside the existing `assignment`, `resolved`, and `effectiveMode` fields. Ready-state information accounts for engine availability, enabled status, and variant validity.
+
+`enforceDivisionPolicy` is the shared policy boundary used by worker entry points. Each worker receives one resolved division selection before workspace provisioning and dispatch.
+
+1. Check active locks. When any business department is assigned or unavailable, a request must specify its department.
+2. Resolve an explicit `role_slot` or `roleSlot` by exact slot ID or label. Unknown or unavailable slots fail. The selection must agree with any explicit provider fields.
+3. Without an explicit slot, filter ready slots by supplied engine, variant, model, profile, and reasoning-effort fields. An empty candidate set fails. Select a unique candidate immediately.
+4. When multiple candidates remain, score `specialty + " " + name + " " + brief` against their IDs, labels, and keywords. Select the highest positive score, using configuration order to break equal positive scores.
+5. Without a positive keyword match, choose the default slot among the remaining candidates, or the first candidate.
+6. Apply the department's locked provider selection and guardrails. Persist `slotId` and `slotLabel` with the member before dispatch.
+
+~~~mermaid
+flowchart TD
+  Request[Worker request] --> Scope[Validate department and active locks]
+  Scope --> HasSlot{Explicit role_slot?}
+  HasSlot -->|Yes| Slot[Validate slot and explicit provider fields]
+  HasSlot -->|No| Candidates[Filter ready slots by explicit provider fields]
+  Candidates --> Count{Candidate count}
+  Count -->|Zero| Reject[Reject conflicting or unavailable selection]
+  Count -->|One| Only[Select unique candidate]
+  Count -->|Multiple| Score[Score specialty, name, and brief]
+  Score --> Hit{Positive keyword score?}
+  Hit -->|Yes| Keyword[Highest score, then configuration order]
+  Hit -->|No| Default[Choose default candidate or first candidate]
+  Slot --> Policy[Apply Division Lock and guardrails]
+  Only --> Policy
+  Keyword --> Policy
+  Default --> Policy
+  Policy --> Workspace[Provision workspace and save slot identity]
+  Workspace --> Dispatch[Dispatch worker]
+~~~
+
+Keyword routing is local, deterministic, and case-insensitive. ASCII keywords require word boundaries. Chinese keywords use substring matching. Batch additions run this resolution independently for each worker.
+
+| Department | Locked capability | Locked workspace |
+| --- | --- | --- |
+| `idea` | `readonly` | `inherit` |
+| `builder` | `workspace` | `share` |
+| `inspector` | `readonly` | `inherit` |
+
+An unassigned department uses `queen` mode, leaving provider choice to the coordinator. Assigned but unusable selections are surfaced as unavailable. Switch operations also enforce the saved department policy.
+
+### Example slot configuration
+
+The following illustrative `divisions.json` gives the builder department two specialists. The `codex` and `claude` engines must be installed and enabled. Omitting named variants uses each engine's configured defaults.
+
+~~~json
+{
+  "assignments": {
+    "builder": {
+      "slots": [
+        {
+          "id": "backend",
+          "label": "Backend",
+          "keywords": ["backend", "api", "sql", "后端", "接口"],
+          "isDefault": true,
+          "engine": "codex"
+        },
+        {
+          "id": "frontend",
+          "label": "Frontend",
+          "keywords": ["frontend", "ui", "css", "前端", "样式"],
+          "isDefault": false,
+          "engine": "claude"
+        }
+      ]
+    }
+  },
+  "translator": { "enabled": false }
+}
+~~~
+
+The user preference file is `~/.gemini/config/better-agy-swarm/divisions.json`. Reads also accept repository-local `.agents/bswarm-divisions.json` and plugin-data `divisions.json`. User assignments take precedence over those sources. Sidecar edits use atomic writes under a directory lock.
+
+## Coordinator MCP contract
+
+`src/l3-surfaces/mcp-server.mjs` exposes **8 MCP tools**.
+
+| Tool | Purpose |
+| --- | --- |
+| `bswarm_init` | Open the board or create a titled, conversation-bound swarm |
+| `bswarm_join` | Bind a native worker's conversation ID to its roster entry |
+| `bswarm_add` | Resolve and dispatch single workers, copied workers, or task slices |
+| `bswarm_post` | Append board messages, update task signals, and wake mentioned workers |
+| `bswarm_read` | Read chronological board messages from a sequence offset |
+| `bswarm_status` | Summarize roster, task state, and provider availability |
+| `bswarm_wait` | Wait reactively for visible board events |
+| `bswarm_manage` | Switch, retry, kill, close, plan, accept tasks, manage channels, inspect diffs, export |
+
+Codex and Claude Code workers receive a separate scoped MCP surface containing `read_board`, `post_message`, and `swarm_status`. Native workers join and coordinate through coordinator MCP tools. External worker final replies are automatically published, with duplicate-delivery handling for terminal submissions.
+
+## Conversation scope and board state
+
+Swarm resolution follows explicit swarm IDs, the scoped worker environment, and conversation-index lookup. Active-conversation lookup uses strict scoping. An unrelated conversation receives an empty board state. Explicit saved-swarm selection supplies a swarm ID.
+
+The Sidecar carries conversation context through snapshot and mutation requests. Native worker conversation IDs bind to individual member records through `bswarm_join`. This context determines the member and swarm used for board operations.
+
+Board events are appended to `board.jsonl` with sequence numbers. Atomic roster writes preserve member and task state. The mention parser recognizes names, groups, and channels while excluding code-formatted informational mentions. Reactive waiters use filesystem notifications and a fallback timer.
+
+Process states include `working`, `waiting`, `error`, and `killed`. Task states include `queued`, `active`, `review`, `done`, `blocked`, `failed`, and `cancelled`. A worker's `[done]` submission enters review. The coordinator accepts it into done after checking the deliverable.
+
+## Smoked Obsidian Optical Sidecar
+
+The Sidecar ships local HTML, CSS, and JavaScript. Architecture gates validate the scripts, enforce an asset budget below 600 KiB, and check the offline asset contract. The Smoked Obsidian Optical presentation combines translucent surfaces, restrained accents, and light/dark styling. A host theme bridge synchronizes appearance with Antigravity.
+
+Hive visualizes the roster and handoffs. Message Board exposes chronological discussion and delivery cards. Members manages worker lifecycle. Agents manages engine families and variants, and the divisions view edits specialty slots. Raw exposes underlying board data. The responsive worker inspector presents logs, native transcripts, Git diffs, and worker controls.
+
+`sidecars/board/main.mjs` supplies API routes and the `agentapi` coordinator wake bridge. Official host transport uses `sidecar_sdk`. Standalone mode serves HTTP on `127.0.0.1` with same-origin checks and optional `BSWARM_STANDALONE_TOKEN` verification for mutations.
+
+## Built-in Message Board translator
+
+`BUILTIN_TRANSLATOR` in `divisions.mjs` fixes the service to engine `antigravity`, model `flash`, and reasoning effort `low`. The persisted user setting is an enable flag. It starts disabled unless the saved preference enables it.
+
+Enabling the Message Board capsule prompts for model usage and saves the preference. The runner translates pending board messages through a read-only Antigravity turn. It records sequence-linked translation entries separately from source messages, retains progress and errors, and prevents overlapping translator runs with a lock. The UI can show translated text or original wording.
+
+The translator consumes the host's model allowance when enabled. Disabling it stops automatic translation requests. Its execution uses the shared runner and concurrency machinery.
+
+## Workspaces, data, and trust
+
+`inherit` uses the coordinator checkout, `share` provisions a Git worktree, and `branch` creates a local clone. Path and repository checks constrain provisioning and cleanup. Dirty managed workspaces receive conservative cleanup handling.
+
+The host injects `BSWARM_DATA_DIR` from `${PLUGIN_DATA}`. Standalone fallback is `~/.gemini/antigravity/better_agy_swarm`. The data root contains swarm history, roster files, worker logs, and session metadata. Global provider preferences live in `~/.gemini/config/better-agy-swarm/providers.json`, with optional plugin-data and repository overrides.
+
+Environment helpers strip internal host variables before launching external CLIs and redact recognized secrets from diagnostic data. Provider configuration and extra arguments are trusted executable configuration. Workers use the selected CLI's configured services and permissions. The [security policy](../SECURITY.md) describes private disclosure and relevant trust boundaries.
+
+## Verification
+
+~~~sh
+npm run test:gates
+npm test
+node --test test/gates/architecture-gates.test.mjs
+~~~
+
+Gate 1 checks package metadata, dependency constraints, and allowed imports. Gate 2 checks import layering. Gate 3 checks offline UI assets, script syntax, and the size budget. Gate 4 checks IDs, repository boundaries, environment hygiene, official manifests, the logo, MCP launch configuration, and skill/rule headers.
+
+The functional suite covers board semantics, provider discovery and adapters, division policy, mock CLI runs, installation, and standalone Sidecar HTTP. CI runs the same gate and suite commands on Ubuntu and Windows with Node.js 20 and 22.

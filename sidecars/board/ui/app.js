@@ -31,7 +31,6 @@
   const reqTheme = themes.findIndex(([id]) => id === params.get('theme'));
   if (reqTheme >= 0) localTheme = reqTheme;
   let userPinnedTheme = reqTheme >= 0 || themes.some(([id]) => id === savedThemeId);
-  let lastHostTheme = null;
   function clearHostInlineVars() {
     for (const key of hostClearVars) themeRoot.style.removeProperty(key);
   }
@@ -63,13 +62,7 @@
   }
   showTheme(...themes[localTheme]);
   themeButton.onclick = () => {
-    if (userPinnedTheme && lastHostTheme && localTheme === themes.length - 1) {
-      userPinnedTheme = false;
-      showTheme(lastHostTheme.palette, lastHostTheme.themeType, '跟随宿主', lastHostTheme.cssVariables);
-      try { localStorage.setItem(themeKey, 'host'); } catch {}
-      return;
-    }
-    localTheme = userPinnedTheme ? (localTheme + 1) % themes.length : 0;
+    localTheme = (localTheme + 1) % themes.length;
     userPinnedTheme = true;
     showTheme(...themes[localTheme]);
     try { localStorage.setItem(themeKey, themes[localTheme][0]); } catch {}
@@ -83,15 +76,16 @@
     const { theme, themeType, cssVariables } = ev.data.payload || {};
     if (themeType !== 'light' && themeType !== 'dark') return;
     if (!cssVariables || typeof cssVariables !== 'object' || Array.isArray(cssVariables)) return;
-    const palette = themeType === 'dark' && /warm/i.test(String(theme || '')) ? 'warm' : 'host';
-    lastHostTheme = { palette, themeType, cssVariables };
+    const isWarm = themeType === 'dark' && /warm/i.test(String(theme || ''));
+    const hostIdx = themeType === 'light' ? 2 : (isWarm ? 1 : 0);
     if (userPinnedTheme) {
       // sidecar_sdk/preload.js applies host vars on every theme-change; strip them when user pinned a local theme.
       clearHostInlineVars();
       clearPreloadBodyStyles();
       return;
     }
-    showTheme(palette, themeType, '跟随宿主', cssVariables);
+    localTheme = hostIdx;
+    showTheme(isWarm ? 'warm' : 'host', themeType, themes[hostIdx][2], cssVariables);
   });
   const reqTab = params.get('tab');
   const normalizedTab = reqTab === 'hive' ? 'graph' : reqTab;

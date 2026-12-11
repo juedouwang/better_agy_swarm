@@ -860,4 +860,9 @@ test('audit regressions: no-store headers, Sec-Fetch-Site rejection, delta overv
   writeFileSync(cfgPath, JSON.stringify({ providers: { codex: { enabled: false } } }));
   const detail = await api.getWorkerDetail({ swarmId, name: 'w1', include_diff: '0' });
   assert.equal(detail.member.name, 'w1');
+
+  // 6. Sidecar CSS defeats sidecar_sdk/preload.js inline body background and keeps translucent --sw-fill.
+  const cssText = readFileSync(path.join(root, 'sidecars/board/ui/styles.css'), 'utf8');
+  assert.match(cssText, /background:\s*var\(--sw-bg\)\s*!important/);
+  assert.match(cssText, /--sw-fill:\s*rgb\(var\(--edge-rgb\)\s*\/\s*\.075\)/);
 });

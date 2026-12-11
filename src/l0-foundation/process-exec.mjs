@@ -65,7 +65,7 @@ function directoryIndex(dir) {
     return emptyDirectory;
   }
   const cached = directoryIndexCache.get(dir);
-  if (cached && cached.mtimeMs === mtimeMs) return cached.names;
+  if (cached && cached.mtimeMs === mtimeMs && Math.abs(Date.now() - mtimeMs) >= 100) return cached.names;
   let names = emptyDirectory;
   try { names = new Set(readdirSync(dir).map(name => name.toLowerCase())); } catch {}
   directoryIndexCache.set(dir, { names, mtimeMs });

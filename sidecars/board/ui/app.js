@@ -21,19 +21,31 @@
     '--primary-foreground', '--link', '--error', '--warning', '--success', '--ag-cs-tonal-0',
     '--ag-cs-tonal-1', '--ag-cs-tonal-2', '--ag-cs-tonal-3', '--ag-cs-tonal-4', '--font-sans',
   ];
-  let localTheme = 0;
-  try { localTheme = Math.max(0, themes.findIndex(([id]) => id === localStorage.getItem(themeKey))); } catch {}
+  const hostClearVars = [
+    ...hostThemeVars, '--shell', '--body-background', '--sidebar', '--sidebar-muted',
+    '--sidebar-secondary', '--placeholder', '--accent', '--scrim',
+  ];
+  let savedThemeId = '';
+  try { savedThemeId = localStorage.getItem(themeKey) || ''; } catch {}
+  let localTheme = Math.max(0, themes.findIndex(([id]) => id === savedThemeId));
   const reqTheme = themes.findIndex(([id]) => id === params.get('theme'));
   if (reqTheme >= 0) localTheme = reqTheme;
+  let userPinnedTheme = reqTheme >= 0 || themes.some(([id]) => id === savedThemeId);
+  let lastHostTheme = null;
+  function clearHostInlineVars() {
+    for (const key of hostClearVars) themeRoot.style.removeProperty(key);
+  }
   function showTheme(palette, mode, label, vars) {
-    for (const key of hostThemeVars) {
-      const raw = vars && Object.hasOwn(vars, key) ? vars[key] : null;
-      const value = typeof raw === 'string' && raw.length <= 512 ? raw.trim() : '';
-      const valid = key === '--font-sans'
-        ? value && !/[();{}\\]/.test(value) && CSS.supports('font-family', value)
-        : value && !/[;{}\\]/.test(value) && !/\b(?:var|env|attr)\s*\(/i.test(value) && CSS.supports('color', value);
-      if (valid) themeRoot.style.setProperty(key, value);
-      else themeRoot.style.removeProperty(key);
+    clearHostInlineVars();
+    if (vars) {
+      for (const key of hostThemeVars) {
+        const raw = Object.hasOwn(vars, key) ? vars[key] : null;
+        const value = typeof raw === 'string' && raw.length <= 512 ? raw.trim() : '';
+        const valid = key === '--font-sans'
+          ? value && !/[();{}\\]/.test(value) && CSS.supports('font-family', value)
+          : value && !/[;{}\\]/.test(value) && !/\b(?:var|env|attr)\s*\(/i.test(value) && CSS.supports('color', value);
+        if (valid) themeRoot.style.setProperty(key, value);
+      }
     }
     themeRoot.dataset.palette = palette;
     themeRoot.dataset.theme = mode;
@@ -42,16 +54,30 @@
   }
   showTheme(...themes[localTheme]);
   themeButton.onclick = () => {
-    localTheme = (localTheme + 1) % themes.length;
+    if (userPinnedTheme && lastHostTheme && localTheme === themes.length - 1) {
+      userPinnedTheme = false;
+      showTheme(lastHostTheme.palette, lastHostTheme.themeType, '跟随宿主', lastHostTheme.cssVariables);
+      try { localStorage.setItem(themeKey, 'host'); } catch {}
+      return;
+    }
+    localTheme = userPinnedTheme ? (localTheme + 1) % themes.length : 0;
+    userPinnedTheme = true;
     showTheme(...themes[localTheme]);
     try { localStorage.setItem(themeKey, themes[localTheme][0]); } catch {}
   };
   window.addEventListener('message', ev => {
     if (window.parent === window || ev.source !== window.parent || ev.data?.type !== 'theme-change') return;
-    const { themeType, cssVariables } = ev.data.payload || {};
+    const { theme, themeType, cssVariables } = ev.data.payload || {};
     if (themeType !== 'light' && themeType !== 'dark') return;
     if (!cssVariables || typeof cssVariables !== 'object' || Array.isArray(cssVariables)) return;
-    showTheme('host', themeType, '跟随宿主', cssVariables);
+    const palette = themeType === 'dark' && /warm/i.test(String(theme || '')) ? 'warm' : 'host';
+    lastHostTheme = { palette, themeType, cssVariables };
+    if (userPinnedTheme) {
+      // sidecar_sdk/preload.js applies host vars on every theme-change; strip them when user pinned a local theme.
+      clearHostInlineVars();
+      return;
+    }
+    showTheme(palette, themeType, '跟随宿主', cssVariables);
   });
   const reqTab = params.get('tab');
   const normalizedTab = reqTab === 'hive' ? 'graph' : reqTab;

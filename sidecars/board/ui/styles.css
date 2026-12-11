@@ -38,15 +38,15 @@
 
   --sw-well: var(--ag-cs-tonal-0, var(--surface-0));
   --sw-bg: var(--background, var(--ag-cs-tonal-1, var(--surface-1)));
-  --sw-field: var(--content, var(--sw-well));
+  --sw-field: var(--ag-cs-tonal-0, var(--surface-0));
   --sw-card: var(--card, var(--ag-cs-tonal-2, var(--surface-2)));
   --sw-card-elev: var(--secondary, var(--ag-cs-tonal-3, var(--surface-3)));
   --sw-keycap-lip: var(--ag-cs-tonal-4, var(--surface-4));
   --sw-segment: var(--ag-cs-tonal-0, var(--segment-well));
-  --sw-fill: var(--muted, rgb(var(--edge-rgb) / .07));
-  --sw-line: var(--border, rgba(218,228,255,0.09));
+  --sw-fill: rgb(var(--edge-rgb) / .075);
+  --sw-line: color-mix(in srgb, var(--border, rgba(218,228,255,0.09)) 55%, rgb(var(--edge-rgb) / .11));
   --sw-line-soft: color-mix(in srgb, var(--sw-line), transparent 42%);
-  --sw-card-border: var(--card-border, rgb(var(--edge-rgb) / .15));
+  --sw-card-border: color-mix(in srgb, var(--card-border, rgb(var(--edge-rgb) / .15)) 45%, rgb(var(--edge-rgb) / .16));
   --sw-hover: rgb(var(--edge-rgb) / .055);
   --sw-press: rgb(var(--edge-rgb) / .105);
   --sw-sheen: inset 0 1px 0 var(--specular);
@@ -58,7 +58,7 @@
   --sw-fg-muted: var(--muted-foreground, var(--palette-muted));
   --sw-fg-faint: var(--palette-faint);
   --sw-primary: var(--primary, var(--palette-primary));
-  --sw-primary-fg: var(--primary-foreground, var(--palette-primary-fg));
+  --sw-primary-fg: var(--palette-primary-fg);
   --sw-link: var(--link, var(--sw-primary));
   --sw-sky: var(--link, var(--palette-sky));
   --sw-optical: linear-gradient(100deg, var(--sw-primary), var(--sw-sky));
@@ -125,9 +125,9 @@
 html, body {
   margin: 0;
   overflow-x: clip;
-  background: var(--sw-bg);
-  color: var(--sw-fg);
-  font: var(--text-sm)/1.55 var(--sw-font);
+  background: var(--sw-bg) !important;
+  color: var(--sw-fg) !important;
+  font: var(--text-sm)/1.55 var(--sw-font) !important;
   -webkit-font-smoothing: antialiased;
 }
 

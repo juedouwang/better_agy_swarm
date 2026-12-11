@@ -923,73 +923,154 @@
     </section>`;
   }
 
-  function orthoDispatchPath(x1, y1, yBus, x2, y2, workerToCoord = false) {
-    const startX = workerToCoord ? x2 : x1;
-    const startY = workerToCoord ? y2 : y1;
-    const endX = workerToCoord ? x1 : x2;
-    const endY = workerToCoord ? y1 : y2;
-    if (Math.abs(endX - startX) < 6) {
-      return `M${startX},${startY} L${endX},${endY}`;
+  function regularHexPath(cx, cy, r, cornerR = 6) {
+    const pts = [];
+    for (let i = 0; i < 6; i++) {
+      const rad = ((-90 + i * 60) * Math.PI) / 180;
+      pts.push([cx + r * Math.cos(rad), cy + r * Math.sin(rad)]);
     }
-    const maxR1 = Math.max(1, Math.abs(yBus - startY) * 0.45);
-    const maxR2 = Math.max(1, Math.abs(endY - yBus) * 0.45);
-    const r = Math.max(2, Math.min(9, Math.abs(endX - startX) / 2, maxR1, maxR2));
-    const sy1 = yBus >= startY ? 1 : -1;
-    const sy2 = endY >= yBus ? 1 : -1;
-    const sx = endX > startX ? 1 : -1;
-    return `M${startX},${startY} V${(yBus - sy1 * r).toFixed(1)} Q${startX},${yBus.toFixed(1)} ${(startX + sx * r).toFixed(1)},${yBus.toFixed(1)} H${(endX - sx * r).toFixed(1)} Q${endX},${yBus.toFixed(1)} ${endX},${(yBus + sy2 * r).toFixed(1)} V${endY}`;
+    let d = '';
+    for (let i = 0; i < 6; i++) {
+      const prev = pts[(i + 5) % 6];
+      const curr = pts[i];
+      const next = pts[(i + 1) % 6];
+      const v1x = prev[0] - curr[0], v1y = prev[1] - curr[1];
+      const v2x = next[0] - curr[0], v2y = next[1] - curr[1];
+      const l1 = Math.hypot(v1x, v1y), l2 = Math.hypot(v2x, v2y);
+      const p1x = curr[0] + (v1x / l1) * cornerR;
+      const p1y = curr[1] + (v1y / l1) * cornerR;
+      const p2x = curr[0] + (v2x / l2) * cornerR;
+      const p2y = curr[1] + (v2y / l2) * cornerR;
+      d += (i === 0 ? `M${p1x.toFixed(1)},${p1y.toFixed(1)}` : ` L${p1x.toFixed(1)},${p1y.toFixed(1)}`);
+      d += ` Q${curr[0].toFixed(1)},${curr[1].toFixed(1)} ${p2x.toFixed(1)},${p2y.toFixed(1)}`;
+    }
+    return `${d} Z`;
+  }
+
+  const NODE_HEX_OUTER = regularHexPath(56, 64, 61.5, 7);
+  const NODE_HEX_INNER = regularHexPath(56, 64, 55.5, 5.5);
+
+  function compactHexModel(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    return s
+      .replace(/^(?:codex-gpt-|codex-|claude-|antigravity-|opencode-|dsh-|pi-)/i, '')
+      .replace(/^Antigravity$/i, 'AGY');
+  }
+
+  const HEX_NEIGHBORS = [[-1, 0], [1, 0], [0, -1], [1, -1], [-1, 1], [0, 1]];
+  const HEX_SPIRAL_DIRS = [[1, -1], [1, 0], [0, 1], [-1, 1], [-1, 0], [0, -1]];
+
+  function axialRingSlots(count) {
+    const out = [];
+    for (const cell of HEX_NEIGHBORS) {
+      if (out.length >= count) return out;
+      out.push(cell);
+    }
+    for (let ring = 2; out.length < count && ring <= 5; ring++) {
+      let q = -ring, r = 0;
+      for (const [dq, dr] of HEX_SPIRAL_DIRS) {
+        for (let step = 0; step < ring && out.length < count; step++) {
+          out.push([q, r]);
+          q += dq;
+          r += dr;
+        }
+      }
+    }
+    return out;
   }
 
   function computeTacticalLayout(members, narrow) {
     const coord = members.find(m => m.name === 'coordinator' || m.role === 'coordinator');
     const workers = members.filter(m => m !== coord);
     const workerCount = workers.length;
-    const tier = workerCount <= 8 ? 1 : workerCount <= 24 ? 2 : 3;
+    const tier = workerCount <= 6 ? 1 : workerCount <= 18 ? 2 : 3;
 
     const w = narrow ? NARROW_W : WIDE_W;
+    const hexR = narrow
+      ? (tier === 1 ? 46 : tier === 2 ? 36 : 28)
+      : (tier === 1 ? 64 : tier === 2 ? 50 : 38);
+    const gap = narrow
+      ? (tier === 1 ? 8 : tier === 2 ? 6 : 5)
+      : (tier === 1 ? 12 : tier === 2 ? 10 : 8);
+    const hexW = Math.sqrt(3) * hexR;
+    const hexH = 2 * hexR;
+    const dx = hexW + gap;
+    const dy = 1.5 * hexR + gap * (Math.sqrt(3) / 2);
+
+    const occupied = new Map();
+    const axialOf = new Map();
+    if (coord) {
+      occupied.set('0,0', coord.name);
+      axialOf.set(coord.name, [0, 0]);
+    }
+    const slots = axialRingSlots(workerCount);
+    workers.forEach((m, idx) => {
+      const [q, r] = slots[idx] || [0, 0];
+      occupied.set(`${q},${r}`, m.name);
+      axialOf.set(m.name, [q, r]);
+    });
+
+    // Compute vertical bounds (include symmetric bottom ghost row for 1..4 workers so Queen stays centered)
+    let minR = 0, maxR = 0;
+    for (const [, r] of axialOf.values()) {
+      if (r < minR) minR = r;
+      if (r > maxR) maxR = r;
+    }
+    if (tier === 1 && workerCount > 0 && maxR < 1) maxR = 1;
+    if (tier === 1 && workerCount > 0 && minR > -1) minR = -1;
+
+    const padY = narrow ? 20 : 24;
     const cx = w / 2;
-    const coordY = narrow ? (tier === 1 ? 58 : 50) : (tier === 1 ? 66 : tier === 2 ? 58 : 50);
-    const maxCols = narrow ? 2 : (tier === 1 ? 4 : tier === 2 ? 5 : 6);
-    const rowStart = narrow ? (tier === 1 ? 184 : tier === 2 ? 164 : 146) : (tier === 1 ? 206 : tier === 2 ? 186 : 162);
-    const rowStep = narrow ? (tier === 1 ? 116 : tier === 2 ? 98 : 80) : (tier === 1 ? 132 : tier === 2 ? 114 : 94);
-    const cardHalfH = narrow ? (tier === 1 ? 44 : tier === 2 ? 38 : 32) : (tier === 1 ? 46 : tier === 2 ? 40 : 34);
-    const cardHalfW = narrow ? (tier === 1 ? 86 : tier === 2 ? 74 : 62) : (tier === 1 ? 94 : tier === 2 ? 78 : 64);
-    const totalRows = workerCount ? Math.ceil(workerCount / maxCols) : 0;
-    const bottomPad = narrow ? (tier === 3 ? 56 : 88) : (tier === 3 ? 68 : 108);
-    const h = totalRows ? (rowStart + (totalRows - 1) * rowStep + bottomPad) : (narrow ? 156 : 176);
+    const coordY = padY + (-minR) * dy + hexR;
+    const h = Math.round(padY * 2 + (maxR - minR) * dy + hexH);
 
     const pos = new Map();
     const rowOf = new Map();
     const colOf = new Map();
-    const rowSlices = [];
-    if (coord) {
-      pos.set(coord.name, { x: cx, y: coordY });
-      rowOf.set(coord.name, -1);
-      colOf.set(coord.name, 0);
+    const toPixel = (q, r) => ({
+      x: Math.round((cx + dx * (q + r / 2)) * 10) / 10,
+      y: Math.round((coordY + dy * r) * 10) / 10,
+    });
+    for (const [name, [q, r]] of axialOf.entries()) {
+      pos.set(name, toPixel(q, r));
+      rowOf.set(name, r);
+      colOf.set(name, q);
     }
 
-    for (let r = 0; r < totalRows; r++) {
-      const slice = workers.slice(r * maxCols, (r + 1) * maxCols);
-      const pitch = narrow
-        ? 204
-        : (tier === 1 ? (slice.length <= 3 ? 232 : 210) : tier === 2 ? 166 : 138);
-      const startX = cx - ((slice.length - 1) * pitch) / 2;
-      const y = rowStart + r * rowStep;
-      rowSlices.push({ row: r, y, items: slice });
-      slice.forEach((m, idx) => {
-        pos.set(m.name, { x: Math.round(startX + idx * pitch), y });
-        rowOf.set(m.name, r);
-        colOf.set(m.name, idx);
-      });
+    // Perimeter empty ghost hex cells (organic honeycomb silhouette)
+    const ghostMap = new Map();
+    const ghostCap = tier === 1 ? (narrow ? 6 : 10) : tier === 2 ? 6 : 0;
+    if (ghostCap > 0) {
+      for (const [q, r] of axialOf.values()) {
+        for (const [dq, dr] of HEX_NEIGHBORS) {
+          const nq = q + dq, nr = r + dr;
+          const k = `${nq},${nr}`;
+          if (occupied.has(k) || ghostMap.has(k)) continue;
+          const pt = toPixel(nq, nr);
+          if (pt.x < hexW / 2 + 8 || pt.x > w - hexW / 2 - 8 || pt.y < hexR + 6 || pt.y > h - hexR - 6) continue;
+          const ringDist = Math.max(Math.abs(nq), Math.abs(nr), Math.abs(nq + nr));
+          ghostMap.set(k, { q: nq, r: nr, x: pt.x, y: pt.y, prio: ringDist === 1 ? 0 : 1 });
+        }
+      }
     }
+    const ghostCells = [...ghostMap.values()]
+      .sort((a, b) => a.prio - b.prio || Math.abs(a.x - cx) - Math.abs(b.x - cx) || a.y - b.y)
+      .slice(0, ghostCap);
 
+    const rowSlices = workerCount ? [{ row: 0, y: coordY, items: workers }] : [];
     const budgets = tier === 1
       ? { peerCap: 6, labelCap: narrow ? 2 : 6, stripCap: 8, depCap: 6, selectedOnly: false }
       : tier === 2
         ? { peerCap: 4, labelCap: narrow ? 2 : 4, stripCap: 6, depCap: 4, selectedOnly: false }
         : { peerCap: 3, labelCap: narrow ? 2 : 3, stripCap: 4, depCap: 3, selectedOnly: true };
 
-    return { w, h, cx, coordY, cardHalfH, cardHalfW, tier, narrow, totalRows, rowSlices, pos, rowOf, colOf, budgets };
+    return {
+      w, h, cx, coordY, hexR, hexW, hexH,
+      cardHalfH: hexR, cardHalfW: hexW / 2,
+      tier, narrow, totalRows: maxR - minR + 1, rowSlices, ghostCells,
+      pos, rowOf, colOf, budgets,
+    };
   }
 
   function edgeCounts(snap, opts = {}) {
@@ -1315,71 +1396,50 @@
       peerActiveSet.add(p.b);
     }
 
-    // Build SVG layer: Orthogonal Coord circuit traces + Peer arcs + Dep arrows + Directional Flow Pulse
+    // Build SVG layer: Ghost Honeycomb Perimeter + Coord Radial Links + Outward Peer Arcs + Dep Arrows
     if (svgEl) {
-      const { w, h, cx, coordY, cardHalfH, rowSlices } = dims;
+      const { w, h, cx, coordY, hexR, cardHalfH, rowSlices, ghostCells = [] } = dims;
       svgEl.setAttribute('viewBox', `0 0 ${w} ${h}`);
       const pCoord = pos.get('coordinator') || { x: cx, y: coordY };
       const tethers = [];
       const pulsePaths = [];
 
+      const ghostHtml = ghostCells.map(g =>
+        `<path class="hv-ghost-hex" d="${regularHexPath(g.x, g.y, hexR, Math.max(4, hexR * 0.11))}" fill="none"/>`
+      ).join('');
+
       const latestSender = latestComm ? String(latestComm.agent ?? latestComm.sender ?? '') : '';
       const latestTargets = latestComm ? explicitTargetsOf(latestComm, latestSender) : [];
 
       if (!isPeerMode && rowSlices.length) {
-        const busPoints = rowSlices.map(rs => rs.y - cardHalfH - (dims.tier === 1 ? 20 : 14));
-        for (let rIdx = 0; rIdx < rowSlices.length; rIdx++) {
-          const rs = rowSlices[rIdx];
-          const yBus = busPoints[rIdx];
-          for (const item of rs.items) {
-            const pw = pos.get(item.name);
-            if (!pw) continue;
-            if (isIssuesMode && !issueCore.has(item.name)) continue;
-            linkAdj('coordinator', item.name);
-            const cp = evidence.coordMap.get(item.name);
-            const rec = stInfo.members[item.name];
-            const isWorking = rec?.visualState === 'working';
-            const isSel = isPairSelected(focus, 'coordinator', item.name) || focusTouches(item.name);
-            const y1 = pCoord.y + cardHalfH;
-            const y2 = pw.y - cardHalfH;
-            const pathD = dims.tier === 1
-              ? orthoDispatchPath(pCoord.x, y1, yBus, pw.x, y2, false)
-              : (rIdx === 0
-                  ? orthoDispatchPath(pCoord.x, y1, yBus, pw.x, y2, false)
-                  : `M${pw.x},${yBus} L${pw.x},${y2}`);
-            const stroke = isIssuesMode
-              ? 'var(--sw-honey)'
-              : isSel
-                ? 'var(--sw-primary)'
-                : (cp ? 'rgba(148,163,184,0.36)' : 'rgba(148,163,184,0.13)');
-            const strokeOp = isIssuesMode ? ' stroke-opacity="0.72"' : '';
-            const sw = isSel ? 1.85 : (cp ? 1.2 : 0.95);
-            tethers.push(`<g class="hv-edge${isSel ? ' is-selected' : ''}" data-edge-a="coordinator" data-edge-b="${esc(item.name)}" data-edge-seq="${cp?.lastSeq || ''}">
-              <path d="${pathD}" fill="none" stroke="transparent" stroke-width="14"/>
-              <path class="hv-edge-vis" d="${pathD}" fill="none" stroke="${stroke}"${strokeOp} stroke-width="${sw}" stroke-linecap="round"/>
-              <circle cx="${pw.x}" cy="${y2}" r="2.4" fill="${isSel ? 'var(--sw-primary)' : (cp ? 'rgba(148,163,184,0.62)' : 'rgba(148,163,184,0.28)')}"/>
-            </g>`);
+        for (const item of rowSlices[0].items) {
+          const pw = pos.get(item.name);
+          if (!pw) continue;
+          if (isIssuesMode && !issueCore.has(item.name)) continue;
+          linkAdj('coordinator', item.name);
+          const cp = evidence.coordMap.get(item.name);
+          const rec = stInfo.members[item.name];
+          const isWorking = rec?.visualState === 'working';
+          const isSel = isPairSelected(focus, 'coordinator', item.name) || focusTouches(item.name);
+          const pathD = `M${pCoord.x},${pCoord.y} L${pw.x},${pw.y}`;
+          const stroke = isIssuesMode
+            ? 'var(--sw-honey)'
+            : isSel
+              ? 'var(--sw-primary)'
+              : (cp ? 'rgba(148,163,184,0.42)' : 'rgba(148,163,184,0.16)');
+          const strokeOp = isIssuesMode ? ' stroke-opacity="0.72"' : '';
+          const sw = isSel ? 2.1 : (cp ? 1.45 : 1.05);
+          tethers.push(`<g class="hv-edge${isSel ? ' is-selected' : ''}" data-edge-a="coordinator" data-edge-b="${esc(item.name)}" data-edge-seq="${cp?.lastSeq || ''}">
+            <path d="${pathD}" fill="none" stroke="transparent" stroke-width="14"/>
+            <path class="hv-edge-vis" d="${pathD}" fill="none" stroke="${stroke}"${strokeOp} stroke-width="${sw}" stroke-linecap="round"/>
+          </g>`);
 
-            const isLatestUp = latestSender === item.name && latestTargets.includes('coordinator');
-            const isLatestDown = latestSender === 'coordinator' && latestTargets.includes(item.name);
-            if (!isIssuesMode && (isLatestUp || isLatestDown || (stInfo.live && !snap?.closed && isWorking))) {
-              const flowD = dims.tier === 1
-                ? orthoDispatchPath(pCoord.x, y1, yBus, pw.x, y2, isLatestUp)
-                : `M${pw.x},${isLatestUp ? y2 : yBus} L${pw.x},${isLatestUp ? yBus : y2}`;
-              pulsePaths.push(`<path class="hv-flow-pulse" d="${flowD}" fill="none"/>`);
-            }
+          const isLatestUp = latestSender === item.name && latestTargets.includes('coordinator');
+          const isLatestDown = latestSender === 'coordinator' && latestTargets.includes(item.name);
+          if (!isIssuesMode && (isLatestUp || isLatestDown || (stInfo.live && !snap?.closed && isWorking))) {
+            const flowD = isLatestUp ? `M${pw.x},${pw.y} L${pCoord.x},${pCoord.y}` : pathD;
+            pulsePaths.push(`<path class="hv-flow-pulse" d="${flowD}" fill="none"/>`);
           }
-          if (dims.tier > 1 && !isIssuesMode) {
-            const xs = rs.items.map(item => pos.get(item.name)?.x).filter(Number.isFinite);
-            if (xs.length) {
-              const minX = Math.min(pCoord.x, ...xs);
-              const maxX = Math.max(pCoord.x, ...xs);
-              tethers.unshift(`<line x1="${minX}" y1="${yBus}" x2="${maxX}" y2="${yBus}" stroke="rgba(148,163,184,0.22)" stroke-width="1"/>`);
-            }
-          }
-        }
-        if (dims.tier > 1 && !isIssuesMode) {
-          tethers.unshift(`<line x1="${pCoord.x}" y1="${pCoord.y + cardHalfH}" x2="${pCoord.x}" y2="${busPoints[busPoints.length - 1]}" stroke="rgba(148,163,184,0.22)" stroke-width="1.15"/>`);
         }
       }
 
@@ -1417,77 +1477,26 @@
         if (!p1 || !p2) continue;
         linkAdj(pair.a, pair.b);
 
-        const r1 = rowOf.get(pair.a) ?? 0;
-        const r2 = rowOf.get(pair.b) ?? 0;
-        const c1 = colOf.get(pair.a) ?? 0;
-        const c2 = colOf.get(pair.b) ?? 0;
         const isSel = isPairSelected(focus, pair.a, pair.b) || (focusMember && (pair.a === focusMember || pair.b === focusMember));
         const lane = idx % 3;
 
-        let pathD, dirPathD, lx, ly;
-        const aIsStart = r1 === r2 ? (p1.x <= p2.x) : (r1 < r2);
+        // Outward honeycomb arc bowing cleanly away from Queen center (or downward if spanning across Queen)
+        const midX = (p1.x + p2.x) / 2;
+        const midY = (p1.y + p2.y) / 2;
+        const vx = midX - pCoord.x;
+        const vy = midY - pCoord.y;
+        const distCenter = Math.hypot(vx, vy);
+        const acrossQueen = distCenter < hexR * 0.9;
+        const ux = acrossQueen ? 0 : (vx / distCenter);
+        const uy = acrossQueen ? 1 : (vy / distCenter);
+        const bow = acrossQueen ? (hexR * 2.55 + lane * 22) : (hexR * 1.15 + lane * 18);
+        const ctrlX = Math.max(32, Math.min(w - 32, midX + ux * bow));
+        const ctrlY = Math.max(24, Math.min(h - 24, midY + uy * bow));
         const lastIsA = pair.lastSender === pair.a;
-        const orientDir = (sx, sy, cx1, cy1, cx2, cy2, ex, ey, quad = false) => {
-          const forward = lastIsA === aIsStart;
-          if (quad) return forward ? `M${sx},${sy} Q${cx1},${cy1} ${ex},${ey}` : `M${ex},${ey} Q${cx1},${cy1} ${sx},${sy}`;
-          return forward ? `M${sx},${sy} C${cx1},${cy1} ${cx2},${cy2} ${ex},${ey}` : `M${ex},${ey} C${cx2},${cy2} ${cx1},${cy1} ${sx},${sy}`;
-        };
-
-        if (r1 === r2) {
-          const sx = p1.x <= p2.x ? p1.x : p2.x;
-          const ex = p1.x <= p2.x ? p2.x : p1.x;
-          const midX = (sx + ex) / 2;
-          const bowBelow = Math.abs(c1 - c2) > 1 || (r1 === 0 && !narrow);
-          if (bowBelow) {
-            const yBot = p1.y + cardHalfH;
-            const ctrlY = yBot + (narrow ? 34 : 50) + lane * 14;
-            pathD = `M${sx},${yBot} Q${midX.toFixed(1)},${ctrlY.toFixed(1)} ${ex},${yBot}`;
-            dirPathD = orientDir(sx, yBot, midX.toFixed(1), ctrlY.toFixed(1), 0, 0, ex, yBot, true);
-            lx = midX;
-            ly = 0.5 * yBot + 0.5 * ctrlY;
-          } else {
-            const yTop = p1.y - cardHalfH;
-            const ctrlY = yTop - (narrow ? 28 : 36) - lane * 12;
-            pathD = `M${sx},${yTop} Q${midX.toFixed(1)},${ctrlY.toFixed(1)} ${ex},${yTop}`;
-            dirPathD = orientDir(sx, yTop, midX.toFixed(1), ctrlY.toFixed(1), 0, 0, ex, yTop, true);
-            lx = midX;
-            ly = 0.5 * yTop + 0.5 * ctrlY;
-          }
-        } else if (Math.abs(r1 - r2) === 1) {
-          const upper = r1 < r2 ? p1 : p2;
-          const lower = r1 < r2 ? p2 : p1;
-          if (narrow && Math.abs(upper.x - lower.x) >= 40) {
-            const goLeft = upper.x < cx || (upper.x === cx && lower.x < cx);
-            const cardHalfW = 89;
-            const xStart = goLeft ? (upper.x - 24) : (upper.x + 24);
-            const yStart = upper.y + cardHalfH;
-            const xSide = goLeft ? (lower.x - cardHalfW) : (lower.x + cardHalfW);
-            const ySide = lower.y;
-            const ctrlX = goLeft ? Math.max(18, Math.min(xStart, xSide) - 24) : Math.min(w - 18, Math.max(xStart, xSide) + 24);
-            const ctrlY = (yStart + ySide) / 2 + lane * 6;
-            pathD = `M${xStart},${yStart} Q${ctrlX.toFixed(1)},${ctrlY.toFixed(1)} ${xSide},${ySide}`;
-            dirPathD = orientDir(xStart, yStart, ctrlX.toFixed(1), ctrlY.toFixed(1), 0, 0, xSide, ySide, true);
-            lx = 0.25 * xStart + 0.5 * ctrlX + 0.25 * xSide;
-            ly = 0.25 * yStart + 0.5 * ctrlY + 0.25 * ySide;
-          } else {
-            const y1 = upper.y + cardHalfH;
-            const y2 = lower.y - cardHalfH;
-            const midY = (y1 + y2) / 2 + (lane - 1) * 6;
-            pathD = `M${upper.x},${y1} C${upper.x},${midY.toFixed(1)} ${lower.x},${midY.toFixed(1)} ${lower.x},${y2}`;
-            dirPathD = orientDir(upper.x, y1, upper.x, midY.toFixed(1), lower.x, midY.toFixed(1), lower.x, y2, false);
-            lx = (upper.x + lower.x) / 2;
-            ly = midY;
-          }
-        } else {
-          const leftSide = ((p1.x + p2.x) / 2) < cx;
-          const gx = leftSide ? (14 + lane * 8) : (w - 14 - lane * 8);
-          const x1 = leftSide ? (p1.x - (narrow ? 68 : 78)) : (p1.x + (narrow ? 68 : 78));
-          const x2 = leftSide ? (p2.x - (narrow ? 68 : 78)) : (p2.x + (narrow ? 68 : 78));
-          pathD = `M${x1},${p1.y} C${gx},${p1.y} ${gx},${p2.y} ${x2},${p2.y}`;
-          dirPathD = orientDir(x1, p1.y, gx, p1.y, gx, p2.y, x2, p2.y, false);
-          lx = 0.125 * x1 + 0.75 * gx + 0.125 * x2;
-          ly = (p1.y + p2.y) / 2;
-        }
+        const pathD = `M${p1.x},${p1.y} Q${ctrlX.toFixed(1)},${ctrlY.toFixed(1)} ${p2.x},${p2.y}`;
+        const dirPathD = lastIsA ? pathD : `M${p2.x},${p2.y} Q${ctrlX.toFixed(1)},${ctrlY.toFixed(1)} ${p1.x},${p1.y}`;
+        const lx = 0.25 * p1.x + 0.5 * ctrlX + 0.25 * p2.x;
+        const ly = 0.25 * p1.y + 0.5 * ctrlY + 0.25 * p2.y;
 
         const hot = isSel || idx === 0;
         const stroke = isSel || hot ? 'var(--sw-peer)' : 'var(--sw-primary)';
@@ -1552,12 +1561,13 @@
 
       svgEl.innerHTML = `<defs>
         <pattern id="hv-hex-grid" width="48" height="27.71" patternUnits="userSpaceOnUse">
-          <path d="M0,13.86 L8,0 H24 L32,13.86 H48 M32,13.86 L24,27.71 M0,13.86 L8,27.71" fill="none" stroke="currentColor" stroke-opacity="0.065" stroke-width="0.85"/>
+          <path d="M0,13.86 L8,0 H24 L32,13.86 H48 M32,13.86 L24,27.71 M0,13.86 L8,27.71" fill="none" stroke="currentColor" stroke-opacity="0.045" stroke-width="0.8"/>
         </pattern>
         <marker id="hv-dot-peer" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="4.5" markerHeight="4.5"><circle cx="4" cy="4" r="2.8" fill="var(--sw-peer)"/></marker>
         <marker id="hv-arrow-wait" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse"><path d="M0,1 L10,5 L0,9 z" fill="var(--sw-honey)"/></marker>
       </defs>
       <rect width="${w}" height="${h}" fill="url(#hv-hex-grid)" pointer-events="none"/>
+      ${ghostHtml}
       ${tethers.join('')}
       ${peerArcs.join('')}
       ${pulsePaths.join('')}
@@ -1566,17 +1576,10 @@
       <text x="${w - 14}" y="15" text-anchor="end" fill="currentColor" opacity="0.52" font-size="10.5" font-family="var(--sw-mono)" font-weight="500">${done}/${total} 已完成</text>`;
     }
 
-    // Latest brief/message whisper lookup per worker (Tier 1 wide only)
-    const lastTextByWorker = new Map();
-    if (dims.tier === 1 && !narrow) {
-      for (const msg of msgs) {
-        const sdr = String(msg.agent ?? msg.sender ?? '');
-        if (sdr && sdr !== 'coordinator' && msg.text) lastTextByWorker.set(sdr, cleanSnippet(msg.text, 22));
-      }
-    }
-
     if (beesEl) {
-      const { w, h, cx, coordY } = dims;
+      const { w, h, cx, coordY, hexW, hexH } = dims;
+      const wPct = `${((hexW / w) * 100).toFixed(3)}%`;
+      const hPct = `${((hexH / h) * 100).toFixed(3)}%`;
       beesEl.innerHTML = '';
       for (const m of members) {
         const isCoord = m.name === 'coordinator' || m.role === 'coordinator';
@@ -1604,18 +1607,21 @@
           : (m.variant || ENGINE_LABEL[m.engine] || m.engine || 'worker');
         const deptInfo = !isCoord && m.department && DEPT_META[m.department] ? DEPT_META[m.department] : null;
         const specialty = !isCoord ? m.slotLabel : '';
-        const deptTagHtml = deptInfo ? `<span class="hv-dept-tag is-${deptInfo.cls}">${esc(deptInfo.short)}</span>` : '';
-        const metaLine = [specialty, subText].filter(Boolean).join(' · ');
+        const badgeLabel = specialty ? specialty.slice(0, 4) : (deptInfo?.short || '');
+        const deptTagHtml = badgeLabel ? `<span class="hv-dept-tag${deptInfo ? ` is-${deptInfo.cls}` : ''}">${esc(badgeLabel)}</span>` : '';
+        const shortSub = compactHexModel(subText);
         const titleParts = [`@${m.name}`, deptInfo?.label, specialty, stText, subText].filter(Boolean);
         if (rec.note) titleParts.push(cleanSnippet(rec.note, 80));
         btn.title = titleParts.join(' · ');
 
-        const spriteSz = dims.tier === 3 ? 'xs' : 'sm';
-        const displayName = isCoord ? 'Coordinator' : m.name;
-        const hexSvg = `<svg class="hv-hex-bg" viewBox="0 0 200 104" preserveAspectRatio="none" aria-hidden="true"><path class="hv-hex-poly" d="M34,2 H166 Q173,2 176.8,8 L195.2,46 Q198,52 195.2,58 L176.8,96 Q173,102 166,102 H34 Q27,102 23.2,96 L4.8,58 Q2,52 4.8,46 L23.2,8 Q27,2 34,2 Z"/>${isCoord ? '<path class="hv-hex-inner" d="M37,6 H163 Q168.5,6 171.8,11 L189.5,47 Q192.5,52 189.5,57 L171.8,93 Q168.5,98 163,98 H37 Q31.5,98 28.2,93 L10.5,57 Q7.5,52 10.5,47 L28.2,11 Q31.5,6 37,6 Z" fill="none"/>' : ''}<path class="hv-hex-rim" d="M36,3.5 H164" fill="none"/></svg>`;
+        const spriteSz = dims.tier === 1 ? 'sm' : 'xs';
+        const displayName = isCoord ? '蜂王' : m.name;
+        const hexSvg = `<svg class="hv-hex-bg" viewBox="0 0 112 128" preserveAspectRatio="xMidYMid meet" aria-hidden="true"><path class="hv-hex-poly" d="${NODE_HEX_OUTER}"/>${isCoord ? `<path class="hv-hex-inner" d="${NODE_HEX_INNER}" fill="none"/>` : ''}</svg>`;
         btn.style.left = `${((p.x / w) * 100).toFixed(2)}%`;
         btn.style.top = `${((p.y / h) * 100).toFixed(2)}%`;
-        btn.innerHTML = `${hexSvg}<span class="hv-bee-inner"><span class="hv-bee-top"><span class="hv-bee-av">${spriteHtml(m, st, spriteSz)}</span>${deptTagHtml}</span><span class="hv-bee-name">${esc(displayName)}</span>${dims.tier < 3 ? `<span class="hv-bee-sub" title="${esc(metaLine)}">${esc(metaLine)}</span>` : ''}<span class="hv-bee-st"><i class="hv-st-dot" aria-hidden="true"></i>${esc(stText)}</span></span>`;
+        btn.style.width = wPct;
+        btn.style.height = hPct;
+        btn.innerHTML = `${hexSvg}<span class="hv-bee-inner"><span class="hv-bee-av">${spriteHtml(m, st, spriteSz)}</span><span class="hv-bee-name">${esc(displayName)}</span>${dims.tier < 3 ? `<span class="hv-bee-sub-row">${deptTagHtml}<span class="hv-bee-sub" title="${esc([specialty, subText].filter(Boolean).join(' · '))}">${esc(shortSub)}</span></span>` : ''}<span class="hv-bee-st"><i class="hv-st-dot" aria-hidden="true"></i>${esc(stText)}</span></span>`;
         beesEl.appendChild(btn);
       }
     }

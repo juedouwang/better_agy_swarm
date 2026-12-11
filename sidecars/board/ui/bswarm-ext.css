@@ -3,6 +3,8 @@
   display: flex;
   min-height: 100vh;
   align-items: stretch;
+  background: var(--sw-bg);
+  color: var(--sw-fg);
 }
 .bs-shell > .board {
   flex: 1 1 auto;

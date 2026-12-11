@@ -35,8 +35,17 @@
   function clearHostInlineVars() {
     for (const key of hostClearVars) themeRoot.style.removeProperty(key);
   }
+  function clearPreloadBodyStyles() {
+    if (!document.body) return;
+    document.body.style.removeProperty('background');
+    document.body.style.removeProperty('color');
+    document.body.style.removeProperty('font-family');
+  }
+  clearPreloadBodyStyles();
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', clearPreloadBodyStyles, { once: true });
   function showTheme(palette, mode, label, vars) {
     clearHostInlineVars();
+    clearPreloadBodyStyles();
     if (vars) {
       for (const key of hostThemeVars) {
         const raw = Object.hasOwn(vars, key) ? vars[key] : null;
@@ -66,7 +75,11 @@
     try { localStorage.setItem(themeKey, themes[localTheme][0]); } catch {}
   };
   window.addEventListener('message', ev => {
-    if (window.parent === window || ev.source !== window.parent || ev.data?.type !== 'theme-change') return;
+    if (ev.data?.type !== 'theme-change') return;
+    if (window.parent === window || ev.source !== window.parent) {
+      if (userPinnedTheme) { clearHostInlineVars(); clearPreloadBodyStyles(); }
+      return;
+    }
     const { theme, themeType, cssVariables } = ev.data.payload || {};
     if (themeType !== 'light' && themeType !== 'dark') return;
     if (!cssVariables || typeof cssVariables !== 'object' || Array.isArray(cssVariables)) return;
@@ -75,6 +88,7 @@
     if (userPinnedTheme) {
       // sidecar_sdk/preload.js applies host vars on every theme-change; strip them when user pinned a local theme.
       clearHostInlineVars();
+      clearPreloadBodyStyles();
       return;
     }
     showTheme(palette, themeType, '跟随宿主', cssVariables);

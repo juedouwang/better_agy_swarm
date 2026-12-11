@@ -759,13 +759,28 @@ function preloadScript(conversationId, token = '') {
   return `(() => {\n  const token = ${JSON.stringify(token)};\n  const sidecar = {\n    conversationId: ${JSON.stringify(conversationId)},\n    fetch: (url, options = {}) => {\n      const headers = new Headers(options.headers || {});\n      const method = String(options.method || 'GET').toUpperCase();\n      if (token && !['GET', 'HEAD', 'OPTIONS'].includes(method)) headers.set('X-Bswarm-Token', token);\n      return window.fetch(url, { ...options, headers, credentials: 'same-origin' });\n    },\n  };\n  window.sidecar = Object.assign(window.sidecar || {}, sidecar);\n})();\n`;
 }
 
+function assetStamp(file) {
+  const target = path.join(uiDir, file);
+  let stat;
+  try { stat = statSync(target); } catch { return '0'; }
+  return `${Math.trunc(stat.mtimeMs)}-${stat.size}`;
+}
+
+function renderIndexHtml() {
+  let html = assetContents('index.html');
+  for (const [route, [file]] of Object.entries(STATIC)) {
+    html = html.replace(`"${route}"`, `"${route}?v=${assetStamp(file)}"`);
+  }
+  return html;
+}
+
 const NO_STORE_HEADERS = {
   'Cache-Control': 'no-store',
   'X-Content-Type-Options': 'nosniff',
 };
 
 function registerRoutes(app, api, { SidecarResponse }) {
-  app.page('/', () => new SidecarResponse(assetContents('index.html'), {
+  app.page('/', () => new SidecarResponse(renderIndexHtml(), {
     contentType: 'text/html; charset=utf-8',
     headers: NO_STORE_HEADERS,
   }));
@@ -805,7 +820,7 @@ export function createStandaloneServer({ env = process.env, api = createBoardApi
         }
       }
       const url = new URL(req.url, `http://${host}`);
-      if (url.pathname === '/' && req.method === 'GET') return send(200, 'text/html; charset=utf-8', assetContents('index.html'));
+      if (url.pathname === '/' && req.method === 'GET') return send(200, 'text/html; charset=utf-8', renderIndexHtml());
       if (url.pathname === '/preload.js' && req.method === 'GET') {
         const conversationId = url.searchParams.get('conversationId') || env.ANTIGRAVITY_CONVERSATION_ID || '';
         return send(200, 'application/javascript; charset=utf-8', preloadScript(conversationId, token));

@@ -90,7 +90,7 @@
   --palette-muted: #b09f94;
   --palette-faint: #a49184;
   --edge-rgb: 255 228 209;
-  --sw-line: var(--border, rgb(var(--edge-rgb) / .10));
+  --sw-line: color-mix(in srgb, var(--border, rgb(var(--edge-rgb) / .10)) 55%, rgb(var(--edge-rgb) / .11));
 }
 
 :root[data-theme="light"] {
@@ -116,7 +116,7 @@
   --specular: rgb(255 255 255 / .94);
   --shadow-ink: rgb(32 56 102 / .13);
   --sw-idea: #603fb6;
-  --sw-line: var(--border, rgb(var(--edge-rgb) / .13));
+  --sw-line: color-mix(in srgb, var(--border, rgb(var(--edge-rgb) / .13)) 55%, rgb(var(--edge-rgb) / .14));
 }
 
 *, *::before, *::after { box-sizing: border-box; }

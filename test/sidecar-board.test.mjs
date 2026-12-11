@@ -861,8 +861,13 @@ test('audit regressions: no-store headers, Sec-Fetch-Site rejection, delta overv
   const detail = await api.getWorkerDetail({ swarmId, name: 'w1', include_diff: '0' });
   assert.equal(detail.member.name, 'w1');
 
-  // 6. Sidecar CSS defeats sidecar_sdk/preload.js inline body background and keeps translucent --sw-fill.
+  // 6. Sidecar CSS defeats sidecar_sdk/preload.js inline body background, paints .bs-shell, and index.html busts CSS/JS cache.
   const cssText = readFileSync(path.join(root, 'sidecars/board/ui/styles.css'), 'utf8');
+  const extCssText = readFileSync(path.join(root, 'sidecars/board/ui/bswarm-ext.css'), 'utf8');
   assert.match(cssText, /background:\s*var\(--sw-bg\)\s*!important/);
   assert.match(cssText, /--sw-fill:\s*rgb\(var\(--edge-rgb\)\s*\/\s*\.075\)/);
+  assert.match(extCssText, /\.bs-shell\s*\{[^}]*background:\s*var\(--sw-bg\)/);
+  const rootHtml = await (await fetch(base + '/')).text();
+  assert.match(rootHtml, /href="\/styles\.css\?v=\d+-\d+"/);
+  assert.match(rootHtml, /src="\/app\.js\?v=\d+-\d+"/);
 });

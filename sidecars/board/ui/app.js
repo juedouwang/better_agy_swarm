@@ -94,7 +94,7 @@
   let providers = [], offset = 0, polling = null, paging = null, rawVersion = 0;
   let pollTimer = null, fastUntil = Date.now() + 12000;
   let initialError = '', preparingReplay = false, replayTicket = 0, translatorBusy = false;
-  let hiveFocus = { mode: 'swarm' }, pinCacheKey = '';
+  let hiveFocus = { mode: 'swarm' };
   const swarmId = () => snap?.activeSwarmId || snap?.id || snap?.swarm || '';
   const getMember = name => snap?.members.find(member => member.name === name);
   const engineLabel = id => providers.find(p => p.id === id)?.label || id || '—';
@@ -484,27 +484,6 @@
       onJumpSeq: jumpSeq,
     };
   }
-  function renderReplayPins() {
-    const pinsEl = $('replay-pins');
-    if (!pinsEl || !snap) return;
-    const trackW = pinsEl.clientWidth || 220;
-    const key = `${swarmId()}|${snap.head || 0}|${snap.messages?.length || 0}|${snap.taskEvents?.length || 0}|${offset}|${trackW}`;
-    if (key === pinCacheKey) return;
-    pinCacheKey = key;
-    const lm = window.SwarmHive.landmarks?.(snap, { messagesOffset: offset, trackWidth: trackW });
-    if (!lm || !lm.head) {
-      pinsEl.replaceChildren();
-      return;
-    }
-    const parts = [];
-    if (lm.unpagedPct > 0) {
-      parts.push(`<span class="tl-unpaged" style="width:${lm.unpagedPct.toFixed(2)}%" title="早期历史消息（前 ${lm.messagesOffset} 条）尚未载入；拖动滑块或点击刻度将自动补齐"></span>`);
-    }
-    for (const p of lm.pins) {
-      parts.push(`<button type="button" class="tl-pin kind-${esc(p.kind)}" data-pin-seq="${p.seq}" style="left:${p.pct.toFixed(2)}%" title="${esc(p.title)}" aria-label="${esc(p.title)}"></button>`);
-    }
-    pinsEl.innerHTML = parts.join('');
-  }
   function renderGraph() {
     $('hive-links-all').setAttribute('aria-pressed', String(hiveLinkMode === 'all'));
     $('hive-links-peer').setAttribute('aria-pressed', String(hiveLinkMode === 'peer'));
@@ -516,7 +495,6 @@
     $('replay').value = replay ?? snap.head ?? 0;
     $('position').value = preparingReplay ? '正在补齐历史…' : replay === null ? '实时' : `#${replay}`;
     $('resume-live').hidden = replay === null && !preparingReplay;
-    renderReplayPins();
     window.SwarmHive.map(snap, $('hive-view'), hiveOptions());
   }
   async function renderRaw() {
@@ -594,7 +572,6 @@
         preparingReplay = false;
         replay = null;
         hiveFocus = { mode: 'swarm' };
-        pinCacheKey = '';
       }
       if (next.delta && same) next.messages = merge(snap.messages, next.messages || []);
       else {
@@ -757,12 +734,7 @@
     });
   }
   $('replay').oninput = () => scrubToSeq(Number($('replay').value));
-  $('replay-pins').onclick = ev => {
-    const btn = ev.target.closest('[data-pin-seq]');
-    if (btn) void scrubToSeq(Number(btn.dataset.pinSeq));
-  };
   $('resume-live').onclick = () => { ++replayTicket; preparingReplay = false; replay = null; renderGraph(); };
-  window.addEventListener('resize', () => { if (tab === 'graph' && snap) renderReplayPins(); });
   $('refresh').onclick = () => { bumpFastPoll(); void poll(true); };
   $('composer').onsubmit = ev => {
     ev.preventDefault();

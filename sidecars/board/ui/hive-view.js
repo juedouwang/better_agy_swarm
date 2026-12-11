@@ -948,15 +948,15 @@
 
     const w = narrow ? NARROW_W : WIDE_W;
     const cx = w / 2;
-    const coordY = narrow ? (tier === 1 ? 46 : 42) : (tier === 1 ? 54 : tier === 2 ? 48 : 44);
+    const coordY = narrow ? (tier === 1 ? 58 : 50) : (tier === 1 ? 66 : tier === 2 ? 58 : 50);
     const maxCols = narrow ? 2 : (tier === 1 ? 4 : tier === 2 ? 5 : 6);
-    const rowStart = narrow ? (tier === 1 ? 142 : tier === 2 ? 128 : 116) : (tier === 1 ? 182 : tier === 2 ? 160 : 144);
-    const rowStep = narrow ? (tier === 1 ? 86 : tier === 2 ? 74 : 56) : (tier === 1 ? 108 : tier === 2 ? 86 : 64);
-    const cardHalfH = narrow ? (tier === 1 ? 25 : tier === 2 ? 23 : 19) : (tier === 1 ? 29 : tier === 2 ? 24 : 20);
-    const cardHalfW = narrow ? (tier === 1 ? 74 : tier === 2 ? 66 : 56) : (tier === 1 ? 82 : tier === 2 ? 70 : 58);
+    const rowStart = narrow ? (tier === 1 ? 184 : tier === 2 ? 164 : 146) : (tier === 1 ? 206 : tier === 2 ? 186 : 162);
+    const rowStep = narrow ? (tier === 1 ? 116 : tier === 2 ? 98 : 80) : (tier === 1 ? 132 : tier === 2 ? 114 : 94);
+    const cardHalfH = narrow ? (tier === 1 ? 44 : tier === 2 ? 38 : 32) : (tier === 1 ? 46 : tier === 2 ? 40 : 34);
+    const cardHalfW = narrow ? (tier === 1 ? 86 : tier === 2 ? 74 : 62) : (tier === 1 ? 94 : tier === 2 ? 78 : 64);
     const totalRows = workerCount ? Math.ceil(workerCount / maxCols) : 0;
-    const bottomPad = narrow ? (tier === 3 ? 40 : 58) : (tier === 3 ? 44 : 78);
-    const h = totalRows ? (rowStart + (totalRows - 1) * rowStep + bottomPad) : (narrow ? 138 : 160);
+    const bottomPad = narrow ? (tier === 3 ? 56 : 88) : (tier === 3 ? 68 : 108);
+    const h = totalRows ? (rowStart + (totalRows - 1) * rowStep + bottomPad) : (narrow ? 156 : 176);
 
     const pos = new Map();
     const rowOf = new Map();
@@ -1327,7 +1327,7 @@
       const latestTargets = latestComm ? explicitTargetsOf(latestComm, latestSender) : [];
 
       if (!isPeerMode && rowSlices.length) {
-        const busPoints = rowSlices.map(rs => rs.y - cardHalfH - 15);
+        const busPoints = rowSlices.map(rs => rs.y - cardHalfH - (dims.tier === 1 ? 20 : 14));
         for (let rIdx = 0; rIdx < rowSlices.length; rIdx++) {
           const rs = rowSlices[rIdx];
           const yBus = busPoints[rIdx];
@@ -1551,9 +1551,13 @@
           : '';
 
       svgEl.innerHTML = `<defs>
+        <pattern id="hv-hex-grid" width="48" height="27.71" patternUnits="userSpaceOnUse">
+          <path d="M0,13.86 L8,0 H24 L32,13.86 H48 M32,13.86 L24,27.71 M0,13.86 L8,27.71" fill="none" stroke="currentColor" stroke-opacity="0.065" stroke-width="0.85"/>
+        </pattern>
         <marker id="hv-dot-peer" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="4.5" markerHeight="4.5"><circle cx="4" cy="4" r="2.8" fill="var(--sw-peer)"/></marker>
         <marker id="hv-arrow-wait" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse"><path d="M0,1 L10,5 L0,9 z" fill="var(--sw-honey)"/></marker>
       </defs>
+      <rect width="${w}" height="${h}" fill="url(#hv-hex-grid)" pointer-events="none"/>
       ${tethers.join('')}
       ${peerArcs.join('')}
       ${pulsePaths.join('')}
@@ -1606,29 +1610,12 @@
         if (rec.note) titleParts.push(cleanSnippet(rec.note, 80));
         btn.title = titleParts.join(' · ');
 
-        const tileBg = rootGlobal.SwarmHive?.tileBgForEngine
-          ? rootGlobal.SwarmHive.tileBgForEngine(m.engine, isCoord ? '#f5bd38' : (m.variantAccent || m.visual?.color))
-          : '';
-        const whisperHtml = '';
-
-        // Mini Turn Strip (strictly <span> markers inside <button>, never nested <button>)
-        let stripHtml = '';
-        if (!isCoord) {
-          const events = evidence.stripMap.get(m.name) || [];
-          if (events.length) {
-            const overflow = Math.max(0, events.length - budgets.stripCap);
-            const shown = events.slice(-budgets.stripCap);
-            stripHtml = `<span class="hv-turn-strip" aria-hidden="true">${
-              shown.map(ev => `<span class="hv-tdot is-${ev.kind}" title="${esc(ev.title)}"></span>`).join('')
-            }${overflow ? `<span class="hv-tmore">+${overflow}</span>` : ''}</span>`;
-          }
-        }
-
         const spriteSz = dims.tier === 3 ? 'xs' : 'sm';
         const displayName = isCoord ? 'Coordinator' : m.name;
+        const hexSvg = `<svg class="hv-hex-bg" viewBox="0 0 200 104" preserveAspectRatio="none" aria-hidden="true"><path class="hv-hex-poly" d="M34,2 H166 Q173,2 176.8,8 L195.2,46 Q198,52 195.2,58 L176.8,96 Q173,102 166,102 H34 Q27,102 23.2,96 L4.8,58 Q2,52 4.8,46 L23.2,8 Q27,2 34,2 Z"/>${isCoord ? '<path class="hv-hex-inner" d="M37,6 H163 Q168.5,6 171.8,11 L189.5,47 Q192.5,52 189.5,57 L171.8,93 Q168.5,98 163,98 H37 Q31.5,98 28.2,93 L10.5,57 Q7.5,52 10.5,47 L28.2,11 Q31.5,6 37,6 Z" fill="none"/>' : ''}<path class="hv-hex-rim" d="M36,3.5 H164" fill="none"/></svg>`;
         btn.style.left = `${((p.x / w) * 100).toFixed(2)}%`;
         btn.style.top = `${((p.y / h) * 100).toFixed(2)}%`;
-        btn.innerHTML = `${whisperHtml}<span class="hv-bee-tile"${tileBg ? ` style="${esc(tileBg)}"` : ''}>${spriteHtml(m, st, spriteSz)}</span><span class="hv-bee-meta"><span class="hv-bee-name-row"><span class="hv-bee-name">${esc(displayName)}</span>${deptTagHtml}</span>${dims.tier < 3 ? `<span class="hv-bee-sub" title="${esc(metaLine)}">${esc(metaLine)}</span>` : ''}<span class="hv-bee-st"><i class="hv-st-dot" aria-hidden="true"></i>${esc(stText)}</span>${stripHtml}</span>`;
+        btn.innerHTML = `${hexSvg}<span class="hv-bee-inner"><span class="hv-bee-top"><span class="hv-bee-av">${spriteHtml(m, st, spriteSz)}</span>${deptTagHtml}</span><span class="hv-bee-name">${esc(displayName)}</span>${dims.tier < 3 ? `<span class="hv-bee-sub" title="${esc(metaLine)}">${esc(metaLine)}</span>` : ''}<span class="hv-bee-st"><i class="hv-st-dot" aria-hidden="true"></i>${esc(stText)}</span></span>`;
         beesEl.appendChild(btn);
       }
     }
@@ -1786,7 +1773,6 @@
           ${spriteHtml(m, st, 'sm')}
           <strong>@${esc(name)}</strong>
           <span class="bs-tag ${STATE_META[rec.taskState]?.cls || 'info'}">${esc(stLbl)}</span>
-          ${stripEvents.length ? `<span class="hv-turn-strip hv-ch-strip" aria-hidden="true">${stripEvents.slice(-12).map(ev => `<span class="hv-tdot is-${ev.kind}" title="${esc(ev.title)}"></span>`).join('')}</span>` : ''}
           ${replayBadge}${covNote}
         </div>
         <div class="bs-btn-row">

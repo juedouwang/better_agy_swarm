@@ -865,7 +865,6 @@ button.primary:disabled, .bs-primary-btn:disabled {
   font-size: var(--text-sm);
   line-height: 1.66;
   color: var(--sw-fg-2);
-  max-width: 76ch;
   overflow-wrap: anywhere;
 }
 .msg-body p + p { margin-top: 6px; }

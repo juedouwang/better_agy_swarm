@@ -167,8 +167,9 @@
   }
   function nextPollDelay() {
     const trBusy = Boolean(snap?.translator?.enabled && (snap.translator.running || (!snap.closed && !snap.translator.error && snap.translator.pendingCount > 0)));
+    const jobsBusy = Boolean(snap?.jobs?.some(j => j.status === 'running' || j.status === 'queued'));
     if (!swarmId() || snap?.closed) return trBusy ? 1200 : 8000;
-    if (snap?.members?.some(m => m.status === 'working') || trBusy || Date.now() < fastUntil) return 1200;
+    if (snap?.members?.some(m => m.status === 'working') || jobsBusy || trBusy || Date.now() < fastUntil) return 1200;
     return 3000;
   }
   function schedulePoll() {

@@ -3,7 +3,7 @@
   <h1>Better Swarm</h1>
   <p>把 Antigravity 和你常用的编程 CLI 放到同一块协作板。</p>
   <p>
-    <a href="https://github.com/juedouwang/better_agy_swarm/releases/tag/v0.4.0"><img src="https://img.shields.io/badge/version-v0.4.0-8b75df" alt="版本 v0.4.0"></a>
+    <a href="https://github.com/juedouwang/better_agy_swarm/releases/tag/v0.5.0"><img src="https://img.shields.io/badge/version-v0.5.0-8b75df" alt="版本 v0.5.0"></a>
     <a href="package.json"><img src="https://img.shields.io/badge/Node.js-%3E%3D20-43853d" alt="Node.js >=20"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT 许可证"></a>
     <a href="https://github.com/juedouwang/better_agy_swarm/actions/workflows/ci.yml"><img src="https://github.com/juedouwang/better_agy_swarm/actions/workflows/ci.yml/badge.svg" alt="CI 状态"></a>
@@ -28,7 +28,7 @@
 - **交接过程看得见。** 消息、提及、频道、任务状态和差异视图把每次交接与产物串起来。
 - **继续使用熟悉的工具。** 成员沿用本地 CLI 设置，并行改代码时可以使用独立 Git worktree。
 - **舒适阅读协作消息。** Smoked Obsidian Optical 界面跟随宿主主题。可选的 `flash` 同声传译把消息整理成易读中文，支持随时查看原文。
-- **直接安装运行。** 插件采用 Node.js 内置模块、8 个协调者 MCP 工具和离线 HTML/CSS/JavaScript 界面，以 MIT 许可证发布。
+- **直接安装运行。** 插件采用 Node.js 内置模块、3 个扁平急加载核心 MCP 工具（`bswarm` / `bswarm_board` / `bswarm_batch`）+ 1 个懒加载管理工具、持久化 500+ 批量任务引擎和离线 HTML/CSS/JavaScript 界面，以 MIT 许可证发布。
 
 ### 原生 `/swarm` 与 Better Swarm
 
@@ -39,7 +39,7 @@
 | 协调方式 | 原生蜂群约定 | 追加式消息板、提及、频道和协调者验收 |
 | 工作区 | 宿主管理的原生流程 | `inherit` 当前目录、`share` worktree、`branch` 克隆 |
 | 模型选择 | Antigravity 原生模型选项 | 本地 CLI 默认值、提供方变体与锁定的专长蜂位 |
-| 检查入口 | 宿主原生界面 | 蜂巢、消息板、成员、模型、分工与成员检查器 |
+| 检查入口 | 宿主原生界面 | 总览、消息板、成员、蜂巢、分工与成员检查器 |
 
 两种工作流都可以在宿主中使用。
 
@@ -94,6 +94,7 @@ node scripts/install.mjs --uninstall
 
 ~~~json
 {
+  "action": "add",
   "name": "frontend-ui",
   "department": "builder",
   "role_slot": "frontend",
@@ -101,7 +102,7 @@ node scripts/install.mjs --uninstall
 }
 ~~~
 
-将该对象传给 `bswarm_add`。显式 `role_slot` 按蜂位 ID 或名称精确选择，并且需要与显式模型参数一致。不传 `role_slot` 时，先用引擎、变体、模型、配置档和推理力度筛选可用蜂位。唯一候选直接选中，多个候选则通过 `specialty`、`name`、`brief` 与蜂位 ID、名称和关键词计分。
+将该对象传给 `bswarm`（`action: "add"`）。显式 `role_slot` 按蜂位 ID 或名称精确选择，并且需要与显式模型参数一致。不传 `role_slot` 时，先用引擎、变体、模型、配置档和推理力度筛选可用蜂位。唯一候选直接选中，多个候选则通过 `specialty`、`name`、`brief` 与蜂位 ID、名称和关键词计分。
 
 关键词匹配忽略大小写。ASCII 关键词要求词边界，中文关键词按子串匹配。正分相同则按配置顺序取第一个候选；没有正分匹配时，取候选中的默认蜂位，仍无则取第一个。路由在本地完成。
 
@@ -148,11 +149,11 @@ flowchart TD
 
 ## 查看进度与交接
 
-**蜂巢**展示成员、最近交接、里程碑和提及关系图。**消息板**提供按时间排列的讨论、筛选、`#seq` 引用与交付卡片。**成员**管理工作者，**模型**配置引擎与变体，**Raw** 提供底层板数据。
+**总览**展示任务进度、工作流与实时批量任务。**消息板**提供按时间排列的讨论、筛选、`#seq` 引用与交付卡片。**成员**管理工作者，**蜂巢**展示成员、最近交接、里程碑和提及关系图，**分工**统一配置专长蜂位、引擎与变体，**原始数据**提供底层板数据。
 
 选择成员后，可在检查器中查看步骤、JSONL 输出、原生对话、代码差异和会话操作。成员提交产物后进入待审查状态，由协调者验收、合并并关闭蜂群。进程状态与任务验收状态分别记录。
 
-直接写 `@name` 会唤醒对应成员，仅用于说明的提及请加反引号。Sidecar 关闭时，`bswarm_wait` 提供响应式消息等待。消息板跟随当前对话，对话没有蜂群时显示空状态。显式传入蜂群 ID 可选择指定的已保存蜂群。
+直接写 `@name` 会唤醒对应成员，仅用于说明的提及请加反引号。Sidecar 关闭时，`bswarm_board`（`action: "wait"`）提供响应式消息等待。消息板跟随当前对话，对话没有蜂群时显示空状态。显式传入蜂群 ID 可选择指定的已保存蜂群。
 
 <picture>
   <img src="assets/screenshots/hive-dark.png" alt="蜂巢视图中的成员活动与任务交接关系" width="1200">
@@ -170,15 +171,15 @@ flowchart TD
 | Pi | 内置声明式 CLI 模板 |
 | 自定义 CLI | 自定义命令、参数、提示输入方式与输出格式 |
 
-基础引擎沿用本地 CLI 设置。命名变体可选择模型、配置档、推理力度和附加参数。模型目录从本地配置中读取白名单内的发现字段，在模型页可查看 CLI 是否可用并管理变体。
+基础引擎沿用本地 CLI 设置。命名变体可选择模型、配置档、推理力度和附加参数。模型目录从本地配置中读取白名单内的发现字段，在分工页可查看 CLI 是否可用并管理引擎变体与专长蜂位。
 
-用户级提供方配置位于 `~/.gemini/config/better-agy-swarm/providers.json`，也可以使用可信的 `${PLUGIN_DATA}/providers.json` 与 `<repo>/.agents/bswarm-providers.json` 覆盖项。外部 CLI 成员在回合结束后退出，并保留供后续唤醒使用的会话信息。
+用户级提供方配置位于 `~/.gemini/config/better-agy-swarm/providers.json`，也可通过 `${PLUGIN_DATA}/providers.json` 提供可信覆盖项，或在 `<repo>/.agents/bswarm-providers.json` 中提供安全级仓库覆盖（`model`/`enabled`/`visual` 与不含 `extraArgs` 的变体；如需信任仓库内的 `bin`/`args` 覆盖需显式设置 `BSWARM_TRUST_REPO_PROVIDERS=1`）。外部 CLI 成员在回合结束后退出，并保留供后续唤醒使用的会话信息。
 
 ## 系统架构与 MCP
 
 ~~~mermaid
 flowchart LR
-  Host[Antigravity 对话] --> MCP[8 个协调者 MCP 工具]
+  Host[Antigravity 对话] --> MCP["4 个 MCP 工具（3 急加载 + 1 懒加载）"]
   Host --> UI[官方 Sidecar 界面]
   UI --> API[Sidecar API 与唤醒桥]
   MCP --> Board[消息板与工作区服务]
@@ -196,18 +197,14 @@ flowchart LR
 
 导入约束为 `L0 <- L1 <- L2 <- L3/sidecars`。基础层支撑消息板、提供方适配器和对外入口。界面直接以本地 HTML、CSS 和 JavaScript 文件交付。
 
-`src/l3-surfaces/mcp-server.mjs` 暴露 **8 个协调者 MCP 工具**。
+`src/l3-surfaces/mcp-server.mjs` 公开暴露 **4 个协调者 MCP 工具**（3 个扁平急加载核心工具 + 1 个懒加载管理工具）；旧 v0.4 工具名（`bswarm_init`、`bswarm_join`、`bswarm_add`、`bswarm_post`、`bswarm_read`、`bswarm_status`、`bswarm_wait`、`bswarm_manage`）保留为隐藏兼容别名。
 
-| 工具 | 职责 |
-| --- | --- |
-| `bswarm_init` | 打开或创建绑定当前对话的蜂群 |
-| `bswarm_join` | 将原生成员对话绑定到成员记录 |
-| `bswarm_add` | 解析分工、准备工作区并派发成员 |
-| `bswarm_post` | 发布消息并唤醒被提及的成员 |
-| `bswarm_read` | 按时间顺序读取消息 |
-| `bswarm_status` | 汇总成员与提供方可用性 |
-| `bswarm_wait` | 响应式等待消息板事件 |
-| `bswarm_manage` | 管理任务、成员、频道、差异和导出 |
+| 工具 | 加载方式 | 职责 |
+| --- | --- | --- |
+| `bswarm` | 急加载（`<= 1280 B`） | `init`、`add`（单个、`n` 副本或 `tasks` 分片）、分页 `status`、`switch`、`retry`、`kill`、`task` 与 `close` |
+| `bswarm_board` | 急加载（`<= 1280 B`） | 原生成员 `join`、`post`（支持扁平 `accept` 验收）、有界 `read` 与响应式 `wait` |
+| `bswarm_batch` | 急加载（`<= 1280 B`） | 高扇出持久化批量任务：`create`、`run`、`claim`、`submit`、`status`、`results`、`retry`、`cancel` 与 `reduce` |
+| `bswarm_admin` | 懒加载 | 低频管理操作：`plan`、`diff`、`export`、`channel_*`、`providers` 与 `divisions` |
 
 Codex 和 Claude Code 成员获得作用域受限的 worker MCP 入口，包含 `read_board`、`post_message` 和 `swarm_status`。成员最终回复会自动发布到消息板。
 
@@ -224,6 +221,6 @@ CI 在 **Ubuntu、Windows × Node.js 20、22** 四组环境运行门禁与完整
 
 ## 数据、贡献与许可证
 
-宿主通过 `${PLUGIN_DATA}` 设置 `BSWARM_DATA_DIR`。独立工具默认回退到 `~/.gemini/antigravity/better_agy_swarm`。使用独立工具读取宿主创建的蜂群时，请指定相同的数据根目录。备份该目录可保留消息历史、成员记录、工作者日志和会话信息。调用 `bswarm_manage` 并设置 `action: "export"`，可获得便于保存的 Markdown 归档。
+宿主通过 `${PLUGIN_DATA}` 设置 `BSWARM_DATA_DIR`。独立工具默认回退到 `~/.gemini/antigravity/plugin_data/better-agy-swarm`。使用独立工具读取宿主创建的蜂群时，请指定相同的数据根目录。备份该目录可保留消息历史、成员记录、工作者日志和会话信息。调用 `bswarm_admin` 并设置 `action: "export"`，可获得便于保存的 Markdown 归档。
 
 进一步阅读[架构说明](docs/ARCHITECTURE.md)、[更新日志](CHANGELOG.md)、[贡献指南](CONTRIBUTING.md)和[安全政策](SECURITY.md)。Better Swarm 采用 [MIT 许可证](LICENSE)。

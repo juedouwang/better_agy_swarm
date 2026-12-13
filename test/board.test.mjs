@@ -600,7 +600,7 @@ test('worker-mcp exposes only 3 scoped tools and ignores env BSWARM_DATA_DIR', a
   assert.equal(stderr, '');
   const responses = stdout.trim().split('\n').map(line => JSON.parse(line));
   assert.equal(responses.length, 3);
-  assert.equal(responses[0].result.serverInfo.version, '0.4.0');
+  assert.equal(responses[0].result.serverInfo.version, '0.5.0');
   assert.deepEqual(responses[1].result.tools.map(item => item.name), ['read_board', 'post_message', 'swarm_status']);
   assert.equal(responses[2].result.structuredContent.text, 'stdio checkpoint');
   assert.equal(existsSync(decoyData), false);

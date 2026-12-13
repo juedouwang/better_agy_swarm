@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isSafeId, assertSafeId, isSafeMemberName, isPathInside, getDataRoot, getConcurrencyRoot } from '../../src/l0-foundation/paths.mjs';
 import { stripHostInternalEnv, redactEnvMap } from '../../src/l0-foundation/redact.mjs';
-import { createMcpHandler } from '../../src/l3-surfaces/mcp-server.mjs';
+import { createMcpHandler, EAGER_TOOL_NAMES, getPublicTools } from '../../src/l3-surfaces/mcp-server.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const read = file => readFileSync(path.join(root, file), 'utf8');
@@ -25,7 +25,7 @@ const sources = [...files(path.join(root, 'src')), ...files(path.join(root, 'bin
 test('Gate 1 — package contract and zero external dependencies', () => {
   const pkg = JSON.parse(readFileSync(path.join(root, 'package.json')));
   assert.equal(pkg.name, 'better-agy-swarm');
-  assert.equal(pkg.version, '0.4.0');
+  assert.equal(pkg.version, '0.5.0');
   assert.equal(pkg.private, undefined);
   assert.equal(pkg.type, 'module');
   assert.equal(pkg.license, 'MIT');
@@ -57,11 +57,25 @@ test('Gate 2 — strict unidirectional imports allowing same-layer siblings', ()
 test('Gate 3 — offline Sidecar UI, valid scripts and 600 KB asset budget', () => {
   const assets = files(path.join(root, 'sidecars/board/ui'));
   assert.ok(assets.reduce((bytes, file) => bytes + Buffer.byteLength(readFileSync(file)), 0) < 600 * 1024);
+  const definedSwTokens = new Set();
+  for (const cssFile of ['sidecars/board/ui/styles.css', 'sidecars/board/ui/bswarm-ext.css']) {
+    const stripped = read(cssFile).replace(/\/\*[\s\S]*?\*\//g, '');
+    for (const match of stripped.matchAll(/(?:^|[{;\s])(--sw-[a-z0-9_-]+)\s*:/gi)) {
+      definedSwTokens.add(match[1]);
+    }
+  }
+  assert.ok(definedSwTokens.size > 0, 'Expected --sw-* custom properties to be defined in Sidecar CSS');
   for (const file of assets) {
     const text = readFileSync(file, 'utf8');
     assert.doesNotMatch(text, /<(?:script|link)\b[^>]*(?:https?:)?\/\//i);
     assert.doesNotMatch(text, /@import\b|\beval\s*\(|\bnew\s+Function\s*\(/i);
     if (file.endsWith('.js')) assert.doesNotThrow(() => new Script(text, { filename: file }));
+    if (file.endsWith('.css') || file.endsWith('.js')) {
+      const scanText = file.endsWith('.css') ? text.replace(/\/\*[\s\S]*?\*\//g, '') : text;
+      for (const match of scanText.matchAll(/\bvar\(\s*(--sw-[a-z0-9_-]+)/gi)) {
+        assert.ok(definedSwTokens.has(match[1]), `Undefined CSS token ${match[1]} referenced in ${path.relative(root, file)}`);
+      }
+    }
   }
   assert.equal(readJson('package.json').scripts['build:ui'], undefined);
 });
@@ -168,7 +182,7 @@ test('Gate 4 — Antigravity v1 plugin manifest and offline SVG logo', () => {
   checkLogo(manifest.logo);
 });
 
-test('Gate 4 — MCP server uses only the host plugin path variables', () => {
+test('Gate 4 — MCP server uses host plugin path variables and bounded eager flat schemas', () => {
   const manifest = readJson('mcp_config.json');
   const server = 'src/l3-surfaces/mcp-server.mjs';
   assert.deepEqual(manifest, {
@@ -177,10 +191,31 @@ test('Gate 4 — MCP server uses only the host plugin path variables', () => {
         command: 'node',
         args: ['${PLUGIN_ROOT}/' + server],
         env: { BSWARM_DATA_DIR: '${PLUGIN_DATA}' },
+        tools: {
+          bswarm: { eager: true },
+          bswarm_board: { eager: true },
+          bswarm_batch: { eager: true },
+        },
       },
     },
   });
   assert.ok(sources.includes(path.join(root, server)));
+  const publicTools = getPublicTools();
+  const eagerTools = publicTools.filter(t => EAGER_TOOL_NAMES.includes(t.name));
+  assert.equal(eagerTools.length, 3);
+  let totalEagerBytes = 0;
+  for (const t of eagerTools) {
+    const serialized = JSON.stringify({ name: t.name, description: t.description, parameters: t.inputSchema });
+    const bytes = Buffer.byteLength(serialized, 'utf8');
+    assert.ok(bytes <= 1280, `Eager tool ${t.name} schema ${bytes}B exceeds 1280B eviction cap`);
+    totalEagerBytes += bytes;
+    for (const [key, prop] of Object.entries(t.inputSchema.properties || {})) {
+      if (prop.type === 'array') {
+        assert.notEqual(prop.items?.type, 'object', `Eager tool ${t.name}.${key} must not contain nested object arrays`);
+      }
+    }
+  }
+  assert.ok(totalEagerBytes <= 3300, `Total eager schema ${totalEagerBytes}B exceeds 3300B budget`);
 });
 
 test('Gate 4 — coordinator skill and routing frontmatter', () => {

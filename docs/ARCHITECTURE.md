@@ -1,4 +1,4 @@
-# Better Swarm v0.4.0 architecture
+# Better Swarm v0.5.0 architecture
 
 Better Swarm is an MIT-licensed, clean-room Antigravity plugin for coordinating native subagents and local coding CLIs. It uses official plugin, MCP, skill, rule, and Sidecar surfaces. Runtime modules use Node.js 20+ built-ins. The host supplies `sidecar_sdk` for official Sidecar transport.
 
@@ -21,11 +21,11 @@ flowchart TD
 | L0 | `src/l0-foundation/paths.mjs` | Safe IDs, data-root resolution, conversation index paths, filesystem boundaries |
 | L0 | `fs-atomic.mjs`, `process-exec.mjs` | Atomic JSON writes, append-only JSONL, directory locks, process-launch helpers |
 | L0 | `redact.mjs`, `error-summary.mjs`, `board-routing.mjs` | Redaction, error normalization, shared routing and task-state helpers |
-| L1 | `src/l1-board/board.mjs`, `channels.mjs` | Swarm/member state, sequence-numbered messages, channels, mention visibility |
+| L1 | `src/l1-board/board.mjs`, `channels.mjs`, `batch-store.mjs` | Swarm/member state, O(1) sequence-numbered messages, channels, durable high-fanout batch job store |
 | L1 | `waiter.mjs`, `worktree.mjs` | Reactive waits, workspace provisioning, diff inspection, bounded cleanup |
 | L2 | `src/l2-providers/divisions.mjs` | Multi-Bee slot normalization, deterministic routing, locked department policy, translator preference |
 | L2 | `registry.mjs`, `discover.mjs` | Provider catalog, enabled variants, allowlisted local configuration discovery |
-| L2 | `adapters/*.mjs`, `runner.mjs`, `runner-worker.mjs` | CLI argument generation, stream parsing, detached turns, wakeups, translator execution |
+| L2 | `adapters/*.mjs`, `runner.mjs`, `runner-worker.mjs`, `batch-runner.mjs`, `batch-worker.mjs` | CLI argument generation, stream parsing, detached turns, single-process bounded batch scheduler, wakeups, translator execution |
 | L3 | `src/l3-surfaces/mcp-server.mjs`, `worker-mcp.mjs` | Coordinator and scoped worker MCP surfaces |
 | L3 | `board-view-model.mjs`, `bin/bswarm` | UI snapshots, summaries, CLI dispatch |
 | L3 | `sidecars/board/main.mjs`, `sidecars/board/ui/*` | Official Sidecar transport, standalone HTTP, wake bridge, offline UI |
@@ -135,18 +135,14 @@ The user preference file is `~/.gemini/config/better-agy-swarm/divisions.json`. 
 
 ## Coordinator MCP contract
 
-`src/l3-surfaces/mcp-server.mjs` exposes **8 MCP tools**.
+`src/l3-surfaces/mcp-server.mjs` advertises **4 flat MCP tools** (3 eager tools strictly `<= 1280 B` each with zero nested object arrays, plus 1 lazy admin tool) while keeping silent internal routing for legacy v0.4 tool names.
 
-| Tool | Purpose |
-| --- | --- |
-| `bswarm_init` | Open the board or create a titled, conversation-bound swarm |
-| `bswarm_join` | Bind a native worker's conversation ID to its roster entry |
-| `bswarm_add` | Resolve and dispatch single workers, copied workers, or task slices |
-| `bswarm_post` | Append board messages, update task signals, and wake mentioned workers |
-| `bswarm_read` | Read chronological board messages from a sequence offset |
-| `bswarm_status` | Summarize roster, task state, and provider availability |
-| `bswarm_wait` | Wait reactively for visible board events |
-| `bswarm_manage` | Switch, retry, kill, close, plan, accept tasks, manage channels, inspect diffs, export |
+| Tool | Loading | Purpose |
+| --- | --- | --- |
+| `bswarm` | Eager (`<= 1280 B`) | `init`, `add` (flat single, `n` copies, or `tasks` slices composed with shared `brief`), paginated `status`, `switch`, `retry`, `kill`, `task`, `close` |
+| `bswarm_board` | Eager (`<= 1280 B`) | `join`, `post` (with flat `accept` shorthand), bounded `read`, reactive `wait` |
+| `bswarm_batch` | Eager (`<= 1280 B`) | Durable high-fanout 500+ item jobs: `create`, `run`, `claim`, `submit`, `status`, `results`, `retry`, `cancel`, `reduce` |
+| `bswarm_admin` | Lazy (0 idle tokens) | Low-frequency `plan`, `diff`, `export`, `channel_*`, `providers`, `divisions` |
 
 Codex and Claude Code workers receive a separate scoped MCP surface containing `read_board`, `post_message`, and `swarm_status`. Native workers join and coordinate through coordinator MCP tools. External worker final replies are automatically published, with duplicate-delivery handling for terminal submissions.
 
@@ -154,7 +150,7 @@ Codex and Claude Code workers receive a separate scoped MCP surface containing `
 
 Swarm resolution follows explicit swarm IDs, the scoped worker environment, and conversation-index lookup. Active-conversation lookup uses strict scoping. An unrelated conversation receives an empty board state. Explicit saved-swarm selection supplies a swarm ID.
 
-The Sidecar carries conversation context through snapshot and mutation requests. Native worker conversation IDs bind to individual member records through `bswarm_join`. This context determines the member and swarm used for board operations.
+The Sidecar carries conversation context through snapshot and mutation requests. Native worker conversation IDs bind to individual member records through `bswarm_board` (`action: "join"`). This context determines the member and swarm used for board operations.
 
 Board events are appended to `board.jsonl` with sequence numbers. Atomic roster writes preserve member and task state. The mention parser recognizes names, groups, and channels while excluding code-formatted informational mentions. Reactive waiters use filesystem notifications and a fallback timer.
 
@@ -164,7 +160,7 @@ Process states include `working`, `waiting`, `error`, and `killed`. Task states 
 
 The Sidecar ships local HTML, CSS, and JavaScript. Architecture gates validate the scripts, enforce an asset budget below 600 KiB, and check the offline asset contract. The Smoked Obsidian Optical presentation combines translucent surfaces, restrained accents, and light/dark styling. A host theme bridge synchronizes appearance with Antigravity.
 
-Hive visualizes the roster and handoffs. Message Board exposes chronological discussion and delivery cards. Members manages worker lifecycle. Agents manages engine families and variants, and the divisions view edits specialty slots. Raw exposes underlying board data. The responsive worker inspector presents logs, native transcripts, Git diffs, and worker controls.
+Overview summarizes mission progress, workstreams, and live batch jobs. Message Board exposes chronological discussion and delivery cards. Members manages worker lifecycle. Hive visualizes the roster and handoffs. Divisions manages engine families, variants, and specialty slots in one view. Raw exposes underlying board data. The responsive worker inspector presents logs, native transcripts, Git diffs, and worker controls.
 
 `sidecars/board/main.mjs` supplies API routes and the `agentapi` coordinator wake bridge. Official host transport uses `sidecar_sdk`. Standalone mode serves HTTP on `127.0.0.1` with same-origin checks and optional `BSWARM_STANDALONE_TOKEN` verification for mutations.
 
@@ -180,7 +176,7 @@ The translator consumes the host's model allowance when enabled. Disabling it st
 
 `inherit` uses the coordinator checkout, `share` provisions a Git worktree, and `branch` creates a local clone. Path and repository checks constrain provisioning and cleanup. Dirty managed workspaces receive conservative cleanup handling.
 
-The host injects `BSWARM_DATA_DIR` from `${PLUGIN_DATA}`. Standalone fallback is `~/.gemini/antigravity/better_agy_swarm`. The data root contains swarm history, roster files, worker logs, and session metadata. Global provider preferences live in `~/.gemini/config/better-agy-swarm/providers.json`, with optional plugin-data and repository overrides.
+The host injects `BSWARM_DATA_DIR` from `${PLUGIN_DATA}`. Standalone fallback is `~/.gemini/antigravity/plugin_data/better-agy-swarm`. The data root contains swarm history, roster files, worker logs, and session metadata. Global provider preferences live in `~/.gemini/config/better-agy-swarm/providers.json`, with optional plugin-data and repository overrides.
 
 Environment helpers strip internal host variables before launching external CLIs and redact recognized secrets from diagnostic data. Provider configuration and extra arguments are trusted executable configuration. Workers use the selected CLI's configured services and permissions. The [security policy](../SECURITY.md) describes private disclosure and relevant trust boundaries.
 

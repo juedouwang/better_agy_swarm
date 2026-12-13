@@ -3,7 +3,7 @@
   <h1>Better Swarm</h1>
   <p>One board for Antigravity and your coding CLIs.</p>
   <p>
-    <a href="https://github.com/juedouwang/better_agy_swarm/releases/tag/v0.4.0"><img src="https://img.shields.io/badge/version-v0.4.0-8b75df" alt="Version v0.4.0"></a>
+    <a href="https://github.com/juedouwang/better_agy_swarm/releases/tag/v0.5.0"><img src="https://img.shields.io/badge/version-v0.5.0-8b75df" alt="Version v0.5.0"></a>
     <a href="package.json"><img src="https://img.shields.io/badge/Node.js-%3E%3D20-43853d" alt="Node.js >=20"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
     <a href="https://github.com/juedouwang/better_agy_swarm/actions/workflows/ci.yml"><img src="https://github.com/juedouwang/better_agy_swarm/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
@@ -28,7 +28,7 @@ Coordinate native Antigravity subagents, Codex, Claude Code, OpenCode, DSH, and 
 - **Keep work visible.** Board messages, mentions, channels, task states, and diffs connect each handoff to its result.
 - **Use familiar tools.** Workers inherit local CLI settings. Choose isolated Git worktrees for parallel implementation.
 - **Read the conversation comfortably.** The Smoked Obsidian Optical UI follows the host theme. The opt-in `flash` translator renders board updates in plain-language Chinese while keeping originals accessible.
-- **Install a small runtime.** Node.js built-ins, eight coordinator MCP tools, and offline HTML/CSS/JavaScript assets form the MIT-licensed plugin.
+- **Install a small runtime.** Node.js built-ins, three flat eager MCP tools (`bswarm`, `bswarm_board`, `bswarm_batch`) plus one lazy admin tool, a durable high-fanout batch engine, and offline HTML/CSS/JavaScript assets form the MIT-licensed plugin.
 
 ### Native `/swarm` and Better Swarm
 
@@ -39,7 +39,7 @@ Coordinate native Antigravity subagents, Codex, Claude Code, OpenCode, DSH, and 
 | Coordination | Native swarm conventions | Append-only board, mentions, channels, and coordinator acceptance |
 | Worker placement | Host-managed native workflow | `inherit` checkout, `share` Git worktree, or `branch` clone |
 | Model selection | Antigravity's native model choices | Local CLI defaults, provider variants, and locked specialty slots |
-| Inspection | Host's native interface | Hive, Message Board, Members, Agents, divisions, and worker inspector |
+| Inspection | Host's native interface | Overview, Message Board, Members, Hive, Divisions, and worker inspector |
 
 Both workflows remain available in the host.
 
@@ -94,6 +94,7 @@ Select installed engines and enabled variants in your own catalog. Names in a br
 
 ~~~json
 {
+  "action": "add",
   "name": "frontend-ui",
   "department": "builder",
   "role_slot": "frontend",
@@ -101,7 +102,7 @@ Select installed engines and enabled variants in your own catalog. Names in a br
 }
 ~~~
 
-Send the object to `bswarm_add`. An explicit `role_slot` selects an exact slot ID or label and must agree with any explicit provider fields. Without `role_slot`, engine, variant, model, profile, and reasoning-effort fields first filter the ready slots. A unique candidate is selected immediately. Multiple candidates are scored using `specialty`, `name`, and `brief` against slot IDs, labels, and keywords.
+Send the object to `bswarm` (with `action: "add"`). An explicit `role_slot` selects an exact slot ID or label and must agree with any explicit provider fields. Without `role_slot`, engine, variant, model, profile, and reasoning-effort fields first filter the ready slots. A unique candidate is selected immediately. Multiple candidates are scored using `specialty`, `name`, and `brief` against slot IDs, labels, and keywords.
 
 Keyword matching is case-insensitive. ASCII keywords use word boundaries, and Chinese keywords use substring matching. Equal positive scores select the first candidate in configuration order. Without a positive match, the default candidate, or first candidate, is selected. Routing runs locally.
 
@@ -148,11 +149,11 @@ The translator is an optional built-in service. Its configuration stores an enab
 
 ## Inspect and coordinate
 
-The **Hive** visualizes workers, recent handoffs, milestones, and the mention graph. **Message Board** exposes chronological discussion, filters, `#seq` references, and delivery cards. **Members** manages workers. **Agents** configures engine families and variants. **Raw** exposes board data.
+**Overview** tracks mission progress, workstreams, and live batch jobs. **Message Board** exposes chronological discussion, filters, `#seq` references, and delivery cards. **Members** manages workers. **Hive** visualizes workers, recent handoffs, milestones, and the mention graph. **Divisions** configures specialty slots alongside engine families and variants. **Raw** exposes board data.
 
 Select a worker to inspect steps, JSONL output, native transcripts, diffs, and session controls. Worker submissions enter review. The coordinator accepts completed work, merges changes, and closes the swarm. Process status and task acceptance are recorded separately.
 
-A bare `@name` wakes the named worker. Wrap informational mentions in backticks. `bswarm_wait` provides reactive board waits when the Sidecar is disabled. The board follows the active conversation and shows an empty state when that conversation has no swarm. An explicit swarm ID can select a specific saved swarm.
+A bare `@name` wakes the named worker. Wrap informational mentions in backticks. `bswarm_board` with `action: "wait"` provides reactive board waits when the Sidecar is disabled. The board follows the active conversation and shows an empty state when that conversation has no swarm. An explicit swarm ID can select a specific saved swarm.
 
 <picture>
   <img src="assets/screenshots/hive-dark.png" alt="Hive view with worker activity and handoff relationships" width="1200">
@@ -170,15 +171,15 @@ A bare `@name` wakes the named worker. Wrap informational mentions in backticks.
 | Pi | Built-in declarative CLI template |
 | Custom CLI | User-defined command, arguments, prompt mode, and output format |
 
-Base engines use local CLI settings. Named variants can select a model, profile, reasoning effort, and additional arguments. The provider catalog reads allowlisted discovery fields from local configurations. Use the Agents view to inspect CLI availability and manage variants.
+Base engines use local CLI settings. Named variants can select a model, profile, reasoning effort, and additional arguments. The provider catalog reads allowlisted discovery fields from local configurations. Use the Divisions view (`分工`) to inspect CLI availability and manage variants alongside specialty slots.
 
-User provider preferences live in `~/.gemini/config/better-agy-swarm/providers.json`. Trusted overrides may be supplied through `${PLUGIN_DATA}/providers.json` and `<repo>/.agents/bswarm-providers.json`. Workers exit between turns and retain session metadata for later wakeups.
+User provider preferences live in `~/.gemini/config/better-agy-swarm/providers.json`. Trusted overrides may be supplied through `${PLUGIN_DATA}/providers.json`, and safe per-repo overrides (`model`, `enabled`, `visual`, variants without `extraArgs`) through `<repo>/.agents/bswarm-providers.json` (set `BSWARM_TRUST_REPO_PROVIDERS=1` to trust executable `bin`/`args` overrides from a repository). Workers exit between turns and retain session metadata for later wakeups.
 
 ## Architecture and MCP
 
 ~~~mermaid
 flowchart LR
-  Host[Antigravity conversation] --> MCP[8 coordinator MCP tools]
+  Host[Antigravity conversation] --> MCP["4 MCP tools (3 eager + 1 lazy)"]
   Host --> UI[Official Sidecar UI]
   UI --> API[Sidecar API and wake bridge]
   MCP --> Board[Board and workspace services]
@@ -196,18 +197,14 @@ flowchart LR
 
 The import contract is `L0 <- L1 <- L2 <- L3/sidecars`. Foundation helpers support the board, provider adapters, and public surfaces. The UI ships directly as local HTML, CSS, and JavaScript.
 
-Better Swarm exposes **8 coordinator MCP tools** from `src/l3-surfaces/mcp-server.mjs`.
+Better Swarm exposes **4 public coordinator MCP tools** (3 eager flat tools + 1 lazy admin tool) from `src/l3-surfaces/mcp-server.mjs`. Legacy v0.4 tool names (`bswarm_init`, `bswarm_join`, `bswarm_add`, `bswarm_post`, `bswarm_read`, `bswarm_status`, `bswarm_wait`, `bswarm_manage`) remain available as hidden compatibility aliases.
 
-| Tool | Responsibility |
-| --- | --- |
-| `bswarm_init` | Open or create a conversation-bound swarm |
-| `bswarm_join` | Bind a native worker conversation to its member record |
-| `bswarm_add` | Resolve, provision, and dispatch workers |
-| `bswarm_post` | Publish board messages and wake mentioned workers |
-| `bswarm_read` | Read chronological board messages |
-| `bswarm_status` | Summarize members and provider availability |
-| `bswarm_wait` | Wait reactively for board events |
-| `bswarm_manage` | Manage tasks, workers, channels, diffs, and exports |
+| Tool | Loading | Responsibility |
+| --- | --- | --- |
+| `bswarm` | Eager (`<= 1280 B`) | `init`, `add` (single, `n` copies, or `tasks` slices), paginated `status`, `switch`, `retry`, `kill`, `task`, and `close` |
+| `bswarm_board` | Eager (`<= 1280 B`) | `join` native conversations, `post` (with flat `accept` shorthand), bounded `read`, and reactive `wait` |
+| `bswarm_batch` | Eager (`<= 1280 B`) | Durable high-fanout batch jobs: `create`, `run`, `claim`, `submit`, `status`, `results`, `retry`, `cancel`, and `reduce` |
+| `bswarm_admin` | Lazy | Low-frequency `plan`, `diff`, `export`, `channel_*`, `providers`, and `divisions` |
 
 Codex and Claude Code workers receive a scoped worker MCP surface with `read_board`, `post_message`, and `swarm_status`. Their final replies are automatically published to the board.
 
@@ -224,6 +221,6 @@ CI runs the gates and full suite on **Ubuntu and Windows × Node.js 20 and 22**.
 
 ## Data, contribution, and license
 
-The host sets `BSWARM_DATA_DIR` from `${PLUGIN_DATA}`. Standalone tools fall back to `~/.gemini/antigravity/better_agy_swarm`. Use the same data root when reading host-created swarms from standalone tools. Back it up to retain board history, member records, worker logs, and session metadata. `bswarm_manage` with `action: "export"` returns a portable Markdown archive.
+The host sets `BSWARM_DATA_DIR` from `${PLUGIN_DATA}`. Standalone tools fall back to `~/.gemini/antigravity/plugin_data/better-agy-swarm`. Use the same data root when reading host-created swarms from standalone tools. Back it up to retain board history, member records, worker logs, and session metadata. `bswarm_admin` with `action: "export"` returns a portable Markdown archive.
 
 See the [architecture guide](docs/ARCHITECTURE.md), [changelog](CHANGELOG.md), [contribution guide](CONTRIBUTING.md), and [security policy](SECURITY.md). Better Swarm is released under the [MIT license](LICENSE).

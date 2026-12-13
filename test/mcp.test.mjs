@@ -100,20 +100,20 @@ function programmatic(env) {
   return (method, params) => handle({ jsonrpc: '2.0', id: ++id, method, params });
 }
 
-test('MCP stdio initialization exposes eight model tools (v0.4.0) and the Sidecar link', async t => {
+test('MCP stdio initialization exposes compact v0.5 flat tools and the Sidecar link', async t => {
   const f = fixture(t);
   const rpc = stdio(t, f.env);
   const initialized = (await rpc('initialize', { protocolVersion: '2025-11-25' })).result;
   assert.equal(initialized.protocolVersion, '2025-11-25');
-  assert.deepEqual(initialized.serverInfo, { name: 'better-agy-swarm', version: '0.4.0' });
+  assert.deepEqual(initialized.serverInfo, { name: 'better-agy-swarm', version: '0.5.0' });
   assert.deepEqual(initialized.capabilities, { tools: {} });
   assert.deepEqual((await rpc('ping')).result, {});
   const tools = (await rpc('tools/list')).result.tools;
   assert.deepEqual(
     tools.filter(tool => !tool._meta?.ui?.visibility).map(tool => tool.name),
-    ['bswarm_init', 'bswarm_join', 'bswarm_add', 'bswarm_post', 'bswarm_read', 'bswarm_status', 'bswarm_wait', 'bswarm_manage'],
+    ['bswarm', 'bswarm_board', 'bswarm_batch', 'bswarm_admin'],
   );
-  assert.equal(tools.length, 8);
+  assert.equal(tools.length, 4);
   for (const tool of tools) assert.equal(tool._meta, undefined);
   assert.equal((await rpc('resources/list')).error.code, -32601);
 });
@@ -316,7 +316,7 @@ test('MCP protocol errors, schema validation and reactive wait', async t => {
   const call = toolCaller(rpc);
   await call('bswarm_init', { swarm_id: 'wait', repo_root: f.repo });
   for (const args of [{ text: 1 }, { text: 'valid', extra: true }, {}]) assert.equal((await rpc('tools/call', { name: 'bswarm_post', arguments: args })).result.isError, true);
-  assert.equal((await rpc('tools/call', { name: 'bswarm_add', arguments: { name: 'over', brief: 'Too many', n: 61 } })).result.isError, true);
+  assert.equal((await rpc('tools/call', { name: 'bswarm_add', arguments: { name: 'over', brief: 'Too many', n: 501 } })).result.isError, true);
   await call('bswarm_add', { name: 'native', brief: 'Work' });
   const waiting = call('bswarm_wait', { swarm_id: 'wait', since_seq: 1, timeout_ms: 0 });
   await delay(25);

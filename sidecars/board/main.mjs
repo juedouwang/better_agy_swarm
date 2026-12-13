@@ -364,6 +364,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
         taskSummary: result.taskSummary,
         taskEvents: result.taskEvents,
         plan: result.plan,
+        jobs: result.jobs,
         engineHealth: result.engineHealth,
         systemAttention: result.systemAttention,
         members: result.members,

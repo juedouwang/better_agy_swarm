@@ -13,6 +13,7 @@ import { buildTurnCommand } from '../src/l2-providers/adapters/codex.mjs';
 import { createBoardApiHandler, createStandaloneServer } from '../sidecars/board/main.mjs';
 import { createMcpHandler } from '../src/l3-surfaces/mcp-server.mjs';
 import * as board from '../src/l1-board/board.mjs';
+import * as batchStore from '../src/l1-board/batch-store.mjs';
 import { stopWorkerProcess } from '../src/l2-providers/runner.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -870,4 +871,61 @@ test('audit regressions: no-store headers, Sec-Fetch-Site rejection, delta overv
   const rootHtml = await (await fetch(base + '/')).text();
   assert.match(rootHtml, /href="\/styles\.css\?v=\d+-\d+"/);
   assert.match(rootHtml, /src="\/app\.js\?v=\d+-\d+"/);
+});
+
+test('Sidecar getSwarm invalidates ETag when batch job progress changes without new board messages', async t => {
+  const f = fixture(t);
+  const { env, api } = f;
+  const swarmId = 'batch-etag';
+  const conversationId = 'conv-batch-etag';
+  await board.createSwarm({ swarmId, title: 'Batch ETag', repoRoot: f.repo, conversationId, env });
+  const created = await batchStore.createJob(swarmId, {
+    jobId: 'job-etag-1',
+    title: 'ETag progress job',
+    prompt: 'Process each item',
+    items: [{ id: 'item-a', payload: 'A' }, { id: 'item-b', payload: 'B' }],
+    batchSize: 1,
+    mode: 'native',
+    env,
+  });
+
+  const before = api.getSwarm({ conversationId, omitRaw: '1' });
+  assert.equal(before.jobs.length, 1);
+  assert.equal(before.jobs[0].job_id, created.job_id);
+  assert.equal(before.jobs[0].done, 0);
+  assert.equal(before.jobs[0].total, 2);
+
+  // Advance job from 0 done -> 1 done without posting any new board messages.
+  const claim1 = await batchStore.claimShard(swarmId, created.job_id, { worker: 'etag-worker', env });
+  assert.equal(claim1.claimed, true);
+  await batchStore.submitShardResults(swarmId, created.job_id, {
+    shardId: claim1.shard_id,
+    worker: 'etag-worker',
+    results: [{ item_id: claim1.item_ids[0], status: 'done', result: 'ok-1' }],
+    env,
+  });
+
+  const after1 = api.getSwarm({ conversationId, since_seq: before.head, etag: before.etag, omitRaw: '1' });
+  assert.notEqual(after1.unchanged, true);
+  assert.notEqual(after1.etag, before.etag);
+  assert.equal(after1.head, before.head);
+  assert.equal(after1.jobs[0].done, 1);
+  assert.equal(after1.jobs[0].status, 'running');
+
+  // Complete remaining item (1 done -> 2 done) and confirm ETag stabilizes once finished.
+  const claim2 = await batchStore.claimShard(swarmId, created.job_id, { worker: 'etag-worker', env });
+  assert.equal(claim2.claimed, true);
+  await batchStore.submitShardResults(swarmId, created.job_id, {
+    shardId: claim2.shard_id,
+    worker: 'etag-worker',
+    results: [{ item_id: claim2.item_ids[0], status: 'done', result: 'ok-2' }],
+    env,
+  });
+
+  const after2 = api.getSwarm({ conversationId, since_seq: after1.head, etag: after1.etag, omitRaw: '1' });
+  assert.notEqual(after2.unchanged, true);
+  assert.notEqual(after2.etag, after1.etag);
+  assert.equal(after2.jobs[0].done, 2);
+  assert.equal(after2.jobs[0].status, 'done');
+  assert.equal(api.getSwarm({ conversationId, since_seq: after2.head, etag: after2.etag, omitRaw: '1' }).unchanged, true);
 });

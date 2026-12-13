@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -94,6 +94,114 @@ export function readJsonl(filePath) {
     try { return [JSON.parse(line)]; }
     catch (error) { if (index === lines.length - 1) return []; throw error; }
   });
+}
+
+// Crash-safe O(1) tail inspection: scans backward in exponentially growing chunks
+// to repair any truncated trailing record and return the last valid JSON record.
+export function repairJsonlTailAndReadLast(filePath, { initialChunkBytes = 4096 } = {}) {
+  let fd;
+  for (let attempt = 0; ; attempt++) {
+    try { fd = openSync(filePath, 'r'); break; }
+    catch (error) {
+      if (error.code === 'ENOENT') return { lastRecord: null, fileSize: 0 };
+      if (isTransientWinError(error) && attempt < 6) {
+        sleepSync(5 * (attempt + 1));
+        continue;
+      }
+      throw error;
+    }
+  }
+  let fileSize = 0;
+  let lastRecord = null;
+  let truncateTo = null;
+  let needsNewline = false;
+  try {
+    fileSize = fstatSync(fd).size;
+    if (fileSize === 0) return { lastRecord: null, fileSize: 0 };
+    let chunkSize = Math.min(fileSize, Math.max(512, initialChunkBytes));
+    let tailBuf;
+    let startOffset = 0;
+    let found = false;
+    while (!found) {
+      startOffset = Math.max(0, fileSize - chunkSize);
+      const readLen = fileSize - startOffset;
+      tailBuf = Buffer.allocUnsafe(readLen);
+      let totalRead = 0;
+      while (totalRead < readLen) {
+        const n = readSync(fd, tailBuf, totalRead, readLen - totalRead, startOffset + totalRead);
+        if (n <= 0) break;
+        totalRead += n;
+      }
+      tailBuf = tailBuf.subarray(0, totalRead);
+      // Scan lines from the end of tailBuf.
+      let end = tailBuf.length;
+      while (end > 0 && (tailBuf[end - 1] === 0x0a || tailBuf[end - 1] === 0x0d || tailBuf[end - 1] === 0x20 || tailBuf[end - 1] === 0x09)) end--;
+      if (end === 0) {
+        if (startOffset === 0) { found = true; break; }
+        chunkSize = Math.min(fileSize, chunkSize * 4);
+        continue;
+      }
+      let lineEnd = end;
+      let checkedTailIntegrity = false;
+      while (lineEnd > 0) {
+        const prevNl = tailBuf.lastIndexOf(0x0a, lineEnd - 1);
+        if (prevNl < 0 && startOffset > 0) {
+          // The line crosses startOffset; grow the chunk to read the complete line.
+          break;
+        }
+        const lineStart = prevNl < 0 ? 0 : prevNl + 1;
+        const lineStr = tailBuf.subarray(lineStart, lineEnd).toString('utf8').trim();
+        if (!lineStr) {
+          lineEnd = prevNl < 0 ? 0 : prevNl;
+          continue;
+        }
+        try {
+          lastRecord = JSON.parse(lineStr);
+          if (!checkedTailIntegrity) {
+            needsNewline = tailBuf[tailBuf.length - 1] !== 0x0a;
+          }
+          found = true;
+          break;
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          if (!checkedTailIntegrity) {
+            // Only the final non-empty line can be crash-truncated; truncate it and continue scanning previous line.
+            checkedTailIntegrity = true;
+            truncateTo = startOffset + lineStart;
+            lineEnd = prevNl < 0 ? 0 : prevNl;
+            if (lineEnd === 0 && startOffset === 0) { found = true; break; }
+            continue;
+          }
+          // Earlier line corrupt or partial; grow chunk if not at start of file.
+          break;
+        }
+      }
+      if (!found) {
+        if (startOffset === 0) break;
+        chunkSize = Math.min(fileSize, chunkSize * 4);
+      }
+    }
+  } finally {
+    try { closeSync(fd); } catch {}
+  }
+  if (truncateTo !== null) {
+    for (let attempt = 0; ; attempt++) {
+      try { truncateSync(filePath, truncateTo); fileSize = truncateTo; break; }
+      catch (error) {
+        if (!isTransientWinError(error) || attempt >= 8) throw error;
+        sleepSync(5 * (attempt + 1));
+      }
+    }
+  } else if (needsNewline) {
+    for (let attempt = 0; ; attempt++) {
+      try { appendFileSync(filePath, '\n', { mode: 0o600 }); fileSize += 1; break; }
+      catch (error) {
+        if (!isTransientWinError(error) || attempt >= 8) throw error;
+        sleepSync(5 * (attempt + 1));
+      }
+    }
+  }
+  return { lastRecord, fileSize };
 }
 
 function canRecover(lockDir, staleMs) {

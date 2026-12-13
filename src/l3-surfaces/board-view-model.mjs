@@ -3,6 +3,7 @@ import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync } fr
 import { homedir } from 'node:os';
 import path from 'node:path';
 import * as board from '../l1-board/board.mjs';
+import { listJobs } from '../l1-board/batch-store.mjs';
 import { getWorkspaceDiff, getWorkspaceChangeCount } from '../l1-board/worktree.mjs';
 import { getSwarmDir } from '../l0-foundation/paths.mjs';
 import { readJsonl } from '../l0-foundation/fs-atomic.mjs';
@@ -293,7 +294,7 @@ function nativeTurnEnded(lines) {
     if (step.type !== 'PLANNER_RESPONSE') return null;
     const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
     if (calls.length === 0) return results.length === 0;
-    const waitIdx = calls.findIndex(c => c?.name === 'swarm_wait' || c?.name === 'bswarm_wait');
+    const waitIdx = calls.findIndex(c => ['swarm_wait', 'bswarm_wait'].includes(c?.name) || (String(c?.name || '').endsWith('bswarm_board') && (c?.args?.action === 'wait' || c?.arguments?.action === 'wait')));
     return waitIdx >= 0 && results.length >= calls.length && results[waitIdx]?.status === 'DONE';
   }
   return null;
@@ -735,6 +736,7 @@ export function snapshot({ swarm_id, conversationId, since_seq = 0, etag, comput
       graph: { nodes: [], edges: [] },
       plan: null,
       workstreams: [],
+      jobs: [],
       taskSummary: computeTaskSummary([]),
       taskEvents: [],
       builtinOverview: true,
@@ -824,6 +826,7 @@ export function snapshot({ swarm_id, conversationId, since_seq = 0, etag, comput
     graph: { nodes: members, edges },
     plan,
     workstreams,
+    jobs: listJobs(swarm.swarmId, { env: reqEnv }),
     taskSummary,
     taskEvents,
     builtinOverview: true,

@@ -5,6 +5,11 @@
       "args": ["${PLUGIN_ROOT}/src/l3-surfaces/mcp-server.mjs"],
       "env": {
         "BSWARM_DATA_DIR": "${PLUGIN_DATA}"
+      },
+      "tools": {
+        "bswarm": { "eager": true },
+        "bswarm_board": { "eager": true },
+        "bswarm_batch": { "eager": true }
       }
     }
   }

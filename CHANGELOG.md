@@ -2,6 +2,22 @@
 
 User-facing changes are recorded here. Versions follow semantic versioning.
 
+## [0.5.0]
+
+### Added
+
+- **Flat Eager MCP Surface (3 Eager + 1 Lazy):** Consolidated 8 repetitive coordinator tools into 3 flat eager tools (`bswarm`, `bswarm_board`, `bswarm_batch`, each strictly `<= 1280 B` with zero nested object arrays) plus 1 lazy `bswarm_admin` tool, eliminating untyped `call_mcp_tool` nested-array corruption / HTTP 400 errors and cutting eager schema footprint below built-in `/swarm`.
+- **High-Fanout Batch / Map-Reduce Engine (`src/l1-board/batch-store.mjs`, `src/l2-providers/batch-runner.mjs`, `src/l2-providers/batch-worker.mjs`):** Durable disk-backed job store with `items_file` ingestion, per-item atomic result files, idempotent lease-based shard claims, automatic shard splitting on retry, single-process bounded async scheduler (`cli` and `http` modes) plus disk-backed shard claiming by parallel native subagents (`native` mode), adaptive 429 backoff, deterministic index-ordered reduce, and a live Batch Jobs strip in Sidecar Overview.
+- **Hard Compact MCP Response Budgets:** Bounded whole-response byte caps on `bswarm(init)` (`<= 1.2 KB`), `bswarm(add)` (`<= 2 KB` with batch cursor truncation), `bswarm(status)` (`<= 2.5 KB` paginated), and `bswarm_board(read)` (`limit` + `max_chars` pagination) so coordinator calls no longer spill to disk.
+- **Host Metadata & Ergonomics:** Strips host-injected `toolSummary` before strict schema validation, composes shared `brief` with every slice in `tasks: string[]` (rejecting empty `tasks: []`), adds flat `accept: string[]` shorthand on `bswarm_board(post)` and flat `goal_title`/`goal_line` on `bswarm_admin(plan)`.
+
+### Fixed
+
+- **O(1) Crash-Safe Board Appends & Batch Member Addition:** Replaced O(N) full-file `board.jsonl` re-parses with backward exponential-chunk tail inspection (`repairJsonlTailAndReadLast`) and atomic single-lock `board.addMembers`.
+- **Worker `[checkpoint]` Final-Reply Preservation:** Prevented mid-turn `[checkpoint]` posts (even with `task_state: "review"`) from being marked `done: true` or suppressing the worker's real final `[done]` reply in `runner.mjs`.
+- **Concurrency Slot Contention:** Replaced tight 30ms directory-lock polling in `withConcurrencySlot` with `fs.watch` + jittered exponential backoff.
+- **Dual Idle/Wall Timeout & Seamless Auto-Resume:** Upgraded `runner.mjs` from a flat 30-minute hard cutoff to a 7-minute no-progress idle timeout (`BSWARM_IDLE_TIMEOUT_MS`) + 60-minute hard ceiling (`BSWARM_TURN_TIMEOUT_MS`), combined prior transient stream errors into timeout messages instead of masking them, and added 1 automatic in-place session `resume` (`BSWARM_AUTO_RESUME_ON_TIMEOUT`) when an active worker with a `sessionId` hits a timeout or stream disconnect.
+
 ## [0.4.0]
 
 ### Added

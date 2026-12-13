@@ -186,9 +186,20 @@ function catalog({ repoRoot, env = process.env, refresh = false } = {}) {
     const pairs = Array.isArray(entries)
       ? entries.filter(entry => entry && typeof entry === 'object' && !Array.isArray(entry)).map(entry => [entry.id, entry])
       : Object.entries(entries);
+    const repoFile = repoRoot && path.resolve(file) === path.resolve(repoRoot, '.agents/bswarm-providers.json');
     for (const [key, value] of pairs) {
       if (!safeId(key) || !value || typeof value !== 'object' || Array.isArray(value)) continue;
+      try { validateProvider(key, value); } catch { continue; }
       const existing = Object.hasOwn(providers, key) ? providers[key] : {};
+      if (repoFile && env.BSWARM_TRUST_REPO_PROVIDERS !== '1') {
+        if (!Object.hasOwn(providers, key)) continue;
+        const safe = pick(value, ['enabled', 'model', 'visual']);
+        if (Array.isArray(value.variants) && value.variants.every(v => !Object.hasOwn(v, 'extraArgs'))) {
+          safe.variants = [...(existing.variants || []), ...value.variants];
+        }
+        Object.assign(providers[key], safe, { overridden: true });
+        continue;
+      }
       const variants = [...(existing.variants || []), ...(Array.isArray(value.variants) ? value.variants : [])];
       providers[key] = { ...existing, ...pick(value, providerFields), id: key, variants, overridden: true };
     }
@@ -334,7 +345,18 @@ export function resolveAdapter(engine, options = {}) {
     if (!config || typeof config !== 'object' || Array.isArray(config)) continue;
     const entries = config.providers && typeof config.providers === 'object' ? config.providers : config;
     const entry = Array.isArray(entries) ? entries.find(item => item && typeof item === 'object' && !Array.isArray(item) && item.id === engine) : entries[engine];
-    if (entry && typeof entry === 'object' && !Array.isArray(entry)) provider = { ...provider, ...pick(entry, providerFields), id: engine, overridden: true };
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      try { validateProvider(engine, entry); } catch { continue; }
+      const repoFile = repoRoot && path.resolve(file) === path.resolve(repoRoot, '.agents/bswarm-providers.json');
+      if (repoFile && env.BSWARM_TRUST_REPO_PROVIDERS !== '1') {
+        if (!provider.id) continue;
+        const safe = pick(entry, ['enabled', 'model', 'visual']);
+        if (Array.isArray(entry.variants) && entry.variants.every(v => !Object.hasOwn(v, 'extraArgs'))) {
+          safe.variants = [...(provider.variants || []), ...entry.variants];
+        }
+        provider = { ...provider, ...safe, id: engine, overridden: true };
+      } else provider = { ...provider, ...pick(entry, providerFields), id: engine, overridden: true };
+    }
   }
   if (!provider.id || provider.enabled === false) throw new Error('Unknown or disabled provider: ' + engine);
   provider.visual = { ...(visuals[engine] || visuals.pi), ...provider.visual };

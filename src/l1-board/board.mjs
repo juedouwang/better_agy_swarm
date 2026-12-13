@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, realpathSync, truncateSync, appendFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, realpathSync, appendFileSync } from 'node:fs';
 import path from 'node:path';
 import { getSwarmDir, getSwarmsRoot, getConvIndexPath, assertSafeId, isSafeId, isSafeMemberName } from '../l0-foundation/paths.mjs';
-import { writeJsonAtomic, appendJsonl, readJsonSafe, readJsonl, readTextSafe, withDirLock } from '../l0-foundation/fs-atomic.mjs';
+import { writeJsonAtomic, appendJsonl, readJsonSafe, readJsonl, repairJsonlTailAndReadLast, withDirLock } from '../l0-foundation/fs-atomic.mjs';
 import {
-  resolveRecipients, isDone, extractRefs, isMessageVisibleTo,
+  resolveRecipients, isDone, isCheckpoint, extractRefs, isMessageVisibleTo,
   TASK_STATES, WORKER_POST_TASK_STATES, TERMINAL_TURN_STATES, DEPARTMENTS, parsePostTaskSignal,
 } from '../l0-foundation/board-routing.mjs';
 import { STOP_REASONS } from '../l0-foundation/error-summary.mjs';
@@ -181,30 +181,20 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
   }
 
   const workerCancelled = !control && sender !== 'coordinator' && isWorkerMember(member) && member.taskState === 'cancelled';
+  const checkpointMsg = !control && sender !== 'coordinator' && isCheckpoint(text);
   let explicitState = taskState ?? null;
   if (!control && sender !== 'coordinator' && explicitState === 'done') explicitState = 'review';
+  if (checkpointMsg && explicitState === 'review') explicitState = 'active';
   const signal = control || workerCancelled ? null : (explicitState ?? parsePostTaskSignal(text));
-  const done = control || workerCancelled
+  const done = control || workerCancelled || checkpointMsg
     ? false
     : (explicitState !== null ? (explicitState === 'review' || explicitState === 'done') : (signal === 'review' || signal === 'done' || isDone(text)));
 
   const file = boardPath(state.swarmId, env);
-  const messages = readJsonl(file);
-  // Repair a crash-truncated final record before appending a new complete record.
-  const raw = readTextSafe(file, '');
-  if (raw.trim()) {
-    const end = raw.trimEnd().length;
-    const lastLineStart = raw.lastIndexOf('\n', end - 1) + 1;
-    try {
-      JSON.parse(raw.slice(lastLineStart, end));
-      if (!raw.endsWith('\n')) appendFileSync(file, '\n');
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-      truncateSync(file, Buffer.byteLength(raw.slice(0, lastLineStart)));
-    }
-  }
+  const { lastRecord } = repairJsonlTailAndReadLast(file);
   const now = new Date().toISOString();
-  const seq = messages.reduce((maximum, message) => Math.max(maximum, message.seq), state.lastSeq || 0) + 1;
+  const tailSeq = Number(lastRecord?.seq) || 0;
+  const seq = Math.max(state.lastSeq || 0, tailSeq) + 1;
   const routing = resolveRecipients(text, state.members, state.channels, sender);
   const appliedUpdates = {};
 
@@ -348,6 +338,56 @@ export function addMember(id, options = {}) {
       recordTaskEvent(state, { member: name, from: null, to: 'queued', actor: 'coordinator', reason: 'add_member' }, env);
     }
     return { swarmId: id, member, briefPost };
+  });
+}
+export function addMembers(id, specs = [], { env = process.env } = {}) {
+  if (!Array.isArray(specs) || !specs.length) throw new Error('Expected non-empty member specs');
+  const validated = [];
+  const seen = new Set();
+  for (const options of specs) {
+    const { name, engine = 'antigravity', role = 'worker', department = null, slotId = null, slotLabel = null, silentBrief = false, capability = 'workspace', brief, model, variant = null, variantAccent = null, profile = null, reasoningEffort = null, workspace, mode = 'inherit', branch = null, managed = false, channel, extraArgs = [], baseCommit = null } = options || {};
+    if (!Array.isArray(extraArgs) || extraArgs.some(arg => typeof arg !== 'string')) throw new Error('extraArgs must be a string array');
+    if (!isSafeMemberName(name) || seen.has(name)) throw new Error(`Unsafe, duplicate, or reserved member name: ${name}`);
+    if (!VALID_CAPABILITIES.has(capability)) throw new Error(`Invalid capability: ${capability}`);
+    if (typeof role !== 'string' || !role.trim()) throw new Error('Invalid role');
+    if (department !== null && department !== undefined && (typeof department !== 'string' || !VALID_DEPARTMENTS.has(department))) {
+      throw new Error(`Invalid department: ${department}`);
+    }
+    if (typeof brief !== 'string' || !brief.trim()) throw new Error('Public brief is required');
+    seen.add(name);
+    validated.push({ name, engine, role, department, slotId, slotLabel, silentBrief, capability, brief, model, variant, variantAccent, profile, reasoningEffort, workspace, mode, branch, managed, channel, extraArgs, baseCommit });
+  }
+  return mutate(id, { env }, (state, reqEnv) => {
+    for (const item of validated) {
+      if (Object.hasOwn(state.members, item.name)) throw new Error(`Member already exists: ${item.name}`);
+      if (item.channel) channelOf(state, item.channel);
+    }
+    const results = [];
+    for (const item of validated) {
+      const resolvedDept = item.department || (item.role === 'listener' ? 'listener' : null);
+      const skipPost = Boolean(item.silentBrief || item.role === 'listener');
+      const now = new Date().toISOString();
+      const member = {
+        name: item.name, role: item.role, department: resolvedDept, slotId: item.slotId || null, slotLabel: item.slotLabel || null,
+        engine: item.engine, capability: item.capability, variant: item.variant, variantAccent: item.variantAccent,
+        profile: item.profile, reasoningEffort: item.reasoningEffort, brief: item.brief, model: item.model || null,
+        workspace: item.workspace || state.repoRoot, mode: item.mode, branch: item.branch, managed: item.managed,
+        baseCommit: item.baseCommit, extraArgs: [...item.extraArgs], sessionId: null, lastReadSeq: 0,
+        lastStepCount: 0, lastActivity: null, lastUsage: null, pid: null, turnCount: 0, error: null,
+        stopReason: null, errorSummary: null, status: skipPost ? 'waiting' : 'working',
+        taskState: item.role === 'worker' ? 'queued' : null, taskUpdatedAt: now, taskNote: null, taskSeq: 0,
+        blockedOn: null, activeTurnId: null, lastCompletedTurnId: null, conversationId: null, joinedAt: now,
+      };
+      state.members[item.name] = member;
+      if (item.channel) state.channels[item.channel].members.push(item.name);
+      const briefPost = skipPost ? null : appendPost(state, { sender: 'coordinator', text: `@${item.name} ${item.brief}`, skipAutoReopen: true }, reqEnv);
+      if (isWorkerMember(member)) {
+        if (briefPost) member.taskSeq = briefPost.seq;
+        recordTaskEvent(state, { member: item.name, from: null, to: 'queued', actor: 'coordinator', reason: 'add_member' }, reqEnv);
+      }
+      results.push({ swarmId: id, member, briefPost });
+    }
+    return results;
   });
 }
 export async function joinMember(id, options = {}) {
@@ -497,11 +537,24 @@ export function readPlan(swarmId, { env = process.env } = {}) {
   return isPlainObject(parsed) ? parsed : null;
 }
 export function postMessage(id, options = {}) { return mutate(id, options, (state, env) => appendPost(state, options, env)); }
-export function readMessages(id, { sinceSeq = 0, memberName, all = false, channel, env = process.env } = {}) {
+export function readMessages(id, { sinceSeq = 0, memberName, all = false, channel, limit, maxChars, env = process.env } = {}) {
   const state = getSwarmState(id, { env });
-  return readJsonl(boardPath(id, env)).filter(msg => msg.seq > sinceSeq
+  const filtered = readJsonl(boardPath(id, env)).filter(msg => msg.seq > sinceSeq
     && (!channel || (msg.channel || 'main') === channel)
     && (all || !memberName || isMessageVisibleTo(msg, memberName, state.members, state.channels)));
+  if (limit === undefined && maxChars === undefined) return filtered;
+  const maxItems = Number.isInteger(limit) && limit > 0 ? limit : filtered.length;
+  const budget = Number.isInteger(maxChars) && maxChars > 0 ? maxChars : Infinity;
+  const out = [];
+  let chars = 0;
+  for (const msg of filtered) {
+    if (out.length >= maxItems) break;
+    const len = String(msg.text || '').length + 96;
+    if (out.length > 0 && chars + len > budget) break;
+    out.push(msg);
+    chars += len;
+  }
+  return out;
 }
 export function createChannel(id, options = {}) {
   assertSafeId(options.name);

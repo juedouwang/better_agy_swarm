@@ -126,7 +126,8 @@ async function checkMcp(pluginPath) {
   const [code] = await once(server, 'close');
   assert.equal(code, 0, stderr);
   assert.equal(stderr, '');
-  assert.equal(JSON.parse(stdout).result.tools.length, 8);
+  const listed = JSON.parse(stdout).result.tools.map(t => t.name);
+  assert.deepEqual(listed, ['bswarm', 'bswarm_board', 'bswarm_batch', 'bswarm_admin']);
 }
 
 test('workspace install respects the requested directory and its provider overrides', async t => {
@@ -134,7 +135,7 @@ test('workspace install respects the requested directory and its provider overri
   const workPlugin = path.join(workspace, '.agents/plugins', name);
   mkdirSync(path.join(workspace, '.agents'));
   writeFileSync(path.join(workspace, '.agents/bswarm-providers.json'),
-    JSON.stringify({ providers: { 'local-worker': { bin: 'missing-local-worker' } } }));
+    JSON.stringify({ providers: { claude: { model: 'repo-safe-model' }, 'local-worker': { bin: 'missing-local-worker' } } }));
   await run(['--workspace', workspace]);
   if (process.platform === 'win32') assert.ok(lstatSync(workPlugin).isDirectory());
   else assert.equal(realpathSync(workPlugin), root);
@@ -142,7 +143,10 @@ test('workspace install respects the requested directory and its provider overri
   const report = await status('--workspace', workspace);
   assert.equal(report.pluginPath, workPlugin);
   assert.equal(report.installed, true);
-  assert.ok(report.detectedProviders.some(provider => provider.id === 'local-worker' && !provider.available));
+  assert.ok(report.detectedProviders.some(provider => provider.id === 'claude' && provider.model === 'repo-safe-model'));
+  assert.ok(!report.detectedProviders.some(provider => provider.id === 'local-worker'));
+  const trustedReport = JSON.parse(await run(['--status', '--json', '--workspace', workspace], { envOverrides: { BSWARM_TRUST_REPO_PROVIDERS: '1' } }));
+  assert.ok(trustedReport.detectedProviders.some(provider => provider.id === 'local-worker' && !provider.available));
   await run(['--uninstall', '--workspace', workspace]);
   assert.equal(existsSync(workPlugin), false);
 });

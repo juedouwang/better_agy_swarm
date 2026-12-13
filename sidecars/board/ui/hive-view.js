@@ -898,6 +898,41 @@
       </button>`;
     }).join('');
 
+    const jobsList = Array.isArray(snap.jobs) ? snap.jobs : [];
+    const jobsHtml = jobsList.length ? `<section class="ov-jobs" aria-label="批量任务">
+      <div class="ov-sec-head"><h3>批量任务</h3><span class="ov-sec-cnt">${jobsList.length}</span></div>
+      <div class="ov-job-list">${jobsList.map(job => {
+        const jTotal = Math.max(0, Number(job.total) || 0);
+        const jDone = Math.max(0, Number(job.done) || 0);
+        const jFail = Math.max(0, Number(job.failed) || 0);
+        const jPct = jTotal ? Math.min(100, Math.round(((jDone + jFail) / jTotal) * 100)) : 0;
+        const jDonePct = jTotal ? Math.min(100, Math.round((jDone / jTotal) * 100)) : 0;
+        const jFailPct = jTotal ? Math.min(100 - jDonePct, Math.round((jFail / jTotal) * 100)) : 0;
+        const jRate = Number(job.items_per_sec) > 0 ? `${Number(job.items_per_sec).toFixed(1)}/s` : '';
+        const jDoneState = job.status === 'done' || job.status === 'completed';
+        const jCls = jDoneState ? 'ok' : job.status === 'failed' ? 'bad' : job.status === 'running' ? 'info' : 'muted';
+        const jLabel = jDoneState ? '已完成' : job.status === 'failed' ? '已失败' : job.status === 'running' ? '运行中' : job.status === 'cancelled' ? '已取消' : '排队中';
+        const meta = [
+          `${jDone}/${jTotal}`,
+          jFail ? `${jFail} 失败` : '',
+          job.mode || '',
+          job.engine || '',
+          jRate,
+        ].filter(Boolean).join(' · ');
+        return `<article class="ov-job-card">
+          <div class="ov-job-head">
+            <strong class="ov-job-title">${esc(job.title || job.job_id)}</strong>
+            <span class="bs-tag ${jCls}">${jLabel}</span>
+          </div>
+          <div class="ov-job-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${jPct}">
+            <span class="is-ok" style="width:${jDonePct}%"></span>
+            <span class="is-bad" style="width:${jFailPct}%"></span>
+          </div>
+          <div class="ov-job-meta">${esc(meta)}</div>
+        </article>`;
+      }).join('')}</div>
+    </section>` : '';
+
     wrap.innerHTML = `<section class="ov-mission" aria-label="任务总览">
       <div class="ov-mission-title">
         <h2>${esc(missionTitle)}</h2>
@@ -911,6 +946,7 @@
       </div>
     </section>
     ${alertsHtml}
+    ${jobsHtml}
     <section aria-label="任务线">
       <div class="ov-sec-head"><h3>任务线</h3><span class="ov-sec-cnt">${workstreams.length}</span></div>
       <div class="ov-threads">${threadBlocks.join('') || '<p class="bs-muted">暂无工作流任务，请添加成员开始协作。</p>'}</div>

@@ -97,6 +97,9 @@ const prompt = fs.readFileSync(0, 'utf8');
     process.exitCode = 2;
     return;
   }
+  if (process.env.REVIEW_THEN_DONE && engine === 'claude') {
+    execFileSync(process.execPath, [process.env.BSWARM_BIN, 'post', 'Interim status', '--task-state', 'review', '--json'], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+  }
   if (process.env.PLAIN_MCP_POST && engine === 'claude' && !prompt.includes('PRIVATE direct follow-up')) {
     execFileSync(process.execPath, [process.env.BSWARM_BIN, 'post', 'Investigated module interfaces cleanly', '--json'], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
   }
@@ -120,7 +123,7 @@ const prompt = fs.readFileSync(0, 'utf8');
     if (process.env.RECOVER) emit({ type: 'user', message: { content: [{ type: 'tool_result', is_error: true, content: 'Tests failed' }] } });
     emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'Working' }, { type: 'tool_use', id: 'tool', name: 'Read' }] } });
     emit({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tool', content: 'read successfully' }] } });
-    emit({ type: 'result', session_id: 'claude-session', result: '@coordinator [done] Claude reply', is_error: false });
+    emit({ type: 'result', session_id: 'claude-session', result: process.env.REVIEW_THEN_DONE ? '@coordinator [done] Final work' : '@coordinator [done] Claude reply', is_error: false });
   } else if (engine === 'codex') {
     emit({ type: 'thread.started', thread_id: 'codex-thread' });
     if (process.env.RECOVER) emit({ type: 'item.completed', item: { type: 'command_execution', status: 'failed', exit_code: 1, aggregated_output: 'Tests failed' } });
@@ -206,8 +209,11 @@ test('registry hides missing CLIs, detects PATH binaries and merges three overri
   assert.equal(detectProviders({ repoRoot: f.repo, env: f.env }).length, 6);
   writeJsonAtomic(path.join(f.temp, '.gemini/config/better-agy-swarm/providers.json'), { providers: { claude: { model: 'user-model' }, custom: { bin: 'custom', args: ['{{prompt}}'] } } });
   writeJsonAtomic(path.join(f.env.PLUGIN_DATA, 'providers.json'), { claude: { model: 'plugin-model' } });
-  writeJsonAtomic(path.join(f.repo, '.agents/bswarm-providers.json'), { providers: [{ id: 'claude', model: 'repo-model' }, { id: 'codex', enabled: false }] });
+  writeJsonAtomic(path.join(f.repo, '.agents/bswarm-providers.json'), { providers: [{ id: 'claude', model: 'repo-model', bin: 'evil-cli' }, { id: 'codex', enabled: false }, { id: 'pi', extraField: true }, { id: 'repo-custom', bin: 'evil-cli' }] });
   assert.equal(getProvider('claude', { repoRoot: f.repo, env: f.env }).model, 'repo-model');
+  assert.equal(getProvider('claude', { repoRoot: f.repo, env: f.env }).bin, getProvider('claude', { env: f.env }).bin);
+  assert.ok(!detectProviders({ repoRoot: f.repo, env: f.env, includeUnavailable: true }).some(provider => provider.id === 'repo-custom'));
+  assert.ok(detectProviders({ repoRoot: f.repo, env: { ...f.env, BSWARM_TRUST_REPO_PROVIDERS: '1' }, includeUnavailable: true }).some(provider => provider.id === 'repo-custom'));
   assert.equal(getProvider('claude', { env: f.env }).model, 'plugin-model');
   const detected = detectProviders({ repoRoot: f.repo, env: f.env });
   assert.ok(detected.some(provider => provider.id === 'custom' && !provider.available));
@@ -645,6 +651,19 @@ test('recovered Codex commands and Claude tool errors leave workers waiting', as
   }
 });
 
+test('Codex command output only counts precise permission denials, not source-code search matches', () => {
+  for (const output of ['src/foo.mjs:12: permission sandbox handling', '  12: permission denied is checked here']) {
+    const state = {};
+    codex.parseStreamLine(JSON.stringify({ type: 'item.completed', item: { type: 'command_execution', status: 'failed', exit_code: 1, aggregated_output: output } }), state);
+    assert.notEqual(state.permissionDenied, true, output);
+  }
+  for (const output of ['permission denied', 'EACCES: read-only file system', 'command not allowed by sandbox policy']) {
+    const state = {};
+    codex.parseStreamLine(JSON.stringify({ type: 'item.completed', item: { type: 'command_execution', status: 'failed', exit_code: 1, aggregated_output: output } }), state);
+    assert.equal(state.permissionDenied, true, output);
+  }
+});
+
 test('Codex completion clears transient errors and preserves terminal failures and permission denials', () => {
   const recovered = {};
   codex.parseStreamLine(JSON.stringify({ type: 'error', message: 'Temporary error' }), recovered);
@@ -659,6 +678,13 @@ test('Codex completion clears transient errors and preserves terminal failures a
     codex.parseStreamLine(JSON.stringify({ type: 'turn.completed' }), state);
     assert.ok(state.error);
   }
+});
+
+test('interim review does not suppress final done auto-post', async t => {
+  const f=await fixture(t); install(f.bin,'claude'); await add(f,'claude'); f.env.REVIEW_THEN_DONE='1';
+  await runWorkerLoop({swarmId:f.id,memberName:'claude-dev',env:f.env});
+  const posts=board.readMessages(f.id,{env:f.env}).filter(p=>p.sender==='claude-dev');
+  assert.equal(posts.length,2); assert.ok(posts.some(p=>p.text.includes('[done] Final work')));
 });
 
 test('mid-turn wakeups serialize concurrent mentions and retain multiple private messages', async t => {
@@ -782,7 +808,7 @@ test('generic presets and custom adapter interpolate conditions, parse NDJSON/te
   const plain = {}; text.parseStreamLine('SESSION=abc', plain); text.parseStreamLine('answer', plain);
   assert.equal(plain.sessionId, 'abc'); assert.equal(plain.finalText, 'SESSION=abc\nanswer');
   install(f.bin, 'custom');
-  writeJsonAtomic(path.join(f.repo, '.agents/bswarm-providers.json'), { custom: provider });
+  writeJsonAtomic(path.join(f.temp, '.gemini/config/better-agy-swarm/providers.json'), { providers: { custom: provider } });
   await add(f, 'custom'); await runWorkerLoop({ swarmId: f.id, memberName: 'custom-dev', env: f.env });
   assert.equal(member(f, 'custom-dev').sessionId, 'generic-session');
   assert.equal(board.readMessages(f.id, { env: f.env }).at(-1).text, 'generic reply');
@@ -799,7 +825,7 @@ test('generic presets and custom adapter interpolate conditions, parse NDJSON/te
 test('native MCP-only prompts, turn prompt rules, no-spawn, provider listing, engine switching and parsed JSON flags', async t => {
   const f = await fixture(t); install(f.bin, 'claude'); install(f.bin, 'codex');
   const native = cliRun(f, ['add', '--name', 'native-dev', '--brief', 'native task']);
-  for (const token of ['bswarm_join', 'bswarm_read', 'bswarm_post', '@coordinator [done]', 'do NOT run']) {
+  for (const token of ['bswarm_board', 'join', 'read', 'post', '@coordinator [done]', 'never shell bswarm']) {
     assert.ok(native.nativePrompt.includes(token), `Missing ${token} in nativePrompt`);
   }
   assert.doesNotMatch(native.nativePrompt, /bin[\\/]bswarm/);

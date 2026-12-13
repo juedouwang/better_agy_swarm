@@ -261,7 +261,7 @@ async function main({ options: o, positional: p }) {
       if (!Object.hasOwn(state.members, o.name || p[0] || caller)) throw new Error('Unknown member');
       return getWorkspaceDiff(member.workspace || state.repoRoot, { baseRef: o.base || member.baseCommit || 'HEAD', maxChars: number(o['max-chars'], 20000) });
     }
-    default: throw new Error('Expected init/title/plan/add/join/post/read/wait/status/switch/kill/close/providers/channel/diff');
+    default: throw new Error('Expected init/title/plan/add/join/post/read/wait/status/switch/kill/close/providers/channel/diff/task');
   }
 }
 let parsed;

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, rmSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, rmSync, renameSync, statSync, watch, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +10,8 @@ import { writeJsonAtomic, appendJsonl, readJsonSafe, readJsonl, clearStaleRecove
 import { prepareSpawn, terminateChild, terminatePid, withPrependedPath } from '../l0-foundation/process-exec.mjs';
 import { redactSecrets, stripHostInternalEnv } from '../l0-foundation/redact.mjs';
 import { summarizeError } from '../l0-foundation/error-summary.mjs';
-import { TERMINAL_TURN_STATES } from '../l0-foundation/board-routing.mjs';
+import { TERMINAL_TURN_STATES, isCheckpoint, isDone } from '../l0-foundation/board-routing.mjs';
+import { stopAllBatchSchedulers } from './batch-runner.mjs';
 import * as board from '../l1-board/board.mjs';
 import { cleanupWorkspace, isWorkspaceCleanForClose } from '../l1-board/worktree.mjs';
 import { BUILTIN_TRANSLATOR, readTranslatorConfig } from './divisions.mjs';
@@ -117,13 +118,16 @@ export async function withConcurrencySlot(env, signal, fn) {
   mkdirSync(root, { recursive: true });
   let slotDir = null;
   let slotToken = null;
+  let backoffMs = 30;
+  const startIndex = Math.floor(Math.random() * maxSlots);
   while (!slotDir) {
     if (signal?.aborted) {
       const error = new Error('Worker stopped');
       error.name = 'AbortError';
       throw error;
     }
-    for (let i = 0; i < maxSlots; i++) {
+    for (let offset = 0; offset < maxSlots; offset++) {
+      const i = (startIndex + offset) % maxSlots;
       const candidate = path.join(root, `slot-${i}.lock`);
       const token = tryAcquireDir(candidate);
       if (token) {
@@ -132,7 +136,28 @@ export async function withConcurrencySlot(env, signal, fn) {
         break;
       }
     }
-    if (!slotDir) await delay(30 + Math.floor(Math.random() * 30));
+    if (!slotDir) {
+      const waitMs = backoffMs + Math.floor(Math.random() * Math.min(40, backoffMs));
+      await new Promise(resolve => {
+        let settled = false;
+        let watcher = null;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', done);
+          try { watcher?.close(); } catch {}
+          resolve();
+        };
+        const timer = setTimeout(done, waitMs);
+        signal?.addEventListener('abort', done, { once: true });
+        try {
+          watcher = watch(root, done);
+          watcher.on('error', done);
+        } catch {}
+      });
+      backoffMs = Math.min(250, Math.round(backoffMs * 1.5));
+    }
   }
   try {
     return await fn();
@@ -338,7 +363,7 @@ export function buildTurnPrompt({ swarmId, member, unreadMessages = [], directMe
   );
   if (hasWorkerMcp) {
     lines.push(
-      'For mid-turn `[checkpoint]` posts or reading earlier `#seq` posts, use your `bswarm` MCP tools (`read_board`, `post_message`, `swarm_status`). `post_message` also accepts optional `task_state` (`active|review|blocked|failed`) and `blocked_on`.',
+      'For mid-turn progress, post `[checkpoint]` with task_state `active`. Use task_state `review` only for the final completed delivery; `blocked`/`failed` are terminal states. You may also read earlier `#seq` posts with `read_board`.',
     );
   }
   const header = `${lines.join('\n')}\n${isFirstTurn ? `Your brief: ${member.brief}\n` : ''}Unread board messages:\n`;
@@ -405,14 +430,26 @@ function clearLockChildPid(lockDir) {
   try { unlinkSync(path.join(lockDir, 'child.json')); } catch {}
 }
 
-async function executeTurn({ command, adapter, childEnv, loc, state, patch, timeoutMs, permissionAbortStreak = 3, signal }) {
+const RECONNECT_STALL_RE = /\breconnecting\b|stream disconnected|transport error|error decoding response body/i;
+const TRANSIENT_STREAM_ERR_RE = /stream disconnected|reconnecting\.\.\.|transport error|error decoding response body|\bECONNRESET\b|\bETIMEDOUT\b|socket hang up/i;
+
+function formatTimeoutReason(kind, ms, priorError) {
+  const secs = Math.max(1, Math.round(ms / 1000));
+  const label = ms < 1000 ? `${ms}ms` : `${secs}s`;
+  const base = kind === 'idle' ? `Idle timed out after ${label} with no progress` : `Turn timed out after ${label}`;
+  const prev = typeof priorError === 'string' ? priorError.replace(/\s+/g, ' ').trim() : '';
+  if (!prev || prev.toLowerCase().includes('timed out')) return base;
+  return `${base} (last: ${prev.slice(0, 140)})`;
+}
+
+async function executeTurn({ command, adapter, childEnv, loc, state, patch, timeoutMs, idleTimeoutMs = 0, permissionAbortStreak = 3, signal }) {
   return new Promise(resolve => {
     let prepared;
     try {
       prepared = prepareSpawn(command.bin, command.args, childEnv);
     } catch (error) {
       state.error = error.message;
-      return resolve({ code: 1, exitSignal: null, timedOut: false });
+      return resolve({ code: 1, exitSignal: null, timedOut: false, timeoutKind: null });
     }
     const child = spawn(prepared.command, prepared.args, {
       cwd: command.cwd,
@@ -429,7 +466,9 @@ async function executeTurn({ command, adapter, childEnv, loc, state, patch, time
     let settled = false;
     let aborted = false;
     let timedOut = false;
+    let timeoutKind = null;
     let summaryTimer;
+    let idleTimer;
     let lastSummaryFlush = 0;
     let reportedSessionId = state.sessionId || null;
 
@@ -455,20 +494,36 @@ async function executeTurn({ command, adapter, childEnv, loc, state, patch, time
       else summaryTimer ||= setTimeout(flushSummary, remaining);
     }
 
-    function abort(reason) {
+    function abort(reason, { overwriteError = false } = {}) {
       if (aborted) return;
       aborted = true;
-      state.error ||= reason;
+      if (overwriteError) state.error = reason;
+      else state.error ||= reason;
       terminateChild(child, 'SIGTERM');
       escalation ||= setTimeout(() => terminateChild(child, 'SIGKILL'), 200);
+    }
+
+    const effectiveIdleMs = Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0 && idleTimeoutMs < timeoutMs
+      ? idleTimeoutMs
+      : 0;
+    function resetIdleTimer() {
+      if (!effectiveIdleMs || aborted || settled) return;
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        timedOut = true;
+        timeoutKind = 'idle';
+        abort(formatTimeoutReason('idle', effectiveIdleMs, state.error), { overwriteError: true });
+      }, effectiveIdleMs);
     }
 
     const onAbort = () => abort('Worker stopped');
     signal.addEventListener('abort', onAbort, { once: true });
     const timeout = setTimeout(() => {
       timedOut = true;
-      abort(`Turn timed out after ${timeoutMs}ms`);
+      timeoutKind = 'wall';
+      abort(formatTimeoutReason('wall', timeoutMs, state.error), { overwriteError: true });
     }, timeoutMs);
+    resetIdleTimer();
     const streams = [createInterface({ input: child.stdout }), createInterface({ input: child.stderr })];
 
     streams.forEach((stream, index) => stream.on('line', raw => {
@@ -480,6 +535,8 @@ async function executeTurn({ command, adapter, childEnv, loc, state, patch, time
       } else {
         stderr = `${stderr}\n${raw}`.slice(-20000);
       }
+      const reconnectLike = index === 1 || !event || event.type === 'error' || event.event === 'error' || event.type === 'reconnect';
+      if (raw.trim() && !(reconnectLike && RECONNECT_STALL_RE.test(raw))) resetIdleTimer();
       const cleanRaw = redactSecrets(raw);
       const cleanEvent = redactSecrets(event);
       try {
@@ -497,6 +554,7 @@ async function executeTurn({ command, adapter, childEnv, loc, state, patch, time
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
+      clearTimeout(idleTimer);
       clearTimeout(escalation);
       clearTimeout(closeGrace);
       clearTimeout(summaryTimer);
@@ -514,10 +572,10 @@ async function executeTurn({ command, adapter, childEnv, loc, state, patch, time
           state.permissionDenied = true;
           state.error ||= stderr.trim();
         }
-        resolve({ code, exitSignal, timedOut });
+        resolve({ code, exitSignal, timedOut, timeoutKind });
       }).catch(error => {
         state.error ||= error.message;
-        resolve({ code: 1, exitSignal, timedOut });
+        resolve({ code: 1, exitSignal, timedOut, timeoutKind });
       });
     }
 
@@ -546,16 +604,21 @@ function shouldAutoPost({ turnPosts, failed, finalText, reply }) {
   const hasFinalText = Boolean(String(finalText || '').trim());
   if (failed) return !turnPosts.some(post => post.taskState === 'failed' && post.text.trim() === reply.trim());
   if (!turnPosts.length) return hasFinalText;
-  const hasTerminalPost = turnPosts.some(post => post.done || TERMINAL_STATE_SET.has(post.taskState));
+  const replyIsDone = isDone(reply);
+  const hasTerminalPost = turnPosts.some(post => !isCheckpoint(post.text) && (post.taskState === 'blocked' || post.taskState === 'failed' || isDone(post.text) || (post.taskState === 'review' && !replyIsDone)));
   if (hasTerminalPost) return false;
   if (!hasFinalText) return false;
   return !turnPosts.some(post => post.text.trim() === reply.trim());
 }
 
-export async function runWorkerLoop({ swarmId, memberName, env = process.env, turnTimeoutMs }) {
+export async function runWorkerLoop({ swarmId, memberName, env = process.env, turnTimeoutMs, idleTimeoutMs }) {
   const loc = locations(swarmId, memberName, env);
-  const timeoutMs = Number(turnTimeoutMs ?? env.BSWARM_TURN_TIMEOUT_MS ?? 1800000);
+  const timeoutMs = Number(turnTimeoutMs ?? env.BSWARM_TURN_TIMEOUT_MS ?? 3600000);
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('Invalid turn timeout');
+  const rawIdle = idleTimeoutMs ?? (env.BSWARM_IDLE_TIMEOUT_MS !== undefined ? Number(env.BSWARM_IDLE_TIMEOUT_MS) : 420000);
+  const resolvedIdleMs = Number.isFinite(rawIdle) && rawIdle > 0 ? Math.min(rawIdle, timeoutMs) : 0;
+  const rawAutoResume = env.BSWARM_AUTO_RESUME_ON_TIMEOUT !== undefined ? Number(env.BSWARM_AUTO_RESUME_ON_TIMEOUT) : 1;
+  const maxAutoResumes = Number.isInteger(rawAutoResume) && rawAutoResume >= 0 ? Math.min(rawAutoResume, 2) : 1;
   const rawStreak = Number(env.BSWARM_PERMISSION_ABORT_STREAK ?? 3);
   const permissionAbortStreak = Number.isInteger(rawStreak) && rawStreak > 0 ? rawStreak : 3;
   const controller = new AbortController();
@@ -687,22 +750,6 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
             const extraArgs = isListener && member.engine === 'antigravity' && !baseExtraArgs.includes('--disable-slash-commands')
               ? [...baseExtraArgs, '--disable-slash-commands']
               : baseExtraArgs;
-            const command = adapter.buildTurnCommand({
-              prompt,
-              cwd: member.workspace,
-              sessionId: state.sessionId,
-              model: member.model,
-              profile: member.profile,
-              reasoningEffort: listenerEffort,
-              capability: isListener ? 'readonly' : (member.capability || 'workspace'),
-              mcpConfigPath,
-              workerMcp,
-              extraArgs,
-              bin: adapter.provider.bin,
-              workerName: memberName,
-              swarmId,
-              bswarmBin,
-            });
             const childEnv = {
               ...withPrependedPath(stripHostInternalEnv(env), repoBin),
               BSWARM_SWARM_ID: swarmId,
@@ -712,17 +759,67 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
               BSWARM_WORKER: '1',
               BSWARM_TURN_ID: turnId,
             };
-            turnResult = await executeTurn({
-              command,
-              adapter,
-              childEnv,
-              loc,
-              state,
-              patch: values => patch(values, { expectedTurnId: turnId }),
-              timeoutMs,
-              permissionAbortStreak,
-              signal: controller.signal,
-            });
+            const runAttempt = async attemptPrompt => {
+              const cmd = adapter.buildTurnCommand({
+                prompt: attemptPrompt,
+                cwd: member.workspace,
+                sessionId: state.sessionId,
+                model: member.model,
+                profile: member.profile,
+                reasoningEffort: listenerEffort,
+                capability: isListener ? 'readonly' : (member.capability || 'workspace'),
+                mcpConfigPath,
+                workerMcp,
+                extraArgs,
+                bin: adapter.provider.bin,
+                workerName: memberName,
+                swarmId,
+                bswarmBin,
+              });
+              return executeTurn({
+                command: cmd,
+                adapter,
+                childEnv,
+                loc,
+                state,
+                patch: values => patch(values, { expectedTurnId: turnId }),
+                timeoutMs,
+                idleTimeoutMs: resolvedIdleMs,
+                permissionAbortStreak,
+                signal: controller.signal,
+              });
+            };
+            turnResult = await runAttempt(prompt);
+            let autoResumes = 0;
+            while (
+              autoResumes < maxAutoResumes
+              && !direct
+              && !isListener
+              && !controller.signal.aborted
+              && Boolean(state.sessionId)
+              && !state.permissionDenied
+              && !state.abortedLoop
+              && (turnResult.timedOut || (state.error && TRANSIENT_STREAM_ERR_RE.test(String(state.error))))
+            ) {
+              const latest = board.getSwarmState(swarmId, { env }).members[memberName];
+              if (!latest || latest.status === 'killed' || latest.taskState === 'cancelled') break;
+              const prevErr = redactSecrets(String(state.error || 'turn timed out')).slice(0, 180);
+              autoResumes++;
+              try {
+                appendJsonl(loc.log, {
+                  timestamp: new Date().toISOString(),
+                  stream: 'system',
+                  raw: `Auto-resuming session ${state.sessionId} (attempt ${autoResumes}/${maxAutoResumes}) after: ${prevErr}`,
+                  event: { type: 'auto_resume', attempt: autoResumes, sessionId: state.sessionId, reason: prevErr },
+                });
+              } catch {}
+              state.error = null;
+              state.turnFailed = false;
+              state.finalText = '';
+              state._textBuf = '';
+              const resumePrompt = `Your previous turn was interrupted (${prevErr}). Check your current workspace and test status, finish any remaining work, and reply with your final @coordinator [done] summary.`;
+              turnResult = await runAttempt(resumePrompt);
+            }
           });
         } catch (error) {
           state.error = error.message;
@@ -1211,6 +1308,7 @@ export async function translateSwarmNow(swarmId, { env = process.env, forceRebui
   const loc = translatorLocations(swarmId, env);
   if (forceRebuild) {
     await stopTranslatorProcess(swarmId, { env }).catch(() => {});
+  await stopAllBatchSchedulers(swarmId, { env }).catch(() => {});
     mkdirSync(path.dirname(loc.chat), { recursive: true });
     writeFileSync(loc.chat, '', 'utf8');
     const prevState = readJsonSafe(loc.state, null);
@@ -1267,6 +1365,7 @@ export async function closeSwarmAndCleanup(swarmId, { env = process.env } = {}) 
     preClosePids = Object.fromEntries(Object.values(pre.members || {}).map(m => [m.name, m.pid || null]));
   } catch {}
   const closed = await board.closeSwarm(swarmId, { env });
+  await stopAllBatchSchedulers(swarmId, { env }).catch(() => {});
   await stopTranslatorProcess(swarmId, { env }).catch(() => {});
   const cleanedWorktrees = [];
   const preservedWorktrees = [];

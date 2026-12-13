@@ -24,7 +24,7 @@ const tools = [
     all: { ...bool, default: true },
     channel: str,
   }, [], { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }),
-  tool('post_message', 'Post a message to the current swarm board as this worker.', {
+  tool('post_message', 'Post a message to the current swarm board. Mid-turn progress: prefix text with [checkpoint] and use task_state active; use review only for the final completed delivery.', {
     text: str,
     channel: str,
     task_state: { type: 'string', enum: [...WORKER_POST_TASK_STATES] },
@@ -163,7 +163,7 @@ export function createWorkerMcpHandler({ dataDir, swarmId, memberName, turnId = 
         case 'initialize':
           result = {
             protocolVersion: params.protocolVersion || '2025-03-26',
-            serverInfo: { name: 'better-agy-swarm-worker', version: '0.4.0' },
+            serverInfo: { name: 'better-agy-swarm-worker', version: '0.5.0' },
             capabilities: { tools: {} },
           };
           break;
@@ -177,8 +177,10 @@ export function createWorkerMcpHandler({ dataDir, swarmId, memberName, turnId = 
           const definition = tools.find(item => item.name === params.name);
           if (!definition) return error(-32602, 'Unknown tool');
           try {
-            validate(definition.inputSchema, params.arguments ?? {});
-            const structuredContent = await call(params.name, params.arguments ?? {});
+            const rawArgs = { ...(params.arguments ?? {}) };
+            delete rawArgs.toolSummary;
+            validate(definition.inputSchema, rawArgs);
+            const structuredContent = await call(params.name, rawArgs);
             result = { content: [{ type: 'text', text: JSON.stringify(structuredContent) }], structuredContent };
           } catch (err) {
             result = { isError: true, content: [{ type: 'text', text: err.message }] };

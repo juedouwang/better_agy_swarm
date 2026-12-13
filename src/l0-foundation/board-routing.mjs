@@ -48,6 +48,7 @@ export const DEPARTMENTS = Object.freeze(['idea', 'builder', 'inspector']);
 
 const TASK_STATE_SET = new Set(TASK_STATES);
 const DONE_TAG_RE = /^\[(done)\]/i;
+const CHECKPOINT_TAG_RE = /^\[(checkpoint)\]/i;
 const TASK_SIGNAL_RE = /^\[(done|review|blocked|failed|checkpoint)\]/i;
 const TASK_SIGNAL_MAP = Object.freeze({
   done: 'review',
@@ -129,6 +130,17 @@ export function isDone(text) {
   if (lines.length < 2) return false;
   const tail = lastUnfencedNonEmptyLine(text);
   return Boolean(tail) && parseLeadingDone(tail) !== null;
+}
+
+export function isCheckpoint(text) {
+  if (parseLeadingTagged(text, CHECKPOINT_TAG_RE) === null) return false;
+  const lines = String(text ?? '').split(/\r?\n/);
+  if (lines.length >= 2) {
+    const tail = lastUnfencedNonEmptyLine(text);
+    const trailing = tail ? parseLeadingTagged(tail, TASK_SIGNAL_RE) : null;
+    if (trailing && trailing.tag !== 'checkpoint') return false;
+  }
+  return true;
 }
 
 export function parsePostTaskSignal(text) {

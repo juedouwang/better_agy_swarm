@@ -1688,3 +1688,13 @@ button.primary:disabled, .bs-primary-btn:disabled {
 .hv-bee.working .hv-st-dot { background: var(--sw-sky); box-shadow: 0 0 7px var(--sw-sky); }
 .hv-bee.done .hv-st-dot { box-shadow: 0 0 5px color-mix(in srgb, var(--sw-success) 60%, transparent); }
 .hv-bee .hv-dept-tag.has-slot { max-width: 63%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+/* High-fanout batch jobs strip */
+.ov-job-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); gap: 9px; }
+.ov-job-card { display: flex; flex-direction: column; gap: 7px; padding: 10px 12px; border: 1px solid var(--sw-line); border-radius: var(--r-md); background: var(--sw-card); }
+.ov-job-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ov-job-title { font-size: var(--text-sm); font-weight: 600; color: var(--sw-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-job-bar { display: flex; height: 6px; border-radius: 999px; overflow: hidden; background: var(--sw-fill); }
+.ov-job-bar .is-ok { background: var(--sw-success); transition: width .2s ease; }
+.ov-job-bar .is-bad { background: var(--sw-error); transition: width .2s ease; }
+.ov-job-meta { font: 500 11px/1.3 var(--sw-mono); color: var(--sw-fg-muted); }

@@ -16,14 +16,13 @@ export function isNativeAntigravityMember(member) {
 
 export function buildNativeWorkerPrompt({ swarmId, name, brief, briefSeq, workspace, mode, branch, channels = [], capability = 'workspace' }) {
   return [
-    `You are ${name} in swarm ${swarmId}. Work in ${workspace} (${mode || 'inherit'}${branch ? `, branch ${branch}` : ''}; capability: ${capability}).`,
+    `You are ${name} in swarm ${swarmId}. Workspace: ${workspace} (${mode || 'inherit'}${branch ? `, branch ${branch}` : ''}; ${capability}).`,
     `Brief #${briefSeq}: ${brief}`,
-    `Channels: ${channels.join(', ') || 'none'}.`,
-    `Coordinate strictly through the better-agy-swarm_bswarm MCP tools — do NOT run \`node bswarm\` or \`bswarm\` in the shell:`,
-    `1. Call \`bswarm_join\` with \`{ swarm_id: "${swarmId}", name: "${name}", conversation_id: "<your-conversation-id>" }\`.`,
-    `2. Call \`bswarm_read\` with \`{ swarm_id: "${swarmId}", since_seq: 0 }\` to review board context.`,
-    `3. Call \`bswarm_post\` with \`{ swarm_id: "${swarmId}", sender: "${name}", text: "..." }\` for checkpoints, blockers (\`task_state: "blocked"\`), or handoffs (\`task_state: "review"\`).`,
-    `4. Start your final completion post with \`@coordinator [done] <summary>\` (or the requested @recipient).`,
+    ...(channels.length ? [`Channels: ${channels.join(', ')}.`] : []),
+    `Use bswarm_board MCP directly (never shell bswarm):`,
+    `1. bswarm_board({ action:"join", swarm_id:"${swarmId}", name:"${name}", conversation_id:"<your-conv-id>" })`,
+    `2. bswarm_board({ action:"read", swarm_id:"${swarmId}", since_seq:0 })`,
+    `3. bswarm_board({ action:"post", swarm_id:"${swarmId}", sender:"${name}", text:"@coordinator [done] <summary>" }) (use task_state:"blocked" if blocked).`,
   ].join('\n');
 }
 

@@ -1,5 +1,10 @@
 import { takeover, recordStep, recordError, recordPermissionDenial, resetPermissionStreak, jsonEvent } from './common.mjs';
 
+function isPermissionDenialOutput(output) {
+  const lines = String(output).split(/\r?\n/).filter(line => !/^\s*(?:[^:\n]+:\d+(?::\d+)?\s*:|\d+:\s)/.test(line));
+  return /\b(?:permission denied|eacces|eperm|operation not permitted|approval required|requires approval|rejected by user|not allowed by|command not allowed|blocked by (?:policy|sandbox)|sandbox(?: policy)? (?:denied|blocked|violation|error|restriction)|read-only file system)\b/i.test(lines.join('\n'));
+}
+
 function hasCapabilityOverride(args) {
   return args.some(arg =>
     arg === '-s'
@@ -64,7 +69,7 @@ export function parseStreamLine(line, state) {
     if (event.type === 'item.completed' && item.type === 'command_execution') {
       const output = String(item.aggregated_output || item.error || '');
       if ((item.status === 'failed' || (typeof item.exit_code === 'number' && item.exit_code !== 0))
-        && /approval|permission|denied|not allowed|sandbox/i.test(output)) {
+        && isPermissionDenialOutput(output)) {
         recordPermissionDenial(state, output);
       } else if (item.status === 'completed' || item.exit_code === 0) {
         resetPermissionStreak(state);

@@ -111,6 +111,22 @@ test('Gate 4 — IDs, repository boundaries and environment hygiene', () => {
   for (const key of ['ANTiGRAVITY_CSRF_TOKEN', 'AGY_TOKEN', 'GEMINI_API_KEY', 'PASSWORD', 'Authorization', 'PRIVATE_KEY']) assert.equal(redacted[key], '[REDACTED]');
   assert.equal(redacted.PATH, '/bin');
   assert.equal(env.BSWARM_WORKER, '0');
+  for (const file of sources) {
+    if (file.includes(`${path.sep}ui${path.sep}`)) continue;
+    const text = readFileSync(file, 'utf8');
+    const rel = path.relative(root, file);
+    for (const match of text.matchAll(/(?<![.\w])(?:spawn|spawnSync|spawnImpl|execFile|execFileSync|execFileAsync|execute)\s*\(/g)) {
+      const start = match.index + match[0].length - 1;
+      let depth = 0, end = start;
+      for (let i = start; i < text.length; i++) {
+        const ch = text[i];
+        if (ch === '(') depth++;
+        else if (ch === ')' && --depth === 0) { end = i + 1; break; }
+      }
+      const callText = text.slice(match.index, end);
+      assert.match(callText, /\bwindowsHide\s*:\s*true\b/, `${rel} child_process call missing windowsHide: true -> ${callText.slice(0, 120)}`);
+    }
+  }
 });
 
 test('Gate 4 — official board & wake sidecar manifest', () => {

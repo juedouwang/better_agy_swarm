@@ -456,6 +456,7 @@ async function executeTurn({ command, adapter, childEnv, loc, state, patch, time
       env: childEnv,
       detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
       ...prepared.options,
     });
     if (child.pid) recordLockChildPid(loc.lock, child.pid);
@@ -1308,7 +1309,6 @@ export async function translateSwarmNow(swarmId, { env = process.env, forceRebui
   const loc = translatorLocations(swarmId, env);
   if (forceRebuild) {
     await stopTranslatorProcess(swarmId, { env }).catch(() => {});
-  await stopAllBatchSchedulers(swarmId, { env }).catch(() => {});
     mkdirSync(path.dirname(loc.chat), { recursive: true });
     writeFileSync(loc.chat, '', 'utf8');
     const prevState = readJsonSafe(loc.state, null);

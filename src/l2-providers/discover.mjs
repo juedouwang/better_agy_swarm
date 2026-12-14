@@ -345,6 +345,7 @@ function queryAgyCliModels(home, env, refresh) {
       timeout: 8000,
       maxBuffer: 2 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
       ...prepared.options,
     });
     if (result.status === 0 && typeof result.stdout === 'string') {
@@ -549,6 +550,7 @@ function queryOpencodeCliModels(home, env, refresh) {
       timeout: 8000,
       maxBuffer: 4 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
       ...prepared.options,
     });
     if (result.status === 0 && typeof result.stdout === 'string') {

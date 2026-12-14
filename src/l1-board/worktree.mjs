@@ -10,7 +10,7 @@ function gitEnv() {
 }
 function git(dir, args) {
   return execFileSync('git', ['--literal-pathspecs', '-C', dir, ...args], {
-    encoding: 'utf8', env: gitEnv(), stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024,
+    encoding: 'utf8', env: gitEnv(), stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024, windowsHide: true,
   }).trimEnd();
 }
 const execFileAsync = promisify(execFile);
@@ -228,7 +228,7 @@ export function getWorkspaceChangeCount(workspace, { baseRef = 'HEAD' } = {}) {
   const head = fast?.head || getHeadCommit(root);
   if (baseRef === 'HEAD' || baseRef === head) {
     const output = execFileSync('git', ['--literal-pathspecs', '-C', root, 'status', '--porcelain=v1', '-z', '--untracked-files=all'], {
-      encoding: 'utf8', env: gitEnv(), stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024,
+      encoding: 'utf8', env: gitEnv(), stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024, windowsHide: true,
     });
     return countPorcelainPaths(output);
   }
@@ -248,7 +248,7 @@ export function getWorkspaceDiff(workspace, { baseRef = 'HEAD', maxChars = 20000
   const untracked = git(root, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean);
   for (const file of untracked) {
     const result = spawnSync('git', ['--literal-pathspecs', '-C', root, 'diff', '--no-ext-diff', '--no-textconv', '--no-index', '--', '/dev/null', file],
-      { encoding: 'utf8', env: gitEnv(), stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 });
+      { encoding: 'utf8', env: gitEnv(), stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024, windowsHide: true });
     if (result.error || ![0, 1].includes(result.status)) throw result.error || new Error(result.stderr);
     diff += `\n${result.stdout}`;
   }

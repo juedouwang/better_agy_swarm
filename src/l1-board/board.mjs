@@ -631,7 +631,7 @@ export function listSwarms({ env = process.env } = {}) {
 }
 function memberCallsign(state, requested) {
   return typeof requested === 'string' && requested.trim() ? requested.trim()
-    : pickCallsign(Object.values(state.members).map(member => member.callsign));
+    : pickCallsign(Object.values(state.members).map(member => member.callsign), { seed: state.swarmId || state.repoRoot });
 }
 function releaseFinishedMember(state, member) {
   if (state.persistent && member.taskState === 'done' && member.activeChannel === 'main') {

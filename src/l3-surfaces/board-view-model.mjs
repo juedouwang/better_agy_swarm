@@ -533,7 +533,7 @@ export function enrichMembers(swarm, { head = 0, postStats = new Map(), messages
     const session = sessions.find(item => item.id === sessionGroup);
     let callsign = name === 'coordinator' ? 'Queen' : m.callsign;
     if (!callsign) {
-      callsign = pickCallsign([...usedCallsigns]);
+      callsign = pickCallsign([...usedCallsigns], { seed: swarm?.swarmId || swarm?.repoRoot });
       usedCallsigns.add(callsign);
     }
     list.push({

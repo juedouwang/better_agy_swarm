@@ -7,7 +7,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { getRepoIndexPath, normalizeRepoKey, getSwarmDir } from '../src/l0-foundation/paths.mjs';
-import { CALLSIGN_POOL } from '../src/l0-foundation/board-routing.mjs';
+import { CALLSIGN_POOL, pickCallsign } from '../src/l0-foundation/board-routing.mjs';
 import * as board from '../src/l1-board/board.mjs';
 import { getHeadCommit } from '../src/l1-board/worktree.mjs';
 import { buildTurnPrompt, wakeMentionedWorkers, stopWorkerProcess } from '../src/l2-providers/runner.mjs';
@@ -177,7 +177,8 @@ test('persistent repo swarm: repo-index registration, English callsigns, idle ha
   });
 
   const stateAfterAdd = board.getSwarmState(swarmId, { env: f.env });
-  assert.equal(stateAfterAdd.members['dev-alpha'].callsign, CALLSIGN_POOL[0]);
+  assert.equal(stateAfterAdd.members['dev-alpha'].callsign, pickCallsign([], { seed: swarmId }));
+  assert.ok(CALLSIGN_POOL.includes(stateAfterAdd.members['dev-alpha'].callsign));
   assert.equal(stateAfterAdd.members['dev-beta'].callsign, 'Athena');
 
   // Accept both workers as done -> persistent swarm transitions them into 0-token idle standby pool
@@ -866,10 +867,19 @@ test('init defaults to persistent for repo_root, handover keeps previous session
   assert.equal(legacySnap.activeSwarmId, legacy.swarm_id);
   const legA = legacySnap.members.find(m => m.name === 'astra-track-a-protocol');
   const legB = legacySnap.members.find(m => m.name === 'astra-track-b-codereview');
-  assert.equal(legA.callsign, CALLSIGN_POOL[0]);
-  assert.equal(legB.callsign, CALLSIGN_POOL[1]);
+  const expectedA = pickCallsign([], { seed: legacy.swarm_id });
+  const expectedB = pickCallsign([expectedA], { seed: legacy.swarm_id });
+  assert.equal(legA.callsign, expectedA);
+  assert.equal(legB.callsign, expectedB);
+  assert.notEqual(legA.callsign, legB.callsign);
   assert.equal(legA.sessionGroup, 'idle');
   assert.equal(legB.sessionGroup, 'idle');
+
+  // Seeded callsign shuffling gives distinct rosters across swarms while remaining deterministic per swarm
+  const rosterA = [pickCallsign([], { seed: 'swarm-proj-a' }), pickCallsign([pickCallsign([], { seed: 'swarm-proj-a' })], { seed: 'swarm-proj-a' })];
+  const rosterB = [pickCallsign([], { seed: 'swarm-proj-b' }), pickCallsign([pickCallsign([], { seed: 'swarm-proj-b' })], { seed: 'swarm-proj-b' })];
+  assert.deepEqual(rosterA, [pickCallsign([], { seed: 'swarm-proj-a' }), pickCallsign([rosterA[0]], { seed: 'swarm-proj-a' })]);
+  assert.notDeepEqual(rosterA, rosterB);
 
   // Close the legacy swarm
   await f.callOk('bswarm', { action: 'close', swarm_id: legacy.swarm_id, conversation_id: 'conv-legacy' });

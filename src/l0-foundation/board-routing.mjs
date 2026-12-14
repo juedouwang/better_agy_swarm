@@ -1,10 +1,42 @@
 // Shared pure routing primitives keep every L1 module dependent on L0 only.
-export const CALLSIGN_POOL = Object.freeze(['Turing', 'Lovelace', 'Kepler', 'Curie', 'Euler', 'Planck', 'Noether', 'Feynman', 'Gauss', 'Tesla', 'Darwin', 'Newton', 'Aristotle', 'Socrates', 'Faraday', 'Dirac', 'Ramanujan', 'Maxwell', 'Galileo', 'Hooke', 'Volta', 'Hertz', 'Fermi', 'Pasteur']);
-export function pickCallsign(used = []) {
+export const CALLSIGN_POOL = Object.freeze([
+  'Turing', 'Lovelace', 'Kepler', 'Curie', 'Euler', 'Planck', 'Noether', 'Feynman',
+  'Gauss', 'Tesla', 'Darwin', 'Newton', 'Aristotle', 'Socrates', 'Faraday', 'Dirac',
+  'Ramanujan', 'Maxwell', 'Galileo', 'Hooke', 'Volta', 'Hertz', 'Fermi', 'Pasteur',
+  'Shannon', 'Knuth', 'Hopper', 'Dijkstra', 'Babbage', 'Euclid', 'Hilbert', 'Bohr',
+  'Hubble', 'Sagan', 'Mendel', 'Leibniz', 'Laplace', 'Lorentz', 'Riemann', 'Lagrange',
+]);
+function hashSeed32(seed) {
+  let h = 2166136261;
+  const text = String(seed);
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+function seededCallsignOrder(seed) {
+  const pool = [...CALLSIGN_POOL];
+  if (seed === undefined || seed === null || seed === '') return pool;
+  let state = hashSeed32(seed) || 0x9e3779b9;
+  const nextRand = () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(nextRand() * (i + 1));
+    [pool[i], pool[j]] = [pool[j], pool[i]];
+  }
+  return pool;
+}
+export function pickCallsign(used = [], { seed } = {}) {
   const taken = new Set(used.filter(Boolean).map(value => String(value).toLowerCase()));
-  const first = CALLSIGN_POOL.find(name => !taken.has(name.toLowerCase()));
+  const pool = seededCallsignOrder(seed);
+  const first = pool.find(name => !taken.has(name.toLowerCase()));
   if (first) return first;
-  for (let suffix = 2; ; suffix++) { const candidate = `${CALLSIGN_POOL[0]}-${suffix}`; if (!taken.has(candidate.toLowerCase())) return candidate; }
+  for (let suffix = 2; ; suffix++) { const candidate = `${pool[0]}-${suffix}`; if (!taken.has(candidate.toLowerCase())) return candidate; }
 }
 function isFenceOpener(line, marker) {
   if (!marker) return false;

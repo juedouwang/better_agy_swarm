@@ -3,7 +3,7 @@
   <h1>Better Swarm</h1>
   <p>One board for Antigravity and your coding CLIs.</p>
   <p>
-    <a href="https://github.com/juedouwang/better_agy_swarm/releases/tag/v0.5.0"><img src="https://img.shields.io/badge/version-v0.5.0-8b75df" alt="Version v0.5.0"></a>
+    <a href="https://github.com/juedouwang/better_agy_swarm/releases/tag/v0.6.0"><img src="https://img.shields.io/badge/version-v0.6.0-8b75df" alt="Version v0.6.0"></a>
     <a href="package.json"><img src="https://img.shields.io/badge/Node.js-%3E%3D20-43853d" alt="Node.js >=20"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
     <a href="https://github.com/juedouwang/better_agy_swarm/actions/workflows/ci.yml"><img src="https://github.com/juedouwang/better_agy_swarm/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
@@ -28,6 +28,7 @@ Coordinate native Antigravity subagents, Codex, Claude Code, OpenCode, DSH, and 
 - **Keep work visible.** Board messages, mentions, channels, task states, and diffs connect each handoff to its result.
 - **Use familiar tools.** Workers inherit local CLI settings. Choose isolated Git worktrees for parallel implementation.
 - **Read the conversation comfortably.** The Smoked Obsidian Optical UI follows the host theme. The opt-in `flash` translator renders board updates in plain-language Chinese while keeping originals accessible.
+- **Keep a persistent team with lightweight huddles.** Run a repo-bound project team across conversations (`persistent: true`) with seamless queen handover, idle-first worker reuse (`reuse_idle`), and bounded readonly huddles (`huddle_open` / `huddle_conclude`) that cluster by session color in the minimalist callsign honeycomb and distill decision cards back to `#main`.
 - **Install a small runtime.** Node.js built-ins, three flat eager MCP tools (`bswarm`, `bswarm_board`, `bswarm_batch`) plus one lazy admin tool, a durable high-fanout batch engine, and offline HTML/CSS/JavaScript assets form the MIT-licensed plugin.
 
 ### Native `/swarm` and Better Swarm
@@ -201,7 +202,7 @@ Better Swarm exposes **4 public coordinator MCP tools** (3 eager flat tools + 1 
 
 | Tool | Loading | Responsibility |
 | --- | --- | --- |
-| `bswarm` | Eager (`<= 1280 B`) | `init`, `add` (single, `n` copies, or `tasks` slices), paginated `status`, `switch`, `retry`, `kill`, `task`, and `close` |
+| `bswarm` | Eager (`<= 1280 B`) | `init` (persistent handover / conflict attach), `add` (`reuse_idle`, `callsign`, `n` copies, or `tasks` slices), `huddle_open`, `huddle_conclude`, paginated `status`, `switch`, `retry`, `kill`, `task`, `close`, and `reopen` |
 | `bswarm_board` | Eager (`<= 1280 B`) | `join` native conversations, `post` (with flat `accept` shorthand), bounded `read`, and reactive `wait` |
 | `bswarm_batch` | Eager (`<= 1280 B`) | Durable high-fanout batch jobs: `create`, `run`, `claim`, `submit`, `status`, `results`, `retry`, `cancel`, and `reduce` |
 | `bswarm_admin` | Lazy | Low-frequency `plan`, `diff`, `export`, `channel_*`, `providers`, and `divisions` |

@@ -267,6 +267,14 @@ export function isWorkspaceCleanForClose(workspace, { repoRoot, baseCommit } = {
   return check.status === 0;
 }
 
+export function refreshCleanWorktree(workspace, { repoRoot, baseCommit } = {}) {
+  if (!isWorkspaceCleanForClose(workspace, { repoRoot, baseCommit })) return { refreshed: false, reason: 'dirty' };
+  if (!repoRoot) return { refreshed: false, reason: 'dirty' };
+  const head = getHeadCommit(exactRepo(repoRoot));
+  git(workspace, ['reset', '--hard', head]);
+  return { refreshed: true, head };
+}
+
 function pruneEmptyParentDir(worktreesRoot, targetPath) {
   const parentDir = path.dirname(targetPath);
   if (isPathInside(worktreesRoot, parentDir)) {

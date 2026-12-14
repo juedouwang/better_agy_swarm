@@ -1,4 +1,4 @@
-# Better Swarm v0.5.0 architecture
+# Better Swarm v0.6.0 architecture
 
 Better Swarm is an MIT-licensed, clean-room Antigravity plugin for coordinating native subagents and local coding CLIs. It uses official plugin, MCP, skill, rule, and Sidecar surfaces. Runtime modules use Node.js 20+ built-ins. The host supplies `sidecar_sdk` for official Sidecar transport.
 

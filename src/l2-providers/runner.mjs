@@ -176,13 +176,63 @@ function queued(queue) {
   }
 }
 
-function unread(swarmId, member, env) {
+function isHuddleCapped(channelObj) {
+  if (!channelObj || channelObj.kind !== 'huddle') return false;
+  if (channelObj.archived || channelObj.pausedByRoundCap) return true;
+  const maxRounds = channelObj.maxRounds;
+  const roundCount = Number(channelObj.roundCount) || 0;
+  return typeof maxRounds === 'number' && Number.isFinite(maxRounds) && roundCount >= maxRounds;
+}
+
+function isTargetBusyInOtherChannel(target, channelName) {
+  if (!target) return false;
+  const busy = target.status === 'working' || ['queued', 'active'].includes(target.taskState);
+  if (!busy) return false;
+  const activeChannel = typeof target.activeChannel === 'string' && target.activeChannel.trim()
+    ? target.activeChannel.trim()
+    : null;
+  return Boolean(activeChannel && activeChannel !== channelName);
+}
+
+function resolveAutoPostChannel(state, member) {
+  const activeChannel = typeof member?.activeChannel === 'string' && member.activeChannel.trim()
+    ? member.activeChannel.trim()
+    : null;
+  if (!activeChannel || activeChannel === 'main') return 'main';
+  const channels = state?.channels || {};
+  if (!Object.hasOwn(channels, activeChannel)) return 'main';
+  return channels[activeChannel]?.archived ? 'main' : activeChannel;
+}
+
+function unread(swarmId, member, env, swarm = null) {
   if (member?.role === 'listener') {
     return board.readMessages(swarmId, { sinceSeq: member.lastReadSeq || 0, all: true, env })
       .filter(message => !message.control && message.sender !== member.name && String(message.text || '').trim());
   }
-  return board.readMessages(swarmId, { sinceSeq: member.lastReadSeq || 0, memberName: member.name, env })
-    .filter(message => message.sender !== member.name && (message.recipients?.includes(member.name) || message.channels?.length));
+  const state = swarm || board.getSwarmState(swarmId, { env });
+  const channels = state?.channels || {};
+  const activeChannel = typeof member?.activeChannel === 'string' && member.activeChannel.trim()
+    ? member.activeChannel.trim()
+    : null;
+  const activeChannelObj = activeChannel && activeChannel !== 'main' && Object.hasOwn(channels, activeChannel)
+    ? channels[activeChannel]
+    : null;
+  const inActiveHuddle = Boolean(activeChannelObj && activeChannelObj.kind === 'huddle' && !activeChannelObj.archived);
+  if (inActiveHuddle && isHuddleCapped(activeChannelObj)) return [];
+  return board.readMessages(swarmId, {
+    sinceSeq: member.lastReadSeq || 0,
+    memberName: member.name,
+    ...(inActiveHuddle ? { channel: activeChannel } : {}),
+    env,
+  }).filter(message => {
+    if (message.sender === member.name) return false;
+    if (!(message.recipients?.includes(member.name) || message.channels?.length)) return false;
+    const msgChannel = typeof message.channel === 'string' && message.channel.trim() ? message.channel.trim() : 'main';
+    const msgChannelObj = Object.hasOwn(channels, msgChannel) ? channels[msgChannel] : null;
+    if (isHuddleCapped(msgChannelObj)) return false;
+    if (msgChannelObj?.kind === 'huddle' && isTargetBusyInOtherChannel(member, msgChannel)) return false;
+    return true;
+  });
 }
 
 const TERMINAL_STATE_SET = new Set(TERMINAL_TURN_STATES);
@@ -348,9 +398,38 @@ function isAutoWakeEligible(member) {
 
 export function buildTurnPrompt({ swarmId, member, unreadMessages = [], directMessage, isFirstTurn, hasWorkerMcp = false }) {
   const capability = member.capability || 'workspace';
-  const lines = [
+  const activeChannel = typeof member?.activeChannel === 'string' && member.activeChannel.trim()
+    ? member.activeChannel.trim()
+    : null;
+  const boundaryNote = typeof member?.boundaryNote === 'string' && member.boundaryNote.trim()
+    ? member.boundaryNote.trim()
+    : null;
+  const isNonMainChannel = Boolean(activeChannel && activeChannel !== 'main');
+  const lines = [];
+  if (boundaryNote || isNonMainChannel) {
+    lines.push(
+      '## Context Boundary',
+      `Channel: #${activeChannel || 'main'}`,
+    );
+    if (boundaryNote) lines.push(`Boundary: ${boundaryNote}`);
+    lines.push(
+      'You are serving this specific task/session boundary. Prior session memory is background context only — do NOT mix previous task deliverables into this reply.',
+    );
+    if (capability === 'readonly' && isNonMainChannel) {
+      lines.push(
+        'You are in READONLY huddle mode — discuss and analyze only, do NOT edit files.',
+      );
+      if (directMessage == null) {
+        lines.push(
+          'In this huddle channel, you can discuss directly with peers via `@peer` without waiting for the coordinator each round.',
+        );
+      }
+    }
+    lines.push('');
+  }
+  lines.push(
     `You are ${member.name} in swarm ${swarmId}. Workspace: ${member.workspace} (capability: ${capability}).`,
-  ];
+  );
   if (directMessage != null) {
     lines.push(
       'PRIVATE direct follow-up. Reply privately through your final output. Do NOT post publicly to the board unless explicitly asked.',
@@ -365,6 +444,11 @@ export function buildTurnPrompt({ swarmId, member, unreadMessages = [], directMe
     lines.push(
       'For mid-turn progress, post `[checkpoint]` with task_state `active`. Use task_state `review` only for the final completed delivery; `blocked`/`failed` are terminal states. You may also read earlier `#seq` posts with `read_board`.',
     );
+    if (isNonMainChannel) {
+      lines.push(
+        `When calling MCP \`post_message\` or \`read_board\`, pass \`channel: "${activeChannel}"\` so your posts stay in this channel.`,
+      );
+    }
   }
   const header = `${lines.join('\n')}\n${isFirstTurn ? `Your brief: ${member.brief}\n` : ''}Unread board messages:\n`;
   let body = unreadMessages.map(message => `#${message.seq} @${message.sender}: ${message.text}`).join('\n');
@@ -398,18 +482,28 @@ export function triggerWorkerWakeup({ swarmId, memberName, env = process.env, de
 
 export function wakeMentionedWorkers(swarmId, messages, env = process.env) {
   const state = board.getSwarmState(swarmId, { env });
-  const names = new Set(messages
-    .filter(message => !(message.sender === 'coordinator' && message.done))
-    .flatMap(message => {
-      const updates = message.taskUpdates && typeof message.taskUpdates === 'object' ? message.taskUpdates : null;
-      return (message.recipients || []).filter(name => {
-        if (!updates || !Object.hasOwn(updates, name)) return true;
+  const channels = state.channels || {};
+  const members = state.members || {};
+  const names = new Set();
+  for (const message of messages || []) {
+    if (!message || (message.sender === 'coordinator' && message.done)) continue;
+    const channelName = typeof message.channel === 'string' && message.channel.trim() ? message.channel.trim() : 'main';
+    const channelObj = Object.hasOwn(channels, channelName) ? channels[channelName] : null;
+    if (isHuddleCapped(channelObj)) continue;
+    const updates = message.taskUpdates && typeof message.taskUpdates === 'object' ? message.taskUpdates : null;
+    for (const name of message.recipients || []) {
+      if (updates && Object.hasOwn(updates, name)) {
         const spec = updates[name];
         const nextState = typeof spec === 'string' ? spec : spec?.state;
-        return !TERMINAL_STATE_SET.has(nextState);
-      });
-    }));
-  for (const name of names) if (isAutoWakeEligible(state.members[name])) triggerWorkerWakeup({ swarmId, memberName: name, env });
+        if (TERMINAL_STATE_SET.has(nextState)) continue;
+      }
+      const target = Object.hasOwn(members, name) ? members[name] : null;
+      if (!isAutoWakeEligible(target)) continue;
+      if (isTargetBusyInOtherChannel(target, channelName)) continue;
+      names.add(name);
+    }
+  }
+  for (const name of names) triggerWorkerWakeup({ swarmId, memberName: name, env });
 }
 
 function cleanStateForSummary(state) {
@@ -638,7 +732,7 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
         if (swarm.closed || !external(member)) break;
         const requests = queued(loc.queue);
         const direct = requests.find(request => request.directMessage !== null && request.directMessage !== undefined);
-        const messages = unread(swarmId, member, env);
+        const messages = unread(swarmId, member, env, swarm);
         const consumed = direct ? [direct] : requests.filter(request => request.directMessage == null);
         if (!direct && member.taskState === 'cancelled') {
           for (const request of consumed) try { unlinkSync(request.file); } catch {}
@@ -922,6 +1016,7 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
             await board.postMessage(swarmId, {
               sender: memberName,
               text: reply,
+              channel: resolveAutoPostChannel(current, currentMember),
               turnId,
               ...(failed ? { taskState: 'failed' } : {}),
               env,
@@ -996,7 +1091,7 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
     const member = swarm.members[memberName];
     if (!swarm.closed && external(member) && !member.activeTurnId) {
       const pendingDirect = queued(loc.queue).some(request => request.directMessage != null);
-      if (pendingDirect || (isAutoWakeEligible(member) && (queued(loc.queue).length || unread(swarmId, member, env).length))) {
+      if (pendingDirect || (isAutoWakeEligible(member) && (queued(loc.queue).length || unread(swarmId, member, env, swarm).length))) {
         triggerWorkerWakeup({ swarmId, memberName, env });
       }
     }

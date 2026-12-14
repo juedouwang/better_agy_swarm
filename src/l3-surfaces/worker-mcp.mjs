@@ -163,7 +163,7 @@ export function createWorkerMcpHandler({ dataDir, swarmId, memberName, turnId = 
         case 'initialize':
           result = {
             protocolVersion: params.protocolVersion || '2025-03-26',
-            serverInfo: { name: 'better-agy-swarm-worker', version: '0.5.0' },
+            serverInfo: { name: 'better-agy-swarm-worker', version: '0.6.0' },
             capabilities: { tools: {} },
           };
           break;

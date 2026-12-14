@@ -933,6 +933,28 @@
       }).join('')}</div>
     </section>` : '';
 
+    const decisionsList = Array.isArray(snap.decisions) ? snap.decisions : [];
+    const recentDecisions = decisionsList.slice(-3).reverse();
+    const decisionsHtml = recentDecisions.length ? `<section class="ov-decisions" aria-label="已沉淀结论">
+      <div class="ov-sec-head"><h3>已沉淀结论</h3><span class="ov-sec-cnt">${decisionsList.length}</span></div>
+      <div class="ov-decision-list">${recentDecisions.map(d => {
+        const huddleTag = d.huddle ? `<span class="bs-tag hv-ch-sess" style="--sp-rgb:var(--sw-session-teal-rgb)">#${esc(d.huddle)}</span>` : '';
+        const topicTxt = d.topic || d.huddle || '小群决议';
+        const parts = Array.isArray(d.participants) && d.participants.length
+          ? d.participants.map(n => byName.get(n)?.callsign || n).join(' · ')
+          : '';
+        const tStr = fmtClock(d.concludedAt);
+        return `<article class="ov-decision-card">
+          <div class="ov-decision-head">
+            ${huddleTag}
+            <strong class="ov-decision-topic" title="${esc(topicTxt)}">${esc(topicTxt)}</strong>
+          </div>
+          <p class="ov-decision-summary">${esc(cleanSnippet(d.summary || '', 220))}</p>
+          ${(parts || tStr) ? `<div class="ov-decision-foot"><span>${esc(parts)}</span>${tStr ? `<time>${esc(tStr)}</time>` : ''}</div>` : ''}
+        </article>`;
+      }).join('')}</div>
+    </section>` : '';
+
     wrap.innerHTML = `<section class="ov-mission" aria-label="任务总览">
       <div class="ov-mission-title">
         <h2>${esc(missionTitle)}</h2>
@@ -946,6 +968,7 @@
       </div>
     </section>
     ${alertsHtml}
+    ${decisionsHtml}
     ${jobsHtml}
     <section aria-label="任务线">
       <div class="ov-sec-head"><h3>任务线</h3><span class="ov-sec-cnt">${workstreams.length}</span></div>
@@ -995,11 +1018,30 @@
   }
 
   const HEX_NEIGHBORS = [[-1, 0], [1, 0], [0, -1], [1, -1], [-1, 1], [0, 1]];
+  const HEX_RING1_CLUSTER = [[-1, 0], [0, -1], [1, -1], [1, 0], [0, 1], [-1, 1]];
   const HEX_SPIRAL_DIRS = [[1, -1], [1, 0], [0, 1], [-1, 1], [-1, 0], [0, -1]];
+  const SESSION_PALETTE = [
+    { key: 'main', rgb: 'var(--sw-session-amber-rgb)', hex: 'var(--sw-session-amber)' },
+    { key: 'h1',   rgb: 'var(--sw-session-teal-rgb)',  hex: 'var(--sw-session-teal)' },
+    { key: 'h2',   rgb: 'var(--sw-session-violet-rgb)', hex: 'var(--sw-session-violet)' },
+    { key: 'h3',   rgb: 'var(--sw-session-coral-rgb)', hex: 'var(--sw-session-coral)' },
+  ];
+  const CAP_LABEL = { readonly: '只读', workspace: '工作区读写', full: '完全放行' };
+
+  function resolveMemberSession(m, stRec) {
+    if (!m) return 'main';
+    if (m.name === 'coordinator' || m.role === 'coordinator') return 'main';
+    if (m.sessionGroup) return m.sessionGroup;
+    if (m.activeChannel && m.activeChannel !== 'main') return m.activeChannel;
+    if (m.activeChannel === null) return 'idle';
+    if (stRec?.visualState === 'done' || m.taskState === 'standby') return 'idle';
+    if (m.status === 'waiting' && m.taskState === 'done') return 'idle';
+    return 'main';
+  }
 
   function axialRingSlots(count) {
     const out = [];
-    for (const cell of HEX_NEIGHBORS) {
+    for (const cell of HEX_RING1_CLUSTER) {
       if (out.length >= count) return out;
       out.push(cell);
     }
@@ -1040,8 +1082,22 @@
       occupied.set('0,0', coord.name);
       axialOf.set(coord.name, [0, 0]);
     }
+    const sessionOrder = new Map([['main', 0]]);
+    let nextSessionRank = 1;
+    for (const m of workers) {
+      const sg = resolveMemberSession(m);
+      if (sg !== 'idle' && !sessionOrder.has(sg)) sessionOrder.set(sg, nextSessionRank++);
+    }
+    const clusteredWorkers = [...workers].sort((a, b) => {
+      const ga = resolveMemberSession(a);
+      const gb = resolveMemberSession(b);
+      const ra = ga === 'idle' ? 999 : (sessionOrder.get(ga) ?? 500);
+      const rb = gb === 'idle' ? 999 : (sessionOrder.get(gb) ?? 500);
+      if (ra !== rb) return ra - rb;
+      return String(a.callsign || a.name).localeCompare(String(b.callsign || b.name));
+    });
     const slots = axialRingSlots(workerCount);
-    workers.forEach((m, idx) => {
+    clusteredWorkers.forEach((m, idx) => {
       const [q, r] = slots[idx] || [0, 0];
       occupied.set(`${q},${r}`, m.name);
       axialOf.set(m.name, [q, r]);
@@ -1094,7 +1150,7 @@
       .sort((a, b) => a.prio - b.prio || Math.abs(a.x - cx) - Math.abs(b.x - cx) || a.y - b.y)
       .slice(0, ghostCap);
 
-    const rowSlices = workerCount ? [{ row: 0, y: coordY, items: workers }] : [];
+    const rowSlices = workerCount ? [{ row: 0, y: coordY, items: clusteredWorkers }] : [];
     const budgets = tier === 1
       ? { peerCap: 6, labelCap: narrow ? 2 : 6, stripCap: 8, depCap: 6, selectedOnly: false }
       : tier === 2
@@ -1105,7 +1161,7 @@
       w, h, cx, coordY, hexR, hexW, hexH,
       cardHalfH: hexR, cardHalfW: hexW / 2,
       tier, narrow, totalRows: maxR - minR + 1, rowSlices, ghostCells,
-      pos, rowOf, colOf, budgets,
+      pos, rowOf, colOf, axialOf, clusteredOrder: clusteredWorkers.map(m => m.name), budgets,
     };
   }
 
@@ -1151,6 +1207,8 @@
       state = {
         zoom: 1,
         focus: { mode: 'swarm' },
+        sessionFilter: 'all',
+        lastSwarmId: '',
         narrow: false,
         lastSnap: null,
         lastOpts: {},
@@ -1160,6 +1218,11 @@
       };
       hvStateMap.set(hostEl, state);
     }
+    const curSwarmId = String(snap?.activeSwarmId || snap?.id || snap?.swarm || '');
+    if (curSwarmId && state.lastSwarmId && curSwarmId !== state.lastSwarmId) {
+      state.sessionFilter = 'all';
+    }
+    if (curSwarmId) state.lastSwarmId = curSwarmId;
     state.lastSnap = snap;
     state.lastOpts = opts || {};
 
@@ -1192,6 +1255,16 @@
       root.dataset.hvInit = '1';
       root.className = 'hv';
       root.innerHTML = '<div class="hv-sum"></div><div class="hv-view"><div class="hv-stage"><svg class="hv-svg" aria-hidden="true"></svg><div class="hv-bees"></div></div><div class="hv-zoom"><button type="button" title="缩小" aria-label="缩小">−</button><button type="button" title="重置缩放" aria-label="重置缩放">100%</button><button type="button" title="放大" aria-label="放大">+</button></div><div class="hv-card" hidden></div></div>';
+
+      const sumInitEl = root.querySelector('.hv-sum');
+      sumInitEl?.addEventListener?.('click', ev => {
+        const pill = ev.target?.closest?.('[data-session-filter]');
+        if (!pill) return;
+        state.sessionFilter = pill.dataset.sessionFilter || 'all';
+        if (state.lastSnap) {
+          map(state.lastSnap, hostEl, { ...state.lastOpts, sessionFilter: state.sessionFilter });
+        }
+      });
 
       const chronicleEl = document.createElement('section');
       chronicleEl.className = 'hv-chronicle';
@@ -1404,26 +1477,71 @@
     const focusTouches = name => (focus.mode === 'member' && focus.name === name)
       || (focus.mode === 'pair' && (focus.a === name || focus.b === name));
 
+    const cleanSessionLabel = (raw, fallback) => {
+      const s = typeof raw === 'string' ? raw.trim() : '';
+      return (!s || /^\?+$/.test(s)) ? fallback : s;
+    };
+    const sessionsMeta = new Map();
+    const rawSessions = Array.isArray(snap?.sessions) ? snap.sessions : [];
+    rawSessions.forEach((s, i) => {
+      if (!s || !s.id) return;
+      const pal = SESSION_PALETTE[Math.min(i, SESSION_PALETTE.length - 1)];
+      const fb = s.id === 'main' ? '主群' : `#${s.id}`;
+      sessionsMeta.set(s.id, {
+        ...s,
+        label: cleanSessionLabel(s.label, fb),
+        short: cleanSessionLabel(s.short, fb),
+        rgb: s.rgb || pal.rgb,
+        hex: s.hex || pal.hex,
+      });
+    });
+    if (!sessionsMeta.has('main')) {
+      sessionsMeta.set('main', { id: 'main', label: '主群', short: '主群', rgb: 'var(--sw-session-amber-rgb)', hex: 'var(--sw-session-amber)' });
+    }
+    const memberSessionOf = m => resolveMemberSession(m, stInfo.members[m?.name]);
+    for (const m of members) {
+      const sg = memberSessionOf(m);
+      if (sg !== 'idle' && !sessionsMeta.has(sg)) {
+        const pal = SESSION_PALETTE[Math.min(sessionsMeta.size, SESSION_PALETTE.length - 1)];
+        sessionsMeta.set(sg, { id: sg, label: m.sessionLabel || `#${sg}`, short: `#${sg}`, rgb: m.sessionRgb || pal.rgb, hex: pal.hex });
+      }
+    }
+    if (opts.sessionFilter !== undefined) state.sessionFilter = opts.sessionFilter || 'all';
+    if (state.sessionFilter !== 'all' && state.sessionFilter !== 'idle' && !sessionsMeta.has(state.sessionFilter)) {
+      state.sessionFilter = 'all';
+    }
+    const activeSessionFilter = state.sessionFilter || 'all';
+
     if (sumEl) {
       const modeTag = stInfo.live
-        ? '<span class="bs-tag ok">实时 LIVE</span>'
+        ? `<span class="bs-tag ok">${snap?.persistent ? '常驻 LIVE' : '实时 LIVE'}</span>`
         : `<span class="bs-tag info mono">回放 #${stInfo.seq}</span>`;
       const tierNote = dims.tier === 3
         ? `<span class="bs-tag muted">${total} 成员高密度视图</span>`
         : '';
-      const legendHtml = `<span class="hv-legend" aria-hidden="true"><span><i class="lg-bus"></i>调度轨</span><span><i class="lg-peer"></i>工蜂互审</span><span><i class="lg-dep"></i>阻塞等待</span></span>`;
+      const sCounts = new Map();
+      for (const m of members) {
+        const sg = memberSessionOf(m);
+        sCounts.set(sg, (sCounts.get(sg) || 0) + 1);
+      }
+      const idleTotal = sCounts.get('idle') || 0;
+      const pills = [
+        { id: 'all', label: '全部', rgb: 'var(--sw-session-amber-rgb)', count: members.length, noDot: true },
+        ...[...sessionsMeta.values()].filter(s => s.id === 'main' || (sCounts.get(s.id) || 0) > 0).map(s => ({
+          id: s.id,
+          label: s.label || s.short || s.id,
+          rgb: s.rgb,
+          count: sCounts.get(s.id) || 0,
+          title: s.topic ? `${s.topic}${s.maxRounds ? ` (${s.roundCount || 0}/${s.maxRounds})` : ''}` : '',
+        })),
+        ...(snap?.persistent || idleTotal > 0 ? [{ id: 'idle', label: '空闲待命', rgb: 'var(--sw-session-idle-rgb)', count: idleTotal }] : []),
+      ];
+      const pillsHtml = `<div class="hv-session-pills" role="group" aria-label="会话筛选">${pills.map(p => `<button type="button" class="hv-s-pill${activeSessionFilter === p.id ? ' is-active' : ''}" data-session-filter="${esc(p.id)}" style="--sp-rgb:${p.rgb}"${p.title ? ` title="${esc(p.title)}"` : ''}>${p.noDot ? '' : '<i class="hv-s-dot" aria-hidden="true"></i>'}<span>${esc(p.label)}</span><span class="hv-s-cnt">${p.count}</span></button>`).join('')}</div>`;
       const latestTarget = latestComm ? explicitTargetsOf(latestComm, String(latestComm.agent ?? latestComm.sender ?? ''))[0] : '';
       const crumb = latestComm && latestTarget
         ? `<span class="hv-crumb">${esc(latestComm.agent || latestComm.sender)} → ${esc(latestTarget)} #${latestComm.seq}</span>`
         : '';
-      sumEl.innerHTML = `<div class="ov-dots">
-          ${modeTag}
-          ${tierNote}
-          ${counts.active ? `<span class="ov-dot-item"><i class="ov-dot info"></i>工作中 ${counts.active}</span>` : ''}
-          ${counts.review ? `<span class="ov-dot-item"><i class="ov-dot warn"></i>待审查 ${counts.review}</span>` : ''}
-          ${counts.blocked ? `<span class="ov-dot-item"><i class="ov-dot warn"></i>已阻塞 ${counts.blocked}</span>` : ''}
-          ${counts.failed ? `<span class="ov-dot-item"><i class="ov-dot bad"></i>异常 ${counts.failed}</span>` : ''}
-        </div><div class="hv-sum-right">${legendHtml}${crumb}</div>`;
+      sumEl.innerHTML = `<div class="ov-dots">${modeTag}${tierNote}${pillsHtml}</div>${crumb ? `<div class="hv-sum-right">${crumb}</div>` : ''}`;
     }
 
     const peerActiveSet = new Set();
@@ -1595,21 +1713,54 @@
           ? `<g class="hv-empty-pill"><rect x="${(narrow ? 12 : cx - 144).toFixed(1)}" y="${(h - 36).toFixed(1)}" width="288" height="24" rx="12" fill="var(--sw-card)" stroke="rgba(95,184,138,0.4)"/><text x="${(narrow ? 156 : cx).toFixed(1)}" y="${(h - 20).toFixed(1)}" text-anchor="middle" fill="var(--sw-success)" font-size="${narrow ? 10 : 11}">✓ 当前协作流健康，暂无阻塞或运行异常成员</text></g>`
           : '';
 
+      const auraDefs = [];
+      const auraShapes = [];
+      const sessionArcs = [];
+      for (const sMeta of sessionsMeta.values()) {
+        const sMembers = members.filter(m => memberSessionOf(m) === sMeta.id);
+        if (!sMembers.length) continue;
+        const pts = sMembers.map(m => pos.get(m.name)).filter(Boolean);
+        if (!pts.length) continue;
+        const acx = pts.reduce((a, p) => a + p.x, 0) / pts.length;
+        const acy = pts.reduce((a, p) => a + p.y, 0) / pts.length;
+        const isDim = activeSessionFilter !== 'all' && activeSessionFilter !== sMeta.id;
+        const gid = `hv-aura-${sMeta.id.replace(/[^a-z0-9]/gi, '_')}`;
+        auraDefs.push(`<radialGradient id="${gid}" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="rgb(${sMeta.rgb})" stop-opacity="0.20"/><stop offset="68%" stop-color="rgb(${sMeta.rgb})" stop-opacity="0.05"/><stop offset="100%" stop-color="rgb(${sMeta.rgb})" stop-opacity="0"/></radialGradient>`);
+        auraShapes.push(`<circle cx="${acx.toFixed(1)}" cy="${acy.toFixed(1)}" r="${(hexR * 1.8 + pts.length * 18).toFixed(1)}" fill="url(#${gid})" opacity="${isDim ? 0.12 : 1}" pointer-events="none"/>`);
+        if (sMeta.id !== 'main' && pts.length >= 2) {
+          for (let i = 0; i < pts.length; i++) {
+            for (let j = i + 1; j < pts.length; j++) {
+              const p1 = pts[i], p2 = pts[j];
+              const mx = (p1.x + p2.x) / 2, my = (p1.y + p2.y) / 2 - 10;
+              sessionArcs.push(`<path class="hv-huddle-arc" d="M${p1.x},${p1.y} Q${mx.toFixed(1)},${my.toFixed(1)} ${p2.x},${p2.y}" fill="none" stroke="rgba(${sMeta.rgb}, ${isDim ? 0.14 : 0.72})" stroke-width="2.1" stroke-dasharray="5 6"/>`);
+            }
+          }
+        }
+      }
+      const busyCnt = members.filter(m => isWorkerMember(m) && memberSessionOf(m) !== 'idle').length;
+      const idleCnt = members.filter(m => isWorkerMember(m) && memberSessionOf(m) === 'idle').length;
+      const svgStatusText = (snap?.persistent && stInfo.live)
+        ? `活跃 ${busyCnt} · 空闲 ${idleCnt}`
+        : `${done}/${total} 已完成`;
+
       svgEl.innerHTML = `<defs>
         <pattern id="hv-hex-grid" width="48" height="27.71" patternUnits="userSpaceOnUse">
           <path d="M0,13.86 L8,0 H24 L32,13.86 H48 M32,13.86 L24,27.71 M0,13.86 L8,27.71" fill="none" stroke="currentColor" stroke-opacity="0.045" stroke-width="0.8"/>
         </pattern>
+        ${auraDefs.join('')}
         <marker id="hv-dot-peer" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="4.5" markerHeight="4.5"><circle cx="4" cy="4" r="2.8" fill="var(--sw-peer)"/></marker>
         <marker id="hv-arrow-wait" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse"><path d="M0,1 L10,5 L0,9 z" fill="var(--sw-honey)"/></marker>
       </defs>
       <rect width="${w}" height="${h}" fill="url(#hv-hex-grid)" pointer-events="none"/>
+      ${auraShapes.join('')}
       ${ghostHtml}
       ${tethers.join('')}
+      ${sessionArcs.join('')}
       ${peerArcs.join('')}
       ${pulsePaths.join('')}
       ${depArrows.join('')}
       ${emptyModeCallout}
-      <text x="${w - 14}" y="15" text-anchor="end" fill="currentColor" opacity="0.52" font-size="10.5" font-family="var(--sw-mono)" font-weight="500">${done}/${total} 已完成</text>`;
+      <text x="${w - 14}" y="15" text-anchor="end" fill="currentColor" opacity="0.52" font-size="10.5" font-family="var(--sw-mono)" font-weight="500">${svgStatusText}</text>`;
     }
 
     if (beesEl) {
@@ -1626,38 +1777,46 @@
         btn.type = 'button';
         const isSel = (focus.mode === 'member' && focus.name === m.name)
           || (focus.mode === 'pair' && (focus.a === m.name || focus.b === m.name));
-        const isDimmed = !isCoord && (
-          (isPeerMode && !peerActiveSet.has(m.name))
-          || (isIssuesMode && !issueSet.has(m.name))
+        const sg = memberSessionOf(m);
+        const sMeta = sessionsMeta.get(sg);
+        const isIdlePool = sg === 'idle';
+        const isDimmed = (
+          (activeSessionFilter !== 'all' && sg !== activeSessionFilter)
+          || (!isCoord && isPeerMode && !peerActiveSet.has(m.name))
+          || (!isCoord && isIssuesMode && !issueSet.has(m.name))
         );
         const tierCls = dims.tier > 1 ? ` is-tier-${dims.tier}` : '';
-        btn.className = `hv-bee ${st} sz-m${tierCls}${isSel ? ' is-selected' : ''}${isCoord ? ' is-queen' : ''}${isDimmed ? ' is-dimmed' : ''}`;
+        const sessionCls = isIdlePool ? ' is-standby' : ' is-in-session';
+        btn.className = `hv-bee ${st} sz-m${tierCls}${sessionCls}${isSel ? ' is-selected' : ''}${isCoord ? ' is-queen' : ''}${isDimmed ? ' is-dimmed' : ''}`;
         btn.dataset.n = m.name;
         btn.setAttribute('data-n', m.name);
+        btn.dataset.session = sg;
+        btn.setAttribute('data-session', sg);
+        const sRgb = sMeta ? sMeta.rgb : 'var(--sw-session-idle-rgb)';
+        if (typeof btn.style?.setProperty === 'function') btn.style.setProperty('--hv-s-rgb', sRgb);
+        else if (btn.style) btn.style['--hv-s-rgb'] = sRgb;
 
         const stText = st === 'wait' && rec.blockedOn
           ? `等待 @${rec.blockedOn}`
-          : (isCoord ? (st === 'working' ? '调度中' : '协调中枢') : (BEE_LABEL[st] || st));
+          : (isCoord ? (st === 'working' ? '执掌中' : '协调中枢') : (isIdlePool ? '空闲待命' : (BEE_LABEL[st] || st)));
         const subText = isCoord
           ? (ENGINE_LABEL[m.engine] || 'Antigravity')
           : (m.variant || ENGINE_LABEL[m.engine] || m.engine || 'worker');
         const deptInfo = !isCoord && m.department && DEPT_META[m.department] ? DEPT_META[m.department] : null;
         const specialty = !isCoord ? m.slotLabel : '';
-        const badgeLabel = specialty ? specialty.slice(0, 4) : (deptInfo?.short || '');
-        const deptTagHtml = badgeLabel ? `<span class="hv-dept-tag${deptInfo ? ` is-${deptInfo.cls}` : ''}">${esc(badgeLabel)}</span>` : '';
-        const shortSub = compactHexModel(subText);
-        const titleParts = [`@${m.name}`, deptInfo?.label, specialty, stText, subText].filter(Boolean);
-        if (rec.note) titleParts.push(cleanSnippet(rec.note, 80));
+        const callsign = isCoord ? 'Queen' : (m.callsign || m.name);
+        const titleParts = [callsign, `@${m.name}`, sMeta?.label || '空闲待命', deptInfo?.label, specialty, stText, subText].filter(Boolean);
+        if (m.boundaryNote || rec.note) titleParts.push(cleanSnippet(m.boundaryNote || rec.note, 80));
         btn.title = titleParts.join(' · ');
 
         const spriteSz = dims.tier === 1 ? 'sm' : 'xs';
-        const displayName = isCoord ? '蜂王' : m.name;
-        const hexSvg = `<svg class="hv-hex-bg" viewBox="0 0 112 128" preserveAspectRatio="xMidYMid meet" aria-hidden="true"><path class="hv-hex-poly" d="${NODE_HEX_OUTER}"/>${isCoord ? `<path class="hv-hex-inner" d="${NODE_HEX_INNER}" fill="none"/>` : ''}</svg>`;
+        const hexSvg = `<svg class="hv-hex-bg" viewBox="0 0 112 128" preserveAspectRatio="xMidYMid meet" aria-hidden="true"><path class="hv-hex-glow" d="${NODE_HEX_OUTER}" fill="none"/><path class="hv-hex-poly" d="${NODE_HEX_OUTER}"/>${isCoord ? `<path class="hv-hex-inner" d="${NODE_HEX_INNER}" fill="none"/>` : ''}</svg>`;
+        const deptAttr = deptInfo ? ` data-dept="${esc(deptInfo.short)}"` : '';
         btn.style.left = `${((p.x / w) * 100).toFixed(2)}%`;
         btn.style.top = `${((p.y / h) * 100).toFixed(2)}%`;
         btn.style.width = wPct;
         btn.style.height = hPct;
-        btn.innerHTML = `${hexSvg}<span class="hv-bee-inner"><span class="hv-bee-av">${spriteHtml(m, st, spriteSz)}</span><span class="hv-bee-name">${esc(displayName)}</span>${dims.tier < 3 ? `<span class="hv-bee-sub-row">${deptTagHtml}<span class="hv-bee-sub" title="${esc([specialty, subText].filter(Boolean).join(' · '))}">${esc(shortSub)}</span></span>` : ''}<span class="hv-bee-st"><i class="hv-st-dot" aria-hidden="true"></i>${esc(stText)}</span></span>`;
+        btn.innerHTML = `${hexSvg}<span class="hv-bee-inner is-minimal"${deptAttr}><span class="hv-bee-av">${spriteHtml(m, isIdlePool ? 'done' : st, spriteSz)}</span><span class="hv-bee-name">${esc(callsign)}</span><i class="hv-st-dot" aria-hidden="true"></i></span>`;
         beesEl.appendChild(btn);
       }
     }
@@ -1673,6 +1832,8 @@
         evidence,
         focus,
         narrow,
+        sessionsMeta,
+        memberSessionOf,
         messagesOffset: Math.max(0, Number(opts.messagesOffset ?? snap?.messagesOffset) || 0),
         totalMessages: Math.max(msgs.length, Number(snap?.totalMessages) || 0),
       });
@@ -1680,7 +1841,7 @@
   }
 
   function renderChronicle(el, ctx) {
-    const { snap, members, stInfo, evidence, focus, messagesOffset, totalMessages } = ctx;
+    const { snap, members, stInfo, evidence, focus, sessionsMeta, memberSessionOf, messagesOffset, totalMessages } = ctx;
     const byName = new Map(members.map(m => [m.name, m]));
     const covNote = messagesOffset > 0
       ? `<span class="bs-tag muted" title="当前仅载入最近 ${totalMessages - messagesOffset} 条消息，前 ${messagesOffset} 条可在回放或消息板加载">仅近期 ${Math.max(0, totalMessages - messagesOffset)}/${totalMessages}</span>`
@@ -1759,16 +1920,25 @@
       });
 
       const summaryParts = [];
+      const deptInfo = !isCoord && m.department && DEPT_META[m.department] ? DEPT_META[m.department] : null;
+      const sg = typeof memberSessionOf === 'function' ? memberSessionOf(m) : resolveMemberSession(m, rec);
+      const sMeta = sessionsMeta?.get?.(sg);
+      const rawSessLbl = typeof m.sessionLabel === 'string' && !/^\?+$/.test(m.sessionLabel.trim()) ? m.sessionLabel.trim() : '';
+      const sessLabel = rawSessLbl || (sg === 'idle' ? '空闲待命' : (sMeta?.label || ''));
+      const sessRgb = m.sessionRgb || (sg === 'idle' ? 'var(--sw-session-idle-rgb)' : (sMeta?.rgb || 'var(--sw-session-amber-rgb)'));
       if (!isCoord) {
+        if (deptInfo) summaryParts.push(`<span class="hv-dept-tag is-${deptInfo.cls}">${esc(deptInfo.short)}</span>`);
+        if (m.slotLabel) summaryParts.push(`<span class="bs-slot-badge">${esc(m.slotLabel)}</span>`);
         const sub = m.variant || ENGINE_LABEL[m.engine] || m.engine || '';
         if (sub) summaryParts.push(`<span class="bs-tag">${esc(sub)}</span>`);
+        if (m.capability && CAP_LABEL[m.capability]) summaryParts.push(`<span class="bs-tag">${esc(CAP_LABEL[m.capability])}</span>`);
         if (m.branch) summaryParts.push(`<span class="bs-tag mono">${esc(m.branch)}</span>`);
         if (m.changedFileCount > 0) summaryParts.push(`<span class="bs-tag ok">${m.changedFileCount} 文件变更</span>`);
         if (m.turnCount > 0) summaryParts.push(`<span class="bs-tag muted">${m.turnCount} 轮</span>`);
-        const liveNote = m.errorSummary || m.taskNote || '';
-        if (liveNote) summaryParts.push(`<span class="hv-ch-summary-note">${!stInfo.live ? '[实时摘要] ' : ''}${esc(cleanSnippet(liveNote, 120))}</span>`);
-      } else if (snap?.plan?.goal?.line) {
-        summaryParts.push(`<span class="hv-ch-summary-note">${esc(cleanSnippet(snap.plan.goal.line, 120))}</span>`);
+        const liveNote = m.boundaryNote || m.errorSummary || m.taskNote || '';
+        if (liveNote) summaryParts.push(`<span class="hv-ch-summary-note">${!stInfo.live ? '[实时摘要] ' : ''}${esc(cleanSnippet(liveNote, 140))}</span>`);
+      } else if (m.boundaryNote || snap?.plan?.goal?.line) {
+        summaryParts.push(`<span class="hv-ch-summary-note">${esc(cleanSnippet(m.boundaryNote || snap.plan.goal.line, 140))}</span>`);
       }
 
       const rowsHtml = memberEntries.length ? memberEntries.map(item => {
@@ -1813,7 +1983,9 @@
       el.innerHTML = `<header class="hv-chronicle-head">
         <div class="hv-ch-title">
           ${spriteHtml(m, st, 'sm')}
-          <strong>@${esc(name)}</strong>
+          <strong>${esc(isCoord ? 'Queen' : (m.callsign || name))}</strong>
+          <span class="bs-tag mono muted">@${esc(name)}</span>
+          ${sessLabel ? `<span class="bs-tag hv-ch-sess" style="--sp-rgb:${esc(sessRgb)}">${esc(sessLabel)}</span>` : ''}
           <span class="bs-tag ${STATE_META[rec.taskState]?.cls || 'info'}">${esc(stLbl)}</span>
           ${replayBadge}${covNote}
         </div>
@@ -2066,6 +2238,7 @@
     statesFor,
     landmarks,
     edgeCounts,
+    computeTacticalLayout,
     DEPT_META,
   });
 })();

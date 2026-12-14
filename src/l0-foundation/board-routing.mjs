@@ -1,4 +1,11 @@
 // Shared pure routing primitives keep every L1 module dependent on L0 only.
+export const CALLSIGN_POOL = Object.freeze(['Turing', 'Lovelace', 'Kepler', 'Curie', 'Euler', 'Planck', 'Noether', 'Feynman', 'Gauss', 'Tesla', 'Darwin', 'Newton', 'Aristotle', 'Socrates', 'Faraday', 'Dirac', 'Ramanujan', 'Maxwell', 'Galileo', 'Hooke', 'Volta', 'Hertz', 'Fermi', 'Pasteur']);
+export function pickCallsign(used = []) {
+  const taken = new Set(used.filter(Boolean).map(value => String(value).toLowerCase()));
+  const first = CALLSIGN_POOL.find(name => !taken.has(name.toLowerCase()));
+  if (first) return first;
+  for (let suffix = 2; ; suffix++) { const candidate = `${CALLSIGN_POOL[0]}-${suffix}`; if (!taken.has(candidate.toLowerCase())) return candidate; }
+}
 function isFenceOpener(line, marker) {
   if (!marker) return false;
   if (marker[1][0] === '`' && line.slice(marker[0].length).includes('`')) return false;

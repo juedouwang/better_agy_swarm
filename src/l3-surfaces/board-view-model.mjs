@@ -45,6 +45,8 @@ export function activeSwarmId(swarmId, env = process.env, { strictConversation =
       return board.resolveSwarmId({ conversationId: conv, env: { ...env, BSWARM_SWARM_ID: '' } });
     } catch (error) {
       if (!error.message.startsWith('No active swarm')) throw error;
+      const attached = board.listSwarms({ env }).find(swarm => !swarm.closed && swarm.attachedSessions?.[conv]);
+      if (attached) return attached.swarmId;
       if (strictConversation) return null;
     }
   }
@@ -402,7 +404,20 @@ function buildMessageActivityMaps(messages) {
   return { lastPost, lastMentionTo };
 }
 
+function swarmSessions(swarm) {
+  const sessions = [{ id: 'main', label: '\u4e3b\u7fa4', short: '\u4e3b\u7fa4', rgb: 'var(--sw-session-amber-rgb)', ownerConversationId: swarm.conversationId || null }];
+  const colors = ['teal', 'violet', 'coral'];
+  for (const ch of Object.values(swarm.channels || {})) {
+    if (ch.kind !== 'huddle' || ch.archived) continue;
+    sessions.push({ id: ch.name, label: ch.label || ch.name, short: ch.label || ch.name, topic: ch.topic || '',
+      roundCount: ch.roundCount || 0, maxRounds: ch.maxRounds ?? null, pausedByRoundCap: Boolean(ch.pausedByRoundCap),
+      ownerConversationId: ch.ownerConversationId || null, rgb: `var(--sw-session-${colors[(sessions.length - 1) % colors.length]}-rgb)` });
+  }
+  return sessions;
+}
+
 export function enrichMembers(swarm, { head = 0, postStats = new Map(), messages = [], providers = [], divisions: suppliedDivisions, channels = [], unreadOf, env = process.env } = {}) {
+  const sessions = swarmSessions(swarm || {});
   const divisions = suppliedDivisions || divisionSummary({ repoRoot: swarm?.repoRoot, env, providers });
   const workspaceCounts = new Map();
   const list = [];
@@ -497,8 +512,18 @@ export function enrichMembers(swarm, { head = 0, postStats = new Map(), messages
     const waitingSeq = waitingOn ? (Number(m.taskSeq) || memberLastPost?.seq || 0) : null;
     const taskNote = m.taskNote || (rawStatus === 'error' ? (errorSummary || failure?.text || null) : null);
 
+    const huddle = sessions.slice(1).find(session => {
+      const ch = swarm.channels[session.id];
+      return m.activeChannel === session.id || (ch.memberNames || ch.members || []).includes(name);
+    });
+    const sessionGroup = name === 'coordinator' ? 'main' : huddle ? huddle.id
+      : swarm.persistent && !board.isMemberBusy(m) && (['done', 'cancelled', 'failed'].includes(m.taskState) || m.activeChannel === null) ? 'idle' : 'main';
+    const session = sessions.find(item => item.id === sessionGroup);
     list.push({
       name,
+      callsign: m.callsign || (name === 'coordinator' ? 'Queen' : name),
+      sessionGroup, sessionLabel: session?.label || '\u7a7a\u95f2\u5f85\u547d', sessionRgb: session?.rgb || 'var(--sw-session-idle-rgb)',
+      boundaryNote: m.boundaryNote || null,
       conversation_id: m.conversationId || '',
       conversationId: m.conversationId || null,
       model: m.model || '',
@@ -728,6 +753,7 @@ export function snapshot({ swarm_id, conversationId, since_seq = 0, etag, comput
       member: null,
       title: '',
       closed: false,
+      persistent: false, queenBusy: false, decisions: [], sessions: [],
       head: 0,
       members: [],
       messages: [],
@@ -814,6 +840,8 @@ export function snapshot({ swarm_id, conversationId, since_seq = 0, etag, comput
     activeSwarmId: swarm.swarmId,
     title: swarm.title || '',
     closed: Boolean(swarm.closed),
+    persistent: Boolean(swarm.persistent), queenBusy: board.isMainQueenBusy(swarm),
+    decisions: Array.isArray(swarm.decisions) ? swarm.decisions : [], sessions: swarmSessions(swarm),
     repoRoot: swarm.repoRoot || '',
     dir: getSwarmDir(swarm.swarmId, reqEnv),
     member,

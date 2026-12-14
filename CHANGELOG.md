@@ -2,6 +2,19 @@
 
 User-facing changes are recorded here. Versions follow semantic versioning.
 
+## [0.6.0]
+
+### Added
+
+- **Persistent Cross-Conversation Project Teams:** Bind a persistent team (`persistent: true`) to `repoRoot` via `repo-index.json` so permanent workers retain `sessionId` in 0-token standby across Antigravity conversations. Idle main queens hand over seamlessly (`mode: "handover"`); when another conversation actively holds the queen, incoming sessions attach non-destructively (`mode: "attached_conflict"`) without hijacking wakeups or main execution. Added `reopen` and `reuse_idle: true` (strictly refuses busy workers, protects dirty Git worktrees, and cleanly refreshes merged worktrees to latest `HEAD`).
+- **Lightweight Huddles (Sub-Swarm Roundtables):** Added flat `huddle_open` and `huddle_conclude` actions on `bswarm` (keeping 3 eager tools strictly under the 1280 B cap). Huddles prioritize idle permanent workers, auto-expand readonly lightweight guests when needed, temporarily downgrade builders to `readonly` with zero worktree overhead, inject explicit `## Context Boundary` turn prompts, enforce a bounded autonomous peer debate round cap (`max_rounds`), route Sidecar Wake notifications independently to each huddle's `ownerConversationId`, and distill one `[decision]` card back to `#main` while releasing participants to standby.
+- **Minimalist Codex-Style English Callsign Honeycomb UI:** Upgraded `hive-view.js`, `styles.css`, `app.js`, and `board-view-model.mjs` with auto-assigned English callsigns (`Queen`, `Turing`, `Lovelace`, `Kepler`, `Curie`, `Euler`, ...), clean hex cells (animated bee sprite + callsign + breathing dot), contiguous spatial session clustering, curated Jewel-Morandi session palettes across Obsidian/Warm/Light themes, interactive session filter pills, double-click Worker Inspector opening, and Overview pinned decision cards.
+
+### Fixed
+
+- **Codex Non-Git Directory Failure:** `codex.mjs` now passes `--skip-git-repo-check` on both first-turn `exec` and `exec resume` (deduplicated against `extraArgs`), resolving `Not inside a trusted directory and --skip-git-repo-check was not specified.` in non-Git folders while keeping all sandbox/approval guardrails intact.
+- **Windows Console Flash Elimination:** Added `windowsHide: true` to all remaining synchronous `git` calls in `worktree.mjs` (plus explicit `windowsHide: true` across `discover.mjs` and `runner.mjs`) and enforced a permanent Gate 4 static check across all `src/` and `sidecars/` `child_process` invocations.
+
 ## [0.5.0]
 
 ### Added
@@ -35,4 +48,6 @@ User-facing changes are recorded here. Versions follow semantic versioning.
 - Local CLI defaults, isolated Git worktree support, append-only board history, and coordinator acceptance of worker submissions.
 - MIT clean-room architecture using official plugin and Sidecar surfaces, Node.js built-ins, a zero-dependency package, and the `L0 <- L1 <- L2 <- L3/sidecars` layering contract.
 
+[0.6.0]: https://github.com/juedouwang/better_agy_swarm/releases/tag/v0.6.0
+[0.5.0]: https://github.com/juedouwang/better_agy_swarm/releases/tag/v0.5.0
 [0.4.0]: https://github.com/juedouwang/better_agy_swarm/releases/tag/v0.4.0

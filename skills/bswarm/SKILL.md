@@ -4,43 +4,31 @@ description: Coordinate /bswarm and explicitly requested parallel multi-agent ta
 compatibility: Node.js >= 20, git
 ---
 
-# Coordinate Better Swarm (v0.5)
+# Better Swarm v0.6
 
-## Fast launch (flat, native-grade, zero nested arrays)
+Use three flat eager tools, `bswarm`, `bswarm_board`, and `bswarm_batch`. Low-frequency administration lives in the lazy `bswarm_admin` tool.
 
-Call the 3 eager flat MCP tools directly (`bswarm`, `bswarm_board`, `bswarm_batch`); `bswarm_admin` stays lazy for low-frequency tasks.
+## Persistent project team
 
-1. **Initialize in 1 flat call:** `bswarm({ action: "init", title, repo_root, conversation_id })` — always pass your current `conversation_id` from `<user_information>`. Response is compact (`swarm_id`, `open_board`, locked `divisions`, `ready_engines`). End your creation reply with `[Better Swarm](sidecar://better-agy-swarm/board/)` on its own line.
-2. **Spawn workers cleanly (NEVER pass nested `workers: [...]` object arrays):**
-   - **Homogeneous / sharded tasks (same brief + per-slice targets):** 1 flat call `bswarm({ action: "add", swarm_id, name, brief, tasks: ["slice 1", "slice 2", ...], department })` — `brief` is automatically combined with each item in `tasks` (or use `n: 3` for identical copies).
-   - **Heterogeneous workers (different roles/briefs):** emit parallel flat single-worker `bswarm({ action: "add", swarm_id, name, brief, department, role_slot })` calls in the same turn (3–6 per turn).
-   - **Division Lock (`divisions` returned by `init`):** whenever any business department (`idea` | `builder` | `inspector`) is locked, pass `department` on every `add` call and omit `engine`/`variant`/`model` so the locked strain and guardrails apply automatically (`idea`/`inspector`: `readonly` + `inherit`; `builder`: `workspace` + `share`, rejects `full`). Use `role_slot` or `specialty` to pick a named specialist slot.
-3. **High-fanout workloads (50–500+ papers, files, or items): use `bswarm_batch` instead of spawning 500 actors:**
-   - Write the manifest to disk (`.jsonl`, `.json` array, or one-per-line `.txt`) — never paste 500 items into a tool call.
-   - `bswarm_batch({ action: "create", swarm_id, title, prompt, items_file, mode, engine, model, concurrency, batch_size, out_file })`:
-     - `mode: "cli"`: single Node scheduler runs a bounded pool of CLI workers (`agy` / `codex` / `claude`), each processing `batch_size` items per turn with adaptive 429 backoff and automatic shard-splitting on retry. Start immediately via `bswarm_batch({ action: "run", swarm_id, job_id })`.
-     - `mode: "native"`: prepares durable shards on disk; fan out parallel native `invoke_subagent` workers (`Model: "flash"` / `"inherit"`) that call `bswarm_batch({ action: "claim", ... })`, read `items_path`, write structured JSONL to `results_path`, and call `bswarm_batch({ action: "submit", ... })`.
-     - `mode: "http"`: single Node async `fetch()` pool with RPM throttling when an API key env var is configured.
-   - Track progress with compact `bswarm_batch({ action: "status", swarm_id, job_id })`, retry any failures with `action: "retry"`, and merge deterministically with `bswarm_batch({ action: "reduce", swarm_id, job_id })`.
+1. Initialize with `bswarm({action:"init",conversation_id,repo_root,persistent:true})`. Reuse the repository team across conversations. An idle queen hands over automatically. When another queen is active, init attaches your session as a guest. Use `takeover:true` only for an intentional handover, or `fresh:true` for a separate team.
+2. Assign a small, bounded brief with `bswarm({action:"add",name,callsign,brief,department,reuse_idle:true})`. Departments are `idea`, `builder`, and `inspector`. Division Lock selects configured engines and guardrails. `role_slot` or `specialty` selects a specialist. Reuse skips dirty managed builder worktrees.
+3. Native workers return `nativePrompt`. Dispatch it immediately with the host's native subagent tool. External CLI workers start automatically. Workers join and use board tools directly. Never run swarm CLI commands from workers.
+4. Workers post `[checkpoint]` with `task_state:"active"` during work. Final `[done]` deliveries enter `review`. Accept verified work using `bswarm_board({action:"post",text,accept:[name]})` or `bswarm({action:"task",names:[name],task_state:"done"})`.
+5. After acceptance, summarize the result and leave the team open. Idle employees consume zero model tokens until assigned again. Use `close` only when the project team should end. Use `reopen` to restore a closed team.
 
-## Tool cheat-sheet
+## Lightweight huddles
 
-- **`bswarm` (eager):** `action`: `init | add | status | switch | retry | kill | close | task`.
-  - Flat fields: `swarm_id`, `conversation_id`, `title`, `repo_root`, `name`, `names`, `brief`, `tasks`, `n`, `department`, `role_slot`, `specialty`, `engine`, `variant`, `model`, `reasoning_effort`, `workspace`, `capability`, `channel`, `task_state`, `note`, `reset_session`, `cursor`, `limit`.
-- **`bswarm_board` (eager):** `action`: `join | post | read | wait`.
-  - Flat fields: `swarm_id`, `conversation_id`, `name`, `sender`, `text`, `channel`, `task_state`, `blocked_on`, `accept` (worker names to accept as `done`), `task_updates`, `since_seq`, `limit`, `max_chars`, `timeout_ms`, `all`.
-- **`bswarm_batch` (eager):** `action`: `create | run | claim | submit | status | results | retry | cancel | reduce`.
-  - Flat fields: `swarm_id`, `conversation_id`, `job_id`, `title`, `prompt`, `items_file`, `items`, `out_file`, `mode`, `engine`, `model`, `reasoning_effort`, `concurrency`, `batch_size`, `max_retries`, `shard_id`, `results_file`, `results_json`, `worker`, `offset`, `limit`, `status`, `api_endpoint`, `api_key_env`.
-- **`bswarm_admin` (lazy):** `action`: `plan | diff | export | channel_create | channel_join | channel_leave | channel_archive | providers | divisions`.
-  - Overview auto-renders workstreams from roster/briefs; call `plan` only when you want custom grouping (`goal_title`, `goal_line`, or `plan` object).
+Open a roundtable with `bswarm({action:"huddle_open",topic,count:2,max_rounds:3})`. Optional `channel`, `members`, and `department` select its name, idle participants, and division. Missing participants are added as readonly lightweight workers. Dispatch returned `nativePrompts` through the native subagent tool.
 
-## Coordination & lifecycle rules
+Guest sessions own their huddle and receive its wake messages independently. Read or post using `bswarm_board({action:"read",channel})` and `bswarm_board({action:"post",channel,text})`. At the round cap, review the discussion. Finish with `bswarm({action:"huddle_conclude",channel,summary})` to publish a decision card and release participants.
 
-1. **Native Antigravity workers (`engine: "antigravity"`):** immediately call `invoke_subagent` with `TypeName: "self"`, `Model: "inherit"` (or the selected variant model), and the returned `nativePrompt`. Native workers use `bswarm_board` directly — never shell out to `bswarm`.
-2. **External CLI workers (`codex`, `claude`, `opencode`, `dsh`, `pi`):** `bswarm(action="add")` dispatches a detached turn immediately. Final replies publish automatically to the board; mid-turn `[checkpoint]` posts stay `active` and never suppress the final reply.
-3. **Accept deliverables & auto-close:** Worker `[done]` submissions enter `review`. Only Coordinator moves tasks to `done` (pass `accept: ["worker-a", ...]` on `bswarm_board(action="post")` or call `bswarm({ action: "task", names: [...], task_state: "done" })`). Once accepted, post `[done] <brief summary>` (without `@all`) and call `bswarm({ action: "close" })`.
-4. **Failure handling (no silent engine swaps):** External workers default to a 7-minute idle timeout + 60-minute hard wall cap and automatically attempt **1 in-place session `resume`** on timeout or stream disconnect when a `sessionId` exists. If a worker still reports an error in `bswarm({ action: "status" })`, triage by `stopReason`:
-   - `timeout` / transient 5xx / `exited_nonzero`: retry at most once via `bswarm({ action: "retry", name })` (or inspect its preserved worktree if work already completed).
-   - `quota_exhausted`: do not retry the same engine; report and ask user before `bswarm({ action: "switch", name, engine, variant, reset_session: true })`.
-   - `permission_blocked` / `aborted_loop`: never silently escalate to `capability: "full"`; report denied tools and ask user.
-5. **Keep chat updates concise:** Report a 1-line verdict, at most 3–5 prioritized bullets, and one clear next-step question. Point to the Sidecar board or an artifact for full ledgers.
+## Compact tool reference
+
+- `bswarm` supports `init`, `add`, `status`, `switch`, `retry`, `kill`, `task`, `close`, `reopen`, `huddle_open`, and `huddle_conclude`.
+- `bswarm_board` supports `join`, `post`, `read`, and `wait`. Use `since_seq`, `limit`, and `max_chars` for bounded reads.
+- `bswarm_batch` supports `create`, `run`, `claim`, `submit`, `status`, `results`, `retry`, `cancel`, and `reduce`. For hundreds of items, write an `items_file` manifest and use a bounded batch pool. `cli`, `native`, and `http` modes retain durable shard results.
+- `bswarm_admin` supports `plan`, `diff`, `export`, `channel_create`, `channel_join`, `channel_leave`, `channel_archive`, `providers`, and `divisions`.
+
+## Recovery
+
+Inspect `status` and the worker's `stopReason`. Retry transient failures once. Report quota exhaustion before switching engines. Report permission failures before changing capability. Keep user updates short and link to concrete artifacts or the board.

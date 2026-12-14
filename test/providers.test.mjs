@@ -15,7 +15,7 @@ import * as claude from '../src/l2-providers/adapters/claude.mjs';
 import * as codex from '../src/l2-providers/adapters/codex.mjs';
 import { createAdapter, interpolate } from '../src/l2-providers/adapters/generic.mjs';
 import { buildNativeWorkerPrompt, buildTurnCommand as buildAgyTurnCommand, parseStreamLine as parseAgyStreamLine, buildTakeoverCommand as buildAgyTakeoverCommand, isNativeAntigravityMember } from '../src/l2-providers/adapters/antigravity.mjs';
-import { buildTurnPrompt, triggerWorkerWakeup, runWorkerLoop, stopWorkerProcess, readWorkerLog, readWorkerSummary, withConcurrencySlot } from '../src/l2-providers/runner.mjs';
+import { buildTurnPrompt, triggerWorkerWakeup, wakeMentionedWorkers, runWorkerLoop, stopWorkerProcess, readWorkerLog, readWorkerSummary, withConcurrencySlot } from '../src/l2-providers/runner.mjs';
 
 const cli = fileURLToPath(new URL('../bin/bswarm', import.meta.url));
 const workerMcpPath = fileURLToPath(new URL('../src/l3-surfaces/worker-mcp.mjs', import.meta.url));
@@ -425,7 +425,7 @@ test('Codex turn command handles first-turn vs resume capability flags, MCP conf
 
   const firstWorkspace = codex.buildTurnCommand({ cwd: '/tmp', model: 'gpt-6.1-sol', profile: 'fast', reasoningEffort: 'high', capability: 'workspace', workerMcp });
   assert.deepEqual(firstWorkspace.args, [
-    'exec', '--json', '-C', '/tmp', '-p', 'fast', '-s', 'workspace-write', '-c', 'approval_policy="never"',
+    'exec', '--json', '--skip-git-repo-check', '-C', '/tmp', '-p', 'fast', '-s', 'workspace-write', '-c', 'approval_policy="never"',
     '-c', 'mcp_servers.bswarm.command=' + JSON.stringify(workerMcp.command),
     '-c', 'mcp_servers.bswarm.args=' + JSON.stringify(workerMcp.args),
     '-c', 'mcp_servers.bswarm.default_tools_approval_mode="approve"',
@@ -435,14 +435,14 @@ test('Codex turn command handles first-turn vs resume capability flags, MCP conf
   ]);
 
   const firstReadonly = codex.buildTurnCommand({ cwd: '/tmp', capability: 'readonly' });
-  assert.deepEqual(firstReadonly.args, ['exec', '--json', '-C', '/tmp', '-s', 'read-only', '-c', 'approval_policy="never"', '-']);
+  assert.deepEqual(firstReadonly.args, ['exec', '--json', '--skip-git-repo-check', '-C', '/tmp', '-s', 'read-only', '-c', 'approval_policy="never"', '-']);
 
   const firstFull = codex.buildTurnCommand({ cwd: '/tmp', capability: 'full' });
-  assert.deepEqual(firstFull.args, ['exec', '--json', '-C', '/tmp', '--dangerously-bypass-approvals-and-sandbox', '-']);
+  assert.deepEqual(firstFull.args, ['exec', '--json', '--skip-git-repo-check', '-C', '/tmp', '--dangerously-bypass-approvals-and-sandbox', '-']);
 
   const resumeWorkspace = codex.buildTurnCommand({ cwd: '/tmp', sessionId: 'tid', model: 'gpt-6.1-sol', profile: 'fast', reasoningEffort: 'medium', capability: 'workspace', workerMcp });
   assert.deepEqual(resumeWorkspace.args, [
-    'exec', 'resume', '--json',
+    'exec', 'resume', '--json', '--skip-git-repo-check',
     '-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="never"',
     '-c', 'mcp_servers.bswarm.command=' + JSON.stringify(workerMcp.command),
     '-c', 'mcp_servers.bswarm.args=' + JSON.stringify(workerMcp.args),
@@ -454,13 +454,21 @@ test('Codex turn command handles first-turn vs resume capability flags, MCP conf
   for (const forbidden of ['-C', '-p', '-s', '--full-auto']) assert.ok(!resumeWorkspace.args.includes(forbidden));
 
   const resumeReadonly = codex.buildTurnCommand({ cwd: '/tmp', sessionId: 'tid', capability: 'readonly' });
-  assert.deepEqual(resumeReadonly.args, ['exec', 'resume', '--json', '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"', 'tid', '-']);
+  assert.deepEqual(resumeReadonly.args, ['exec', 'resume', '--json', '--skip-git-repo-check', '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"', 'tid', '-']);
 
   const resumeFull = codex.buildTurnCommand({ cwd: '/tmp', sessionId: 'tid', capability: 'full' });
-  assert.deepEqual(resumeFull.args, ['exec', 'resume', '--json', '--dangerously-bypass-approvals-and-sandbox', 'tid', '-']);
+  assert.deepEqual(resumeFull.args, ['exec', 'resume', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', 'tid', '-']);
 
   const override = codex.buildTurnCommand({ cwd: '/tmp', model: 'm', extraArgs: ['--sandbox', 'read-only'] });
-  assert.deepEqual(override.args, ['exec', '--json', '-C', '/tmp', '-m', 'm', '--sandbox', 'read-only', '-']);
+  assert.deepEqual(override.args, ['exec', '--json', '--skip-git-repo-check', '-C', '/tmp', '-m', 'm', '--sandbox', 'read-only', '-']);
+
+  const firstNoDup = codex.buildTurnCommand({ cwd: '/tmp', capability: 'workspace', extraArgs: ['--skip-git-repo-check'] });
+  assert.equal(firstNoDup.args.filter(arg => arg === '--skip-git-repo-check').length, 1);
+  assert.ok(firstNoDup.args.includes('-s') && firstNoDup.args.includes('workspace-write') && firstNoDup.args.includes('approval_policy="never"'));
+
+  const resumeNoDup = codex.buildTurnCommand({ cwd: '/tmp', sessionId: 'tid', capability: 'readonly', extraArgs: ['--skip-git-repo-check'] });
+  assert.equal(resumeNoDup.args.filter(arg => arg === '--skip-git-repo-check').length, 1);
+  assert.ok(resumeNoDup.args.includes('sandbox_mode="read-only"') && resumeNoDup.args.includes('approval_policy="never"'));
 });
 
 test('Claude detached E2E provisions and cleans up temp MCP config, auto-posts and resumes incrementally', async t => {
@@ -502,6 +510,7 @@ test('Codex stdin EOF, normalized events and usage, MCP args, resume command and
   const first = await runWorkerLoop({ swarmId: f.id, memberName: 'codex-dev', env: f.env });
   assert.equal(first.completed, 1);
   assert.equal(calls(f)[0].args[0], 'exec');
+  assert.ok(calls(f)[0].args.includes('--skip-git-repo-check'));
   assert.ok(calls(f)[0].args.includes('workspace-write') && calls(f)[0].args.includes('approval_policy="never"'));
   assert.ok(calls(f)[0].args.some(arg => arg.startsWith('mcp_servers.bswarm.command=')));
   assert.ok(calls(f)[0].args.some(arg => arg.startsWith('mcp_servers.bswarm.args=') && arg.includes('worker-mcp.mjs')));
@@ -513,7 +522,7 @@ test('Codex stdin EOF, normalized events and usage, MCP args, resume command and
   assert.deepEqual(summary.usage, { input_tokens: 10, output_tokens: 5 });
   await board.postMessage(f.id, { text: '@codex-dev incremental change', env: f.env });
   await runWorkerLoop({ swarmId: f.id, memberName: 'codex-dev', env: f.env });
-  assert.deepEqual(calls(f)[1].args.slice(0, 3), ['exec', 'resume', '--json']);
+  assert.deepEqual(calls(f)[1].args.slice(0, 4), ['exec', 'resume', '--json', '--skip-git-repo-check']);
   assert.ok(calls(f)[1].args.includes('sandbox_mode="workspace-write"'));
   assert.ok(calls(f)[1].args.includes('approval_policy="never"'));
   assert.ok(calls(f)[1].args.some(arg => arg.startsWith('mcp_servers.bswarm.args=')));
@@ -972,4 +981,150 @@ for (const e of [{type:'thread.started',thread_id:'ok-1'}, {type:'item.completed
   const m = member(f, 'codex-dev');
   assert.equal(m.status, 'waiting');
   assert.equal(m.error, null);
+});
+
+test('buildTurnPrompt injects Context Boundary for boundaryNote and readonly huddle channels without altering default main prompts', () => {
+  const plainPrompt = buildTurnPrompt({
+    swarmId: 's1',
+    member: { name: 'dev-a', workspace: '/repo', brief: 'Ship feature', capability: 'workspace', activeChannel: 'main' },
+    unreadMessages: [],
+    isFirstTurn: true,
+    hasWorkerMcp: false,
+  });
+  assert.doesNotMatch(plainPrompt, /## Context Boundary/);
+
+  const mainBoundaryPrompt = buildTurnPrompt({
+    swarmId: 's1',
+    member: {
+      name: 'dev-a',
+      workspace: '/repo',
+      brief: 'Fix auth bug',
+      capability: 'workspace',
+      activeChannel: 'main',
+      boundaryNote: 'Task #2: Auth token refresh',
+    },
+    unreadMessages: [{ seq: 3, sender: 'coordinator', text: '@dev-a fix refresh' }],
+    isFirstTurn: false,
+    hasWorkerMcp: true,
+  });
+  assert.ok(mainBoundaryPrompt.startsWith('## Context Boundary\n'));
+  assert.match(mainBoundaryPrompt, /Channel: #main/);
+  assert.match(mainBoundaryPrompt, /Task #2: Auth token refresh/);
+  assert.match(mainBoundaryPrompt, /Prior session memory is background context only/);
+  assert.doesNotMatch(mainBoundaryPrompt, /READONLY huddle mode/);
+
+  const huddlePrompt = buildTurnPrompt({
+    swarmId: 's1',
+    member: {
+      name: 'reviewer-a',
+      workspace: '/repo',
+      brief: 'Discuss auth regression',
+      capability: 'readonly',
+      activeChannel: 'huddle-debug',
+      boundaryNote: '[Huddle #huddle-debug] Root cause debate (readonly · max 6 rounds)',
+    },
+    unreadMessages: [{ seq: 5, sender: 'coordinator', text: '@reviewer-a @reviewer-b Start huddle' }],
+    isFirstTurn: false,
+    hasWorkerMcp: true,
+  });
+  assert.ok(huddlePrompt.startsWith('## Context Boundary\n'));
+  assert.match(huddlePrompt, /Channel: #huddle-debug/);
+  assert.match(huddlePrompt, /\[Huddle #huddle-debug\] Root cause debate/);
+  assert.match(huddlePrompt, /Prior session memory is background context only/);
+  assert.match(huddlePrompt, /READONLY huddle mode — discuss and analyze only, do NOT edit files/);
+  assert.match(huddlePrompt, /@peer/);
+  assert.match(huddlePrompt, /channel: "huddle-debug"/);
+});
+
+test('wakeMentionedWorkers enforces busy-guard channel isolation, huddle round caps, and runner auto-posts to activeChannel', async t => {
+  const f = await fixture(t);
+  install(f.bin, 'codex');
+  await board.createChannel(f.id, { name: 'huddle-debug', env: f.env });
+  await add(f, 'codex', 'busy-main', { silentBrief: true });
+  await add(f, 'codex', 'busy-queued', { silentBrief: true });
+  await add(f, 'codex', 'huddle-peer', { capability: 'readonly', silentBrief: true });
+  await add(f, 'codex', 'idle-free', { silentBrief: true });
+
+  const patchState = updater => {
+    const state = board.getSwarmState(f.id, { env: f.env });
+    updater(state);
+    writeJsonAtomic(path.join(f.dir, 'members.json'), state);
+  };
+
+  patchState(state => {
+    state.channels['huddle-debug'] = {
+      name: 'huddle-debug',
+      members: ['huddle-peer', 'idle-free'],
+      archived: false,
+      kind: 'huddle',
+      topic: 'Debug login crash',
+      roundCount: 1,
+      maxRounds: 3,
+      pausedByRoundCap: false,
+    };
+    state.members['busy-main'].status = 'working';
+    state.members['busy-main'].taskState = 'active';
+    state.members['busy-main'].activeChannel = 'main';
+
+    state.members['busy-queued'].status = 'waiting';
+    state.members['busy-queued'].taskState = 'queued';
+    state.members['busy-queued'].activeChannel = 'main';
+
+    state.members['huddle-peer'].status = 'waiting';
+    state.members['huddle-peer'].taskState = 'active';
+    state.members['huddle-peer'].activeChannel = 'huddle-debug';
+    state.members['huddle-peer'].boundaryNote = '[Huddle #huddle-debug] Debug login crash (readonly · max 3 rounds)';
+
+    state.members['idle-free'].status = 'waiting';
+    state.members['idle-free'].taskState = 'done';
+    state.members['idle-free'].activeChannel = 'main';
+  });
+
+  // 1. Busy-guard isolation: messages in #huddle-debug must NOT wake workers busy in #main,
+  //    and messages in #main must NOT wake workers busy in #huddle-debug.
+  wakeMentionedWorkers(f.id, [
+    { seq: 10, sender: 'huddle-peer', channel: 'huddle-debug', recipients: ['busy-main', 'busy-queued'], done: false },
+    { seq: 11, sender: 'coordinator', channel: 'main', recipients: ['huddle-peer'], done: false },
+  ], f.env);
+  assert.equal(existsSync(path.join(f.dir, 'wakeups', 'busy-main')), false);
+  assert.equal(existsSync(path.join(f.dir, 'wakeups', 'busy-queued')), false);
+  assert.equal(existsSync(path.join(f.dir, 'wakeups', 'huddle-peer')), false);
+
+  // 2. Huddle round caps: pausedByRoundCap, roundCount >= maxRounds, and archived all block peer wakeups.
+  for (const capPatch of [
+    { pausedByRoundCap: true, roundCount: 1, maxRounds: 3, archived: false },
+    { pausedByRoundCap: false, roundCount: 3, maxRounds: 3, archived: false },
+    { pausedByRoundCap: false, roundCount: 0, maxRounds: 3, archived: true },
+  ]) {
+    patchState(state => { Object.assign(state.channels['huddle-debug'], capPatch); });
+    wakeMentionedWorkers(f.id, [
+      { seq: 12, sender: 'coordinator', channel: 'huddle-debug', recipients: ['huddle-peer', 'idle-free'], done: false },
+    ], f.env);
+    assert.equal(existsSync(path.join(f.dir, 'wakeups', 'huddle-peer')), false);
+    assert.equal(existsSync(path.join(f.dir, 'wakeups', 'idle-free')), false);
+  }
+
+  // 3. Uncapped huddle: runner auto-posts reply into #huddle-debug (never leaking to #main),
+  //    injects Context Boundary + readonly huddle mode, and wakeMentionedWorkers wakes same-channel peer.
+  patchState(state => {
+    Object.assign(state.channels['huddle-debug'], { pausedByRoundCap: false, roundCount: 0, maxRounds: 3, archived: false });
+  });
+  const huddleOpen = await board.postMessage(f.id, {
+    sender: 'coordinator',
+    channel: 'huddle-debug',
+    text: '@huddle-peer Please analyze the login crash root cause',
+    env: f.env,
+  });
+  wakeMentionedWorkers(f.id, [huddleOpen], f.env);
+  await idle(f, 'huddle-peer', 1);
+
+  const peerCalls = calls(f, 'huddle-peer');
+  assert.equal(peerCalls.length, 1);
+  assert.match(peerCalls[0].prompt, /## Context Boundary/);
+  assert.match(peerCalls[0].prompt, /Channel: #huddle-debug/);
+  assert.match(peerCalls[0].prompt, /READONLY huddle mode/);
+  const peerPosts = board.readMessages(f.id, { all: true, env: f.env }).filter(p => p.sender === 'huddle-peer');
+  assert.equal(peerPosts.length, 1);
+  assert.equal(peerPosts[0].channel, 'huddle-debug');
+  assert.equal(board.readMessages(f.id, { channel: 'main', all: true, env: f.env }).filter(p => p.sender === 'huddle-peer').length, 0);
 });

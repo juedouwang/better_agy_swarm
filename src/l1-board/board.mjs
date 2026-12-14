@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, realpathSync, appendFileSync } from 'node:fs';
 import path from 'node:path';
-import { getSwarmDir, getSwarmsRoot, getConvIndexPath, assertSafeId, isSafeId, isSafeMemberName } from '../l0-foundation/paths.mjs';
+import { getSwarmDir, getSwarmsRoot, getConvIndexPath, getRepoIndexPath, normalizeRepoKey, assertSafeId, isSafeId, isSafeMemberName } from '../l0-foundation/paths.mjs';
 import { writeJsonAtomic, appendJsonl, readJsonSafe, readJsonl, repairJsonlTailAndReadLast, withDirLock } from '../l0-foundation/fs-atomic.mjs';
 import {
-  resolveRecipients, isDone, isCheckpoint, extractRefs, isMessageVisibleTo,
+  pickCallsign, resolveRecipients, isDone, isCheckpoint, extractRefs, isMessageVisibleTo,
   TASK_STATES, WORKER_POST_TASK_STATES, TERMINAL_TURN_STATES, DEPARTMENTS, parsePostTaskSignal,
 } from '../l0-foundation/board-routing.mjs';
 import { STOP_REASONS } from '../l0-foundation/error-summary.mjs';
@@ -217,6 +217,7 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
     applyMemberTaskTransition(target, spec.state, { seq, now, note: spec.note, blockedOn: spec.blockedOn });
     recordTaskEvent(state, { member: targetName, from, to: spec.state, seq, actor: sender, reason: 'task_update', note: target.taskNote, blockedOn: target.blockedOn, turnId: cleanTurnId }, env);
     if (!target.pid && TERMINAL_STATE_SET.has(spec.state)) target.status = 'waiting';
+    releaseFinishedMember(state, target);
     const hasMeta = spec.blockedOn !== undefined || spec.note !== undefined || (spec.state === 'blocked' && Boolean(target.blockedOn));
     appliedUpdates[targetName] = hasMeta
       ? {
@@ -266,13 +267,18 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
   };
   appendJsonl(file, message);
   state.lastSeq = seq;
+  const discussion = state.channels[resolvedChannel];
+  if (sender !== 'coordinator' && !control && discussion?.kind === 'huddle') {
+    discussion.roundCount = (discussion.roundCount || 0) + 1;
+    if (discussion.roundCount >= discussion.maxRounds) discussion.pausedByRoundCap = true;
+  }
   member.lastPostSeq = seq;
   if (!member.pid) {
     member.status = (workerCancelled || done || (signal && TERMINAL_STATE_SET.has(signal))) ? 'waiting' : 'working';
   }
   return message;
 }
-export async function createSwarm({ swarmId = randomUUID(), title = '', repoRoot = process.cwd(), conversationId, env = process.env } = {}) {
+export async function createSwarm({ swarmId = randomUUID(), title = '', repoRoot = process.cwd(), conversationId, persistent = false, env = process.env } = {}) {
   assertSafeId(swarmId);
   const root = realpathSync(repoRoot);
   const indexPath = getConvIndexPath(env);
@@ -283,16 +289,17 @@ export async function createSwarm({ swarmId = randomUUID(), title = '', repoRoot
       if (isPlainObject(previous) && !previous.closed) throw new Error('Conversation already bound');
     }
     if (readJsonSafe(statePath(swarmId, env))) throw new Error(`Swarm already exists: ${swarmId}`);
-    return withDirLock(path.join(getSwarmDir(swarmId, env), '.lock'), () => {
+    return withDirLock(path.join(getSwarmDir(swarmId, env), '.lock'), async () => {
       if (readJsonSafe(statePath(swarmId, env))) throw new Error(`Swarm already exists: ${swarmId}`);
       const timestamp = new Date().toISOString();
       const state = { swarmId, title, repoRoot: root, conversationId: conversationId || null,
-        createdAt: timestamp, updatedAt: timestamp, lastSeq: 0, closed: false, channels: {},
-        members: { coordinator: { name: 'coordinator', role: 'coordinator', engine: 'antigravity', status: 'working', taskState: null, conversationId: conversationId || null, joinedAt: timestamp } } };
+        createdAt: timestamp, updatedAt: timestamp, lastSeq: 0, closed: false, persistent: Boolean(persistent), decisions: [], attachedSessions: {}, channels: {},
+        members: { coordinator: { name: 'coordinator', callsign: 'Queen', role: 'coordinator', engine: 'antigravity', status: 'working', taskState: null, conversationId: conversationId || null, joinedAt: timestamp } } };
       mkdirSync(getSwarmDir(swarmId, env), { recursive: true });
       appendFileSync(boardPath(swarmId, env), '', { mode: 0o600 });
       save(state, env);
       if (conversationId) { Object.defineProperty(index, conversationId, { value: swarmId, enumerable: true, configurable: true, writable: true }); writeJsonAtomic(indexPath, index); }
+      if (state.persistent && root) await registerRepo(state, env);
       return state;
     });
   });
@@ -325,7 +332,7 @@ export function addMember(id, options = {}) {
     if (Object.hasOwn(state.members, name)) throw new Error(`Member already exists: ${name}`);
     if (channel) channelOf(state, channel);
     const now = new Date().toISOString();
-    const member = { name, role, department: resolvedDept, slotId: slotId || null, slotLabel: slotLabel || null, engine, capability, variant, variantAccent, profile, reasoningEffort, brief, model: model || null, workspace: workspace || state.repoRoot,
+    const member = { name, callsign: memberCallsign(state, options.callsign), activeChannel: channel || 'main', sessionOwner: options.sessionOwner || state.conversationId || null, boundaryNote: options.boundaryNote || null, savedCapability: null, role, department: resolvedDept, slotId: slotId || null, slotLabel: slotLabel || null, engine, capability, variant, variantAccent, profile, reasoningEffort, brief, model: model || null, workspace: workspace || state.repoRoot,
       mode, branch, managed, baseCommit, extraArgs: [...extraArgs], sessionId: null, lastReadSeq: 0,
       lastStepCount: 0, lastActivity: null, lastUsage: null, pid: null, turnCount: 0, error: null, stopReason: null, errorSummary: null, status: skipPost ? 'waiting' : 'working',
       taskState: role === 'worker' ? 'queued' : null, taskUpdatedAt: now, taskNote: null, taskSeq: 0, blockedOn: null, activeTurnId: null, lastCompletedTurnId: null,
@@ -355,7 +362,7 @@ export function addMembers(id, specs = [], { env = process.env } = {}) {
     }
     if (typeof brief !== 'string' || !brief.trim()) throw new Error('Public brief is required');
     seen.add(name);
-    validated.push({ name, engine, role, department, slotId, slotLabel, silentBrief, capability, brief, model, variant, variantAccent, profile, reasoningEffort, workspace, mode, branch, managed, channel, extraArgs, baseCommit });
+    validated.push({ callsign: options.callsign, sessionOwner: options.sessionOwner, boundaryNote: options.boundaryNote, name, engine, role, department, slotId, slotLabel, silentBrief, capability, brief, model, variant, variantAccent, profile, reasoningEffort, workspace, mode, branch, managed, channel, extraArgs, baseCommit });
   }
   return mutate(id, { env }, (state, reqEnv) => {
     for (const item of validated) {
@@ -368,7 +375,7 @@ export function addMembers(id, specs = [], { env = process.env } = {}) {
       const skipPost = Boolean(item.silentBrief || item.role === 'listener');
       const now = new Date().toISOString();
       const member = {
-        name: item.name, role: item.role, department: resolvedDept, slotId: item.slotId || null, slotLabel: item.slotLabel || null,
+        name: item.name, callsign: memberCallsign(state, item.callsign), activeChannel: item.channel || 'main', sessionOwner: item.sessionOwner || state.conversationId || null, boundaryNote: item.boundaryNote || null, savedCapability: null, role: item.role, department: resolvedDept, slotId: item.slotId || null, slotLabel: item.slotLabel || null,
         engine: item.engine, capability: item.capability, variant: item.variant, variantAccent: item.variantAccent,
         profile: item.profile, reasoningEffort: item.reasoningEffort, brief: item.brief, model: item.model || null,
         workspace: item.workspace || state.repoRoot, mode: item.mode, branch: item.branch, managed: item.managed,
@@ -418,6 +425,7 @@ export function updateMember(id, options = {}) {
     'extraArgs', 'sessionId', 'lastReadSeq', 'lastStepCount', 'lastActivity', 'lastUsage', 'pid', 'turnCount',
     'error', 'stopReason', 'errorSummary',
     'taskState', 'taskNote', 'taskUpdatedAt', 'taskSeq', 'blockedOn', 'activeTurnId', 'lastCompletedTurnId',
+    'callsign', 'activeChannel', 'sessionOwner', 'boundaryNote', 'savedCapability',
   ]);
   for (const key of Object.keys(patch)) if (!allowed.has(key)) throw new Error(`Unsupported member field: ${key}`);
   if (patch.extraArgs !== undefined && (!Array.isArray(patch.extraArgs) || patch.extraArgs.some(arg => typeof arg !== 'string'))) throw new Error('extraArgs must be a string array');
@@ -502,6 +510,7 @@ export function updateTaskState(id, { name, names, tasks, taskState, note, block
       const prevNote = target.taskNote ?? null;
       applyMemberTaskTransition(target, spec.state, { seq: state.lastSeq || 0, now, note: spec.note, blockedOn: spec.blockedOn });
       if (!target.pid && TERMINAL_STATE_SET.has(spec.state)) target.status = 'waiting';
+      releaseFinishedMember(state, target);
       if (spec.state === 'cancelled') cancelledNames.push(targetName);
       const metaChanged = prevBlockedOn !== (target.blockedOn ?? null) || prevNote !== (target.taskNote ?? null);
       if (from !== spec.state || metaChanged) {
@@ -618,5 +627,188 @@ export function listSwarms({ env = process.env } = {}) {
   return entries.filter(entry => entry.isDirectory() && isSafeId(entry.name)).flatMap(entry => {
     const state = readJsonSafe(statePath(entry.name, env));
     return isPlainObject(state) && typeof state.swarmId === 'string' ? [state] : [];
+  });
+}
+function memberCallsign(state, requested) {
+  return typeof requested === 'string' && requested.trim() ? requested.trim()
+    : pickCallsign(Object.values(state.members).map(member => member.callsign));
+}
+function releaseFinishedMember(state, member) {
+  if (state.persistent && member.taskState === 'done' && member.activeChannel === 'main') {
+    member.activeChannel = null;
+    member.sessionOwner = null;
+  }
+}
+function registerRepo(state, env) {
+  const file = getRepoIndexPath(env);
+  return withDirLock(`${file}.lock`, () => {
+    const raw = readJsonSafe(file, {});
+    const index = isPlainObject(raw) ? raw : {};
+    index[normalizeRepoKey(state.repoRoot)] = state.swarmId;
+    writeJsonAtomic(file, index);
+  });
+}
+export function findPersistentSwarmByRepo(repoRoot, { env = process.env } = {}) {
+  if (!repoRoot) return null;
+  const index = readJsonSafe(getRepoIndexPath(env), {});
+  const id = isPlainObject(index) ? index[normalizeRepoKey(repoRoot)] : null;
+  if (!isSafeId(id)) return null;
+  const state = readJsonSafe(statePath(id, env));
+  return isPlainObject(state) && state.persistent === true && !state.closed ? state : null;
+}
+export function isMemberBusy(member) {
+  return Boolean(member && member.role !== 'coordinator' && member.status !== 'killed'
+    && (member.status === 'working' || ['queued', 'active'].includes(member.taskState)));
+}
+export function isMainQueenBusy(state, { excludeConversationId } = {}) {
+  return Boolean(state?.conversationId && state.conversationId !== excludeConversationId
+    && Object.values(state.members || {}).some(member => isMemberBusy(member) && (member.activeChannel || 'main') === 'main'));
+}
+function assertConversationAvailable(index, conversationId, id, env) {
+  const previousId = Object.hasOwn(index, conversationId) ? index[conversationId] : null;
+  if (previousId && previousId !== id && isSafeId(previousId)) {
+    const previous = readJsonSafe(statePath(previousId, env));
+    if (isPlainObject(previous) && !previous.closed) throw new Error('Conversation already bound');
+  }
+}
+function handoverState(state, conversationId, index, env) {
+  assertConversationAvailable(index, conversationId, state.swarmId, env);
+  const oldConversationId = state.conversationId;
+  state.conversationId = conversationId;
+  state.members.coordinator.conversationId = conversationId;
+  state.attachedSessions ||= {};
+  delete state.attachedSessions[conversationId];
+  for (const member of Object.values(state.members)) {
+    if (member.role !== 'coordinator' && member.engine === 'antigravity'
+        && (member.sessionOwner || member.conversationId) === oldConversationId && !isMemberBusy(member)) {
+      member.activeChannel = null;
+      member.sessionOwner = null;
+    }
+  }
+  if (oldConversationId && oldConversationId !== conversationId && index[oldConversationId] === state.swarmId) delete index[oldConversationId];
+  Object.defineProperty(index, conversationId, { value: state.swarmId, enumerable: true, configurable: true, writable: true });
+}
+export function handoverCoordinator(id, { conversationId, env = process.env } = {}) {
+  if (typeof conversationId !== 'string' || !conversationId.trim()) throw new Error('Conversation ID is required');
+  const file = getConvIndexPath(env);
+  return withDirLock(`${file}.lock`, () => mutate(id, { env }, state => {
+    const index = readConvIndex(env);
+    handoverState(state, conversationId, index, env);
+    writeJsonAtomic(file, index);
+    return state;
+  }));
+}
+export function attachSession(id, { conversationId, label, env = process.env } = {}) {
+  if (typeof conversationId !== 'string' || !conversationId.trim()) throw new Error('Conversation ID is required');
+  const file = getConvIndexPath(env);
+  return withDirLock(`${file}.lock`, () => mutate(id, { env }, state => {
+    const index = readConvIndex(env);
+    const previousId = Object.hasOwn(index, conversationId) ? index[conversationId] : null;
+    const previous = previousId && isSafeId(previousId) ? readJsonSafe(statePath(previousId, env)) : null;
+    const canBind = previousId === id || !isPlainObject(previous) || previous.closed;
+    state.attachedSessions ||= {};
+    Object.defineProperty(state.attachedSessions, conversationId, { value: { label: label || null, attachedAt: new Date().toISOString() }, enumerable: true, configurable: true, writable: true });
+    if (canBind) {
+      Object.defineProperty(index, conversationId, { value: id, enumerable: true, configurable: true, writable: true });
+      writeJsonAtomic(file, index);
+    }
+    return state;
+  }));
+}
+export async function reopenSwarm(id, { conversationId, env = process.env } = {}) {
+  if (conversationId !== undefined && (typeof conversationId !== 'string' || !conversationId.trim())) throw new Error('Conversation ID is required');
+  const file = getConvIndexPath(env);
+  const state = await withDirLock(`${file}.lock`, () => mutate(id, { env }, state => {
+    if (conversationId) {
+      const index = readConvIndex(env);
+      handoverState(state, conversationId, index, env);
+      writeJsonAtomic(file, index);
+    }
+    state.closed = false;
+    return state;
+  }, { allowClosed: true }));
+  if (state.persistent && state.repoRoot) await registerRepo(state, env);
+  return state;
+}
+function isInActiveHuddle(state, member) {
+  return Object.values(state.channels || {}).some(channel => channel.kind === 'huddle' && !channel.archived
+    && (channel.members || []).includes(member.name));
+}
+export function findIdleMembers(state, { department, slotId } = {}) {
+  return Object.values(state.members || {}).filter(member => member.role !== 'coordinator'
+    && member.status !== 'killed' && !isMemberBusy(member) && !isInActiveHuddle(state, member)
+    && (department === undefined || member.department === department) && (slotId === undefined || member.slotId === slotId));
+}
+export function assignMemberToTask(id, { name, brief, channel = 'main', sessionOwner, boundaryNote, capability, baseCommit, env = process.env } = {}) {
+  if (typeof brief !== 'string' || !brief.trim()) throw new Error('Public brief is required');
+  if (capability !== undefined && !VALID_CAPABILITIES.has(capability)) throw new Error(`Invalid capability: ${capability}`);
+  return mutate(id, { env }, state => {
+    const member = memberOf(state, name);
+    if (isMemberBusy(member)) throw new Error('Member is currently busy and cannot be reassigned');
+    if (member.role === 'coordinator' || member.status === 'killed') throw new Error('Member cannot be reassigned');
+    if (isInActiveHuddle(state, member)) throw new Error('Member is currently busy and cannot be reassigned');
+    if (channel !== 'main') channelOf(state, channel);
+    const from = member.taskState;
+    Object.assign(member, { brief, activeChannel: channel, sessionOwner: sessionOwner || state.conversationId || null,
+      boundaryNote: boundaryNote || null, status: 'working', error: null, stopReason: null, errorSummary: null });
+    if (capability !== undefined) member.capability = capability;
+    if (baseCommit !== undefined) member.baseCommit = baseCommit;
+    applyMemberTaskTransition(member, 'active');
+    const post = appendPost(state, { sender: 'coordinator', text: `@${name} ${brief}`, channel, skipAutoReopen: true }, env);
+    member.taskSeq = post.seq;
+    recordTaskEvent(state, { member: name, from, to: 'active', actor: 'coordinator', reason: 'reuse_assign', force: true }, env);
+    return { swarmId: id, member, post };
+  });
+}
+export function openHuddle(id, { name, topic, ownerConversationId, ownerLabel, memberNames = [], maxRounds = 6, env = process.env } = {}) {
+  if (typeof name !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(name) || name === 'main') throw new Error('Invalid channel name');
+  if (typeof topic !== 'string' || !topic.trim()) throw new Error('Topic is required');
+  if (!Number.isInteger(maxRounds) || maxRounds < 1 || maxRounds > 20) throw new Error('Invalid maxRounds');
+  if (!Array.isArray(memberNames)) throw new Error('Invalid memberNames');
+  return mutate(id, { env }, state => {
+    if (Object.hasOwn(state.channels, name)) throw new Error('Channel already exists');
+    const members = [...new Set(memberNames)].map(memberName => {
+      const member = memberOf(state, memberName);
+      if (member.role === 'coordinator' || member.status === 'killed' || isMemberBusy(member) || isInActiveHuddle(state, member)) throw new Error('Member is currently busy');
+      return member;
+    });
+    const now = new Date().toISOString();
+    const channel = { name, members: [...new Set(memberNames)], archived: false, kind: 'huddle', topic: topic.trim(),
+      ownerConversationId: ownerConversationId || state.conversationId || null, ownerLabel: ownerLabel || null,
+      roundCount: 0, maxRounds, pausedByRoundCap: false, createdAt: now, archivedAt: null, summary: null };
+    state.channels[name] = channel;
+    for (const member of members) {
+      member.savedCapability = member.savedCapability ?? member.capability;
+      Object.assign(member, { capability: 'readonly', activeChannel: name, sessionOwner: channel.ownerConversationId,
+        status: 'working', taskState: 'active', boundaryNote: `[Huddle #${name}] ${topic.trim()} (readonly \u00b7 max ${maxRounds} rounds)` });
+    }
+    if (ownerConversationId && ownerConversationId !== state.conversationId) {
+      state.attachedSessions ||= {};
+      Object.defineProperty(state.attachedSessions, ownerConversationId, { value: { label: ownerLabel || null, attachedAt: now }, enumerable: true, configurable: true, writable: true });
+    }
+    const post = appendPost(state, { sender: 'coordinator', channel: name,
+      text: `${members.map(member => `@${member.name}`).join(' ')} ${topic.trim()}\n\u8bf7\u56f4\u7ed5\u8bae\u9898\u5f00\u5c55\u6709\u4e0a\u9650\u5706\u684c\u8ba8\u8bba\uff0c\u5f7c\u6b64\u53ef\u76f4\u63a5 @ \u4ea4\u6d41`, skipAutoReopen: true }, env);
+    return { swarmId: id, channel, members, post };
+  });
+}
+export function concludeHuddle(id, { name, summary, actor = 'coordinator', env = process.env } = {}) {
+  if (typeof summary !== 'string' || !summary.trim()) throw new Error('Summary is required');
+  return mutate(id, { env }, state => {
+    const channel = channelOf(state, name);
+    if (channel.kind !== 'huddle') throw new Error('Channel is not a huddle');
+    memberOf(state, actor);
+    const now = new Date().toISOString();
+    Object.assign(channel, { archived: true, archivedAt: now, summary: summary.trim() });
+    const releasedMembers = Object.values(state.members).filter(member => member.activeChannel === name);
+    for (const member of releasedMembers) {
+      member.capability = member.savedCapability || member.capability;
+      Object.assign(member, { savedCapability: null, activeChannel: null, sessionOwner: null,
+        status: 'waiting', taskState: 'done', boundaryNote: `Standby \u00b7 concluded #${name}` });
+    }
+    const decision = { id: randomUUID().slice(0, 8), huddle: name, topic: channel.topic, summary: summary.trim(), participants: [...channel.members], concludedAt: now };
+    state.decisions = [...(state.decisions || []), decision].slice(-30);
+    const mainPost = appendPost(state, { sender: actor, channel: 'main', text: `[decision] #${name} (${channel.topic}): ${summary.trim()}`, skipAutoReopen: true }, env);
+    for (const member of releasedMembers) { member.status = 'waiting'; member.taskState = 'done'; }
+    return { swarmId: id, channel, releasedMembers, decision, mainPost };
   });
 }

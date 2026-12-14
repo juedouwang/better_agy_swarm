@@ -32,7 +32,10 @@ export function buildTurnCommand({
   extraArgs = [],
   bin = 'codex',
 } = {}) {
-  const args = sessionId ? ['exec', 'resume', '--json'] : ['exec', '--json', '-C', cwd];
+  const skipGitCheck = !extraArgs.some(arg => arg === '--skip-git-repo-check' || arg.startsWith('--skip-git-repo-check='));
+  const args = sessionId
+    ? ['exec', 'resume', '--json', ...(skipGitCheck ? ['--skip-git-repo-check'] : [])]
+    : ['exec', '--json', ...(skipGitCheck ? ['--skip-git-repo-check'] : []), '-C', cwd];
   if (!sessionId && profile) args.push('-p', profile);
   if (!hasCapabilityOverride(extraArgs)) {
     if (!sessionId) {

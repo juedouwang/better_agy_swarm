@@ -309,12 +309,15 @@
       const metaHtml = metaParts.length
         ? metaParts.map(p => `<span class="member-seg">${esc(p)}</span>`).join('<span class="member-sep" aria-hidden="true">·</span>')
         : `<span class="member-seg">${esc(m.role)}</span>`;
-      const note = m.errorSummary || m.taskNote || '';
+      const note = m.boundaryNote || m.errorSummary || m.taskNote || '';
       const canAccept = !snap.closed && !m.killed && !isCoord && ['review', 'blocked'].includes(m.taskState);
+      const callsignHtml = !isCoord && m.callsign && m.callsign.toLowerCase() !== m.name.toLowerCase()
+        ? `<strong>${esc(m.callsign)}</strong>`
+        : '';
       return `<article class="member-card"${!isCoord ? ` data-worker="${esc(m.name)}"` : ''}>
         <span class="bs-bee-tile sz-md"${tileBg ? ` style="${esc(tileBg)}"` : ''} aria-hidden="true"><img alt="" width="33" height="27" src="${esc(src)}"></span>
         <div class="member-main">
-          <div class="member-top">${memberLink(m.name)}<span class="bs-tag ${cls}">${esc(statusText)}</span></div>
+          <div class="member-top">${callsignHtml}${memberLink(m.name)}<span class="bs-tag ${cls}">${esc(statusText)}</span></div>
           <div class="member-sub">${deptPill}${slotPill}${metaHtml}</div>
           ${note ? `<div class="member-note" title="${esc(note)}">${esc(note)}</div>` : ''}
         </div>
@@ -719,6 +722,14 @@
   $('hive-links-all').onclick = () => { hiveLinkMode = 'all'; renderGraph(); };
   $('hive-links-peer').onclick = () => { hiveLinkMode = 'peer'; renderGraph(); };
   if ($('hive-links-issues')) $('hive-links-issues').onclick = () => { hiveLinkMode = 'issues'; renderGraph(); };
+  $('hive-view')?.addEventListener('dblclick', ev => {
+    const bee = ev.target?.closest?.('.hv-bee');
+    const name = bee?.dataset?.n;
+    if (!name || name === 'coordinator') return;
+    hiveFocus = { mode: 'member', name };
+    renderGraph();
+    inspector.open(name);
+  });
   function scrubToSeq(seq) {
     return run(async () => {
       const target = Math.max(0, Math.min(Number(snap?.head) || 0, Number(seq) || 0));

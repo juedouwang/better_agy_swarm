@@ -57,11 +57,14 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
   let poll;
   let rootWatcher;
 
-  function candidate(swarm) {
-    const cursor = Object.hasOwn(cursors, swarm.swarmId)
-      ? cursors[swarm.swarmId]
+  function candidate(swarm, channel = null) {
+    const key = channel ? `${swarm.swarmId}::${channel.name}` : swarm.swarmId;
+    const cursor = Object.hasOwn(cursors, key)
+      ? cursors[key]
       : { lastWokenSeq: 0, lastErrorKey: '' };
-    const workers = Object.values(swarm.members).filter(member => member.name !== 'coordinator' && member.status !== 'killed' && (member.role || 'worker') === 'worker');
+    const guestHuddles = Object.values(swarm.channels || {}).filter(ch => ch.kind === 'huddle' && !ch.archived && ch.ownerConversationId && ch.ownerConversationId !== swarm.conversationId);
+    const belongs = member => guestHuddles.some(ch => member.activeChannel === ch.name || (ch.memberNames || ch.members || []).includes(member.name));
+    const workers = Object.values(swarm.members).filter(member => !belongs(member)).filter(member => member.name !== 'coordinator' && member.status !== 'killed' && (member.role || 'worker') === 'worker');
     const external = workers.filter(member => !isNativeAntigravityMember(member) && member.taskState !== 'cancelled');
     const errors = workers.filter(member => member.status === 'error' && member.taskState !== 'cancelled')
       .map(member => [member.name, member.errorSummary || (typeof member.error === 'string' ? member.error : JSON.stringify(member.error || 'Unknown worker error'))])
@@ -74,29 +77,37 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
       ['review', 'done', 'failed', 'cancelled'].includes(member.taskState) || member.status === 'error');
     const cancelled = new Set(workers.filter(member => member.taskState === 'cancelled').map(member => member.name));
     const messages = board.readMessages(swarm.swarmId, { sinceSeq: cursor.lastWokenSeq, all: true, env: dataEnv })
-      .filter(message => message.sender !== 'coordinator' && !cancelled.has(message.sender))
-      .filter(message => message.recipients?.includes('coordinator')
+      .filter(message => channel ? message.channel === channel.name : !guestHuddles.some(ch => message.channel === ch.name))
+      .filter(message => channel || message.sender !== 'coordinator' && !cancelled.has(message.sender))
+      .filter(message => channel || message.recipients?.includes('coordinator')
         || ['blocked', 'failed'].includes(message.taskState)
         || ((message.done || message.taskState === 'review') && completed));
-    return { cursor, messages, newErrors, errorKey, needed: messages.length > 0 || newErrors.length > 0 };
+    const paused = Boolean(channel?.pausedByRoundCap);
+    return { cursor, messages, newErrors: channel ? [] : newErrors, errorKey: channel ? '' : errorKey, paused,
+      needed: messages.length > 0 || (channel ? paused && !cursor.paused : newErrors.length > 0) };
   }
-  async function deliver(id) {
+  async function deliver(id, channelName = null) {
     if (stopped) return;
     const swarm = board.getSwarmState(id, { env: dataEnv });
     if (swarm.closed || !swarm.conversationId) return;
-    const event = candidate(swarm);
+    const channel = channelName ? swarm.channels?.[channelName] : null;
+    if (channelName && (!channel || channel.archived)) return;
+    const target = channel ? channel.ownerConversationId : swarm.conversationId;
+    if (!target) return;
+    const key = channel ? `${id}::${channel.name}` : id;
+    const event = candidate(swarm, channel);
     if (!event.needed) return;
     const updates = event.messages.map(message => `#${message.seq} ${message.sender}: ${String(message.text || '').slice(0, 400)}`);
     const errors = event.newErrors.map(([name, error]) => `${name} error: ${String(error).slice(0, 400)}`);
-    const message = redactSecrets(`Better Swarm ${swarm.title || id} has updates. Read the board and coordinate next steps.\n${[...updates, ...errors].join('\n').slice(-4000)}`);
+    const message = redactSecrets(`Better Swarm ${swarm.title || id} has updates. Read the board and coordinate next steps.\n${[...updates, ...errors, ...(event.paused ? [`${channel.name} reached its round cap. Conclude or resume the huddle.`] : [])].join('\n').slice(-4000)}`);
     const { file, prefixArgs } = resolveWakeExecutable(agentApiBin, dataEnv);
-    const command = prepareSpawn(file, [...prefixArgs, 'send-message', swarm.conversationId, message], dataEnv);
+    const command = prepareSpawn(file, [...prefixArgs, 'send-message', target, message], dataEnv);
     await execute(command.command, command.args, {
       ...command.options,
       env: dataEnv, timeout: 30000, maxBuffer: 1024 * 1024, windowsHide: true,
     });
-    Object.defineProperty(cursors, id, {
-      value: { lastWokenSeq: Math.max(event.cursor.lastWokenSeq, ...event.messages.map(item => item.seq)), lastErrorKey: event.errorKey },
+    Object.defineProperty(cursors, key, {
+      value: { lastWokenSeq: Math.max(event.cursor.lastWokenSeq, ...event.messages.map(item => item.seq)), lastErrorKey: event.errorKey, paused: event.paused },
       enumerable: true, configurable: true, writable: true,
     });
     writeJsonAtomic(stateFile, cursors);
@@ -117,6 +128,23 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
           watcher.on('error', error => { watcher.close(); watchers.delete(id); report(error); });
           watchers.set(id, watcher);
         } catch (error) { report(error); }
+      }
+      for (const ch of Object.values(swarm.channels || {})) {
+        if (ch.kind !== 'huddle' || ch.archived || !ch.ownerConversationId || ch.ownerConversationId === swarm.conversationId) continue;
+        const key = `${id}::${ch.name}`;
+        active.add(key);
+        const event = candidate(swarm, ch);
+        if (!event.paused && event.cursor.paused) {
+          cursors[key] = { ...event.cursor, paused: false };
+          writeJsonAtomic(stateFile, cursors);
+        }
+        if (event.needed && !timers.has(key) && !running.has(key)) {
+          timers.set(key, setTimeout(() => {
+            timers.delete(key);
+            const delivery = deliver(id, ch.name).catch(report).finally(() => running.delete(key));
+            running.set(key, delivery);
+          }, debounceMs));
+        }
       }
       const event = candidate(swarm);
       if (event.errorKey !== event.cursor.lastErrorKey && !event.newErrors.length && !running.has(id)) {
@@ -368,6 +396,8 @@ export function createBoardApiHandler({ env = process.env } = {}) {
         engineHealth: result.engineHealth,
         systemAttention: result.systemAttention,
         members: result.members,
+        sessions: result.sessions,
+        decisions: result.decisions,
         providers: result.providers,
         divisions: result.divisions,
         translator: result.translator,

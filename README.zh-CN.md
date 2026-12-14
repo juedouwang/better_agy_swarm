@@ -3,7 +3,7 @@
   <h1>Better Swarm</h1>
   <p>把 Antigravity 和你常用的编程 CLI 放到同一块协作板。</p>
   <p>
-    <a href="https://github.com/juedouwang/better_agy_swarm/releases/tag/v0.5.0"><img src="https://img.shields.io/badge/version-v0.5.0-8b75df" alt="版本 v0.5.0"></a>
+    <a href="https://github.com/juedouwang/better_agy_swarm/releases/tag/v0.6.0"><img src="https://img.shields.io/badge/version-v0.6.0-8b75df" alt="版本 v0.6.0"></a>
     <a href="package.json"><img src="https://img.shields.io/badge/Node.js-%3E%3D20-43853d" alt="Node.js >=20"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT 许可证"></a>
     <a href="https://github.com/juedouwang/better_agy_swarm/actions/workflows/ci.yml"><img src="https://github.com/juedouwang/better_agy_swarm/actions/workflows/ci.yml/badge.svg" alt="CI 状态"></a>
@@ -28,6 +28,7 @@
 - **交接过程看得见。** 消息、提及、频道、任务状态和差异视图把每次交接与产物串起来。
 - **继续使用熟悉的工具。** 成员沿用本地 CLI 设置，并行改代码时可以使用独立 Git worktree。
 - **舒适阅读协作消息。** Smoked Obsidian Optical 界面跟随宿主主题。可选的 `flash` 同声传译把消息整理成易读中文，支持随时查看原文。
+- **常驻项目团队与轻量化小蜂群。** 支持按仓库跨对话运行常驻蜂群（`persistent: true`）、蜂王空闲无感热交接、忙碌禁抢与空闲优先复用（`reuse_idle`），以及有轮次上限的只读小蜂群圆桌（`huddle_open` / `huddle_conclude`），在极简英文花名蜂巢中按会话同色聚团高亮，散会后仅回流结论卡到 `#main`。
 - **直接安装运行。** 插件采用 Node.js 内置模块、3 个扁平急加载核心 MCP 工具（`bswarm` / `bswarm_board` / `bswarm_batch`）+ 1 个懒加载管理工具、持久化 500+ 批量任务引擎和离线 HTML/CSS/JavaScript 界面，以 MIT 许可证发布。
 
 ### 原生 `/swarm` 与 Better Swarm
@@ -201,7 +202,7 @@ flowchart LR
 
 | 工具 | 加载方式 | 职责 |
 | --- | --- | --- |
-| `bswarm` | 急加载（`<= 1280 B`） | `init`、`add`（单个、`n` 副本或 `tasks` 分片）、分页 `status`、`switch`、`retry`、`kill`、`task` 与 `close` |
+| `bswarm` | 急加载（`<= 1280 B`） | `init`（常驻热交接/冲突客座）、`add`（`reuse_idle`、`callsign`、`n` 副本或 `tasks` 分片）、`huddle_open`、`huddle_conclude`、分页 `status`、`switch`、`retry`、`kill`、`task`、`close` 与 `reopen` |
 | `bswarm_board` | 急加载（`<= 1280 B`） | 原生成员 `join`、`post`（支持扁平 `accept` 验收）、有界 `read` 与响应式 `wait` |
 | `bswarm_batch` | 急加载（`<= 1280 B`） | 高扇出持久化批量任务：`create`、`run`、`claim`、`submit`、`status`、`results`、`retry`、`cancel` 与 `reduce` |
 | `bswarm_admin` | 懒加载 | 低频管理操作：`plan`、`diff`、`export`、`channel_*`、`providers` 与 `divisions` |

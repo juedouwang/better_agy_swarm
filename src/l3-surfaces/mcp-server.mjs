@@ -5,7 +5,7 @@ import { createInterface } from 'node:readline';
 import * as board from '../l1-board/board.mjs';
 import * as batchStore from '../l1-board/batch-store.mjs';
 import { waitForBoardEvent } from '../l1-board/waiter.mjs';
-import { provisionWorkspaceAsync, cleanupWorkspace, getWorkspaceDiff } from '../l1-board/worktree.mjs';
+import { provisionWorkspaceAsync, cleanupWorkspace, getWorkspaceDiff, refreshCleanWorktree } from '../l1-board/worktree.mjs';
 import { getSwarmDir, isMainModule, isSafeMemberName, assertSafeId, isPathInside } from '../l0-foundation/paths.mjs';
 import { TASK_STATES, DEPARTMENTS } from '../l0-foundation/board-routing.mjs';
 import { providerSummary, resolveEngineAndVariant } from '../l2-providers/registry.mjs';
@@ -14,7 +14,6 @@ import { closeSwarmAndCleanup, triggerWorkerWakeup, wakeMentionedWorkers, stopWo
 import { runBatchJob, spawnBatchScheduler, stopBatchScheduler } from '../l2-providers/batch-runner.mjs';
 import { buildNativeWorkerPrompt, isNativeAntigravityMember } from '../l2-providers/adapters/antigravity.mjs';
 import { snapshot, activeSwarmId, exportArchive, enrichMembers, computeEngineHealth, computeTaskSummary, resolveMemberForConversation } from './board-view-model.mjs';
-
 const str = { type: 'string' };
 const bool = { type: 'boolean' };
 const int = { type: 'integer' };
@@ -26,19 +25,15 @@ const capabilityChoice = choice(['readonly', 'workspace', 'full']);
 const workspaceChoice = choice(['inherit', 'share', 'branch']);
 const stateChoice = choice(TASK_STATES);
 const deptChoice = choice(DEPARTMENTS);
-
-const BSWARM_ACTIONS = ['init', 'add', 'status', 'switch', 'retry', 'kill', 'close', 'task'];
+const BSWARM_ACTIONS = ['init', 'add', 'status', 'switch', 'retry', 'kill', 'close', 'task', 'huddle_open', 'huddle_conclude', 'reopen'];
 const BOARD_ACTIONS = ['join', 'post', 'read', 'wait'];
 const BATCH_ACTIONS = ['create', 'run', 'claim', 'submit', 'status', 'results', 'retry', 'cancel', 'reduce'];
 const ADMIN_ACTIONS = ['plan', 'diff', 'export', 'channel_create', 'channel_join', 'channel_leave', 'channel_archive', 'providers', 'divisions'];
-
 function tool(name, description, properties, required = ['action']) {
   return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } };
 }
-
 // Public v0.5 surface: 3 compact flat eager tools (each <= 1280B) + 1 lazy admin tool.
 export const EAGER_TOOL_NAMES = Object.freeze(['bswarm', 'bswarm_board', 'bswarm_batch']);
-
 const tools = [
   tool('bswarm', 'Coordinate Better Swarm: init, add, status, switch, retry, kill, task, close.', {
     action: choice(BSWARM_ACTIONS),
@@ -48,6 +43,8 @@ const tools = [
     engine: str, variant: str, model: str, reasoning_effort: str,
     workspace: workspaceChoice, capability: capabilityChoice, channel: str,
     task_state: stateChoice, note: str, reset_session: bool, cursor: int, limit: int,
+    persistent: bool, takeover: bool, fresh: bool, reuse_idle: bool, callsign: str,
+    topic: str, members: strs, count: int, max_rounds: int, summary: str,
   }),
   tool('bswarm_board', 'Join, read, post, or wait on the Better Swarm board.', {
     action: choice(BOARD_ACTIONS),
@@ -70,7 +67,6 @@ const tools = [
     goal_title: str, goal_line: str, plan: obj, goal: obj, tasks: obj, threads: { type: 'array', items: obj },
   }),
 ];
-
 // Legacy v0.4 tool schemas (routed silently inside tools/call, NOT advertised in tools/list).
 const workerPlanSchema = {
   type: 'object',
@@ -114,11 +110,19 @@ const legacyTools = new Map([
     goal_title: str, goal_line: str, plan: obj, goal: obj, tasks: obj, threads: { type: 'array', items: obj },
   }, ['action'])],
 ]);
-
+// Keep strict runtime validation while omitting redundant host-facing constraints.
+const publicTools = tools.map(definition => {
+  if (definition.name !== 'bswarm') return definition;
+  const inputSchema = structuredClone(definition.inputSchema);
+  delete inputSchema.required;
+  delete inputSchema.additionalProperties;
+  delete inputSchema.properties.action.type;
+  for (const key of ['department', 'workspace', 'capability', 'task_state']) inputSchema.properties[key] = str;
+  return { ...definition, description: 'Team', inputSchema };
+});
 export function getPublicTools() {
-  return tools;
+  return publicTools;
 }
-
 function stripHostMeta(rawArgs) {
   if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return rawArgs;
   if (!Object.hasOwn(rawArgs, 'toolSummary')) return rawArgs;
@@ -126,7 +130,6 @@ function stripHostMeta(rawArgs) {
   delete cleaned.toolSummary;
   return cleaned;
 }
-
 function validate(schema, value, label = 'arguments') {
   const validType = schema.type === 'object' ? value !== null && typeof value === 'object' && !Array.isArray(value)
     : schema.type === 'array' ? Array.isArray(value) : schema.type === 'integer' ? Number.isSafeInteger(value) : typeof value === schema.type;
@@ -147,7 +150,6 @@ function validate(schema, value, label = 'arguments') {
     if (schema.items) for (const item of value) validate(schema.items, item, label);
   }
 }
-
 function compactDivisions(divisions) {
   const out = {};
   for (const d of divisions || []) {
@@ -161,7 +163,6 @@ function compactDivisions(divisions) {
   }
   return out;
 }
-
 function compactAddedMember(entry, includePrompt = false) {
   const m = entry.result.member;
   const out = {
@@ -178,7 +179,6 @@ function compactAddedMember(entry, includePrompt = false) {
   if (includePrompt && entry.result.nativePrompt) out.nativePrompt = entry.result.nativePrompt;
   return out;
 }
-
 function fitCompactAddResponse(swarmId, entries, maxBytes = 2048) {
   const single = entries.length === 1;
   const allNative = entries.length > 1 && entries.every(e => isNativeAntigravityMember(e.result.member));
@@ -208,7 +208,6 @@ function fitCompactAddResponse(swarmId, entries, maxBytes = 2048) {
   }
   return finalPayload;
 }
-
 function fitCompactStatusResponse(base, allRows, cursor = 0, limit = 25, maxBytes = 2560) {
   const start = Math.max(0, Number.isInteger(cursor) ? cursor : 0);
   const maxItems = Math.max(1, Math.min(100, Number.isInteger(limit) ? limit : 25));
@@ -240,7 +239,6 @@ function fitCompactStatusResponse(base, allRows, cursor = 0, limit = 25, maxByte
   }
   return payload;
 }
-
 export function createMcpHandler({ env = process.env } = {}) {
   function resolveEnvIdentity() {
     const envIsWorker = env.BSWARM_WORKER === '1';
@@ -264,11 +262,9 @@ export function createMcpHandler({ env = process.env } = {}) {
       || (Boolean(homeMember) && homeMember !== 'coordinator');
     return { envIsWorker, envAgent, envConv, homeSwarmId, homeMember, isWorker };
   }
-
   const guard = () => {
     if (resolveEnvIdentity().isWorker) throw new Error('Recursion guard: workers cannot create nested swarms or mutate swarm management');
   };
-
   function resolveCallerTrust(state, args = {}) {
     const envId = resolveEnvIdentity();
     const targetEnvMember = envId.envConv ? resolveMemberForConversation(state, envId.envConv) : null;
@@ -282,31 +278,33 @@ export function createMcpHandler({ env = process.env } = {}) {
       return { isWorker: true, envLocked: true, lockedMember, crossSwarm };
     }
     const argConv = typeof args.conversation_id === 'string' && args.conversation_id.trim() ? args.conversation_id.trim() : '';
+    const conv = envId.envConv || argConv;
+    if (conv && state.attachedSessions?.[conv]) return { isWorker: false, isGuest: true, conversationId: conv, lockedMember: null };
     const argMember = argConv ? resolveMemberForConversation(state, argConv) : null;
     if (argMember && argMember !== 'coordinator') {
       return { isWorker: true, envLocked: false, lockedMember: argMember, crossSwarm: false };
     }
     return { isWorker: false, envLocked: false, lockedMember: null, crossSwarm: false };
   }
-
   function guardManage(state, args) {
     if (['diff', 'export', 'providers', 'divisions'].includes(args.action)) return;
     const trust = resolveCallerTrust(state, args);
     if (trust.isWorker) throw new Error('Recursion guard: workers cannot create nested swarms or mutate swarm management');
+    if (trust.isGuest && !['huddle_open', 'huddle_conclude', 'status'].includes(args.action)) throw new Error('Guest sessions may only manage their own huddles');
   }
-
   const resolve = (args, { ignoreArgConversation = false } = {}) => {
     const explicit = args.swarm_id || env.BSWARM_SWARM_ID;
     if (explicit) return board.resolveSwarmId({ swarmId: explicit, env });
     const conv = (ignoreArgConversation ? '' : args.conversation_id) || env.ANTIGRAVITY_CONVERSATION_ID || '';
     if (conv) {
-      return board.resolveSwarmId({ conversationId: conv, env: { ...env, BSWARM_SWARM_ID: '' } });
+      const id = activeSwarmId(undefined, { ...env, BSWARM_SWARM_ID: '', ANTIGRAVITY_CONVERSATION_ID: conv });
+      if (!id) throw new Error('No active swarm');
+      return id;
     }
     const id = activeSwarmId(undefined, env, { strictConversation: true, allowFallback: true });
     if (!id) throw new Error('No active swarm. Initialize a swarm first.');
     return id;
   };
-
   async function doInit(args, { compact = true } = {}) {
     guard();
     if (!compact && args.title === undefined && args.repo_root === undefined && args.swarm_id === undefined && args.plan === undefined) {
@@ -328,9 +326,38 @@ export function createMcpHandler({ env = process.env } = {}) {
     if (id) {
       try { existing = board.getSwarmState(id, { env }); } catch { existing = null; }
     }
+    if (args.fresh && !args.swarm_id) { id = undefined; existing = null; }
     if (existing?.closed && !args.swarm_id) {
       id = undefined;
       existing = null;
+    }
+    if (!existing && !args.swarm_id && !args.fresh && args.persistent !== false && args.repo_root) {
+      const repoSwarm = board.findPersistentSwarmByRepo(args.repo_root, { env });
+      if (repoSwarm?.persistent && !repoSwarm.closed) {
+        if (!conversationId) throw new Error('conversation_id is required for persistent swarm attachment');
+        const mainBusy = board.isMainQueenBusy(repoSwarm, { excludeConversationId: conversationId });
+        const handover = !mainBusy || args.takeover === true || repoSwarm.conversationId === conversationId;
+        const swarm = await (handover
+          ? board.handoverCoordinator(repoSwarm.swarmId, { conversationId, env })
+          : board.attachSession(repoSwarm.swarmId, { conversationId, label: args.title || null, env }));
+        const latest = board.getSwarmState(repoSwarm.swarmId, { env });
+        const providers = providerSummary({ repoRoot: latest.repoRoot, env, includeUnavailable: true });
+        return {
+          mode: handover ? 'handover' : 'attached_conflict', created: false,
+          swarm_id: latest.swarmId, title: latest.title, persistent: true,
+          idle_members: board.findIdleMembers(latest, {}).map(m => m.name),
+          active_huddles: Object.values(latest.channels || {}).filter(ch => ch.kind === 'huddle' && !ch.archived),
+          recent_decisions: (latest.decisions || []).slice(-5),
+          open_board: '[Better Swarm](sidecar://better-agy-swarm/board/)',
+          divisions: compactDivisions(divisionSummary({ repoRoot: latest.repoRoot, env, providers })),
+          ready_engines: providers.filter(p => p.enabled !== false && (p.native || p.available)).map(p => p.id),
+          ...(!handover ? {
+            queen_conversation_id: repoSwarm.conversationId,
+            busy_members: Object.values(latest.members).filter(board.isMemberBusy).map(m => m.name),
+            hint: 'Main queen is active in another session; open a lightweight huddle with action="huddle_open" or pass takeover=true.',
+          } : {}),
+        };
+      }
     }
     if (compact && args.title === undefined && args.repo_root === undefined && args.swarm_id === undefined && args.plan === undefined && existing) {
       const providers = providerSummary({ repoRoot: existing.repoRoot, env, includeUnavailable: true });
@@ -349,7 +376,7 @@ export function createMcpHandler({ env = process.env } = {}) {
     }
     let swarm = existing
       ? (args.title !== undefined ? await board.setTitle(id, { title: args.title, env }) : existing)
-      : await board.createSwarm({ swarmId: id, title: args.title, repoRoot: args.repo_root, conversationId, env });
+      : await board.createSwarm({ swarmId: id, title: args.title, repoRoot: args.repo_root, conversationId, persistent: Boolean(args.persistent), env });
     if (existing && conversationId && !existing.conversationId && !existing.closed) {
       await board.joinMember(swarm.swarmId, { name: 'coordinator', conversationId, env });
       swarm = board.getSwarmState(swarm.swarmId, { env });
@@ -377,7 +404,6 @@ export function createMcpHandler({ env = process.env } = {}) {
       divisionRoster: divisions.map(d => ({ id: d.id, slots: d.slots.map(({ id, label, ready, isDefault }) => ({ id, label, ready, isDefault })) })),
     };
   }
-
   async function doJoin(args) {
     if (!args.name || !args.conversation_id) throw new Error('name and conversation_id are required for join');
     const id = resolve(args, { ignoreArgConversation: true });
@@ -407,9 +433,8 @@ export function createMcpHandler({ env = process.env } = {}) {
     }
     return board.joinMember(id, { name: args.name, conversationId: args.conversation_id, env });
   }
-
   async function doAdd(id, state, args, { compact = true } = {}) {
-    if (resolveCallerTrust(state, args).isWorker) throw new Error('Recursion guard: workers cannot add members');
+    guardManage(state, { ...args, action: 'add' });
     if (state.closed) throw new Error('Swarm is closed');
     if (args.workers !== undefined) {
       if (args.name !== undefined || args.brief !== undefined || args.tasks !== undefined || args.n !== undefined) {
@@ -428,7 +453,6 @@ export function createMcpHandler({ env = process.env } = {}) {
     if (args.n !== undefined && (!Number.isSafeInteger(args.n) || args.n < 1 || args.n > 500)) {
       throw new Error('n must be an integer between 1 and 500');
     }
-
     const sharedBrief = typeof args.brief === 'string' ? args.brief.trim() : '';
     const baseName = typeof args.name === 'string' ? args.name.trim() : '';
     const providers = providerSummary({ repoRoot: state.repoRoot, env, includeUnavailable: true });
@@ -441,12 +465,29 @@ export function createMcpHandler({ env = process.env } = {}) {
             const combined = sharedBrief
               ? `${sharedBrief}\n\nAssigned slice (${index + 1}/${args.tasks.length}): ${cleanSlice}`
               : cleanSlice;
-            return { name: `${baseName}-${index + 1}`, brief: combined };
+            return { name: `${baseName}-${index + 1}`, brief: combined, callsign: args.callsign };
           })
         : args.n !== undefined
-          ? Array.from({ length: args.n }, (_, index) => ({ name: `${baseName}-${index + 1}`, brief: sharedBrief }))
-          : [{ name: baseName, brief: sharedBrief }];
-
+          ? Array.from({ length: args.n }, (_, index) => ({ name: `${baseName}-${index + 1}`, brief: sharedBrief, callsign: args.callsign }))
+          : [{ name: baseName, brief: sharedBrief, callsign: args.callsign }];
+    if (args.reuse_idle === true && args.workers === undefined && args.tasks === undefined && args.n === undefined) {
+      const policy = enforceDivisionPolicy({ department: args.department, roleSlot: args.role_slot, specialty: args.specialty,
+        name: baseName, brief: sharedBrief, capability: args.capability, workspace: args.workspace }, { repoRoot: state.repoRoot, env, providers });
+      for (const member of board.findIdleMembers(state, { department: args.department, slotId: policy.slotId })) {
+        if (member.department === 'builder' && member.managed && member.workspace) {
+          const refresh = await refreshCleanWorktree(member.workspace, { repoRoot: state.repoRoot, baseCommit: member.baseCommit });
+          if (refresh.refreshed === false) continue;
+        }
+        const assigned = await board.assignMemberToTask(id, { name: member.name, brief: sharedBrief, channel: args.channel,
+          sessionOwner: args.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID || state.conversationId,
+          capability: member.capability, baseCommit: member.baseCommit, env });
+        const result = assigned?.member ? assigned : { member: board.getSwarmState(id, { env }).members[member.name] };
+        if (isNativeAntigravityMember(result.member)) result.nativePrompt = buildNativeWorkerPrompt({ swarmId: id, ...result.member,
+          brief: sharedBrief, briefSeq: result.briefPost?.seq || 0, channels: args.channel ? [args.channel] : [] });
+        else if (!args.no_spawn) result.wakeup = triggerWorkerWakeup({ swarmId: id, memberName: member.name, env });
+        return compact ? { ...fitCompactAddResponse(id, [{ result, plan: { ...plans[0], name: member.name }, noSpawn: args.no_spawn }]), reused: true } : { ...result, reused: true };
+      }
+    }
     const seenNames = new Set();
     const specs = [];
     for (const plan of plans) {
@@ -486,7 +527,6 @@ export function createMcpHandler({ env = process.env } = {}) {
         noSpawn: plan.no_spawn ?? args.no_spawn,
       });
     }
-
     const provisioning = await Promise.all(specs.map(async spec => {
       const workspace = await provisionWorkspaceAsync({ mode: spec.workspaceMode, repoRoot: state.repoRoot, swarmId: id, memberName: spec.plan.name, env });
       return { ...spec, workspace };
@@ -496,13 +536,12 @@ export function createMcpHandler({ env = process.env } = {}) {
       for (const item of provisioning) if (item.ok) cleanupWorkspace({ ...item.value.workspace, repoRoot: state.repoRoot, env });
       throw failed.error;
     }
-
     let addedResults;
     try {
       addedResults = await board.addMembers(id, provisioning.map(item => {
         const { plan, department, slotId, slotLabel, selection, capability, workspace, channel } = item.value;
         return {
-          name: plan.name, brief: plan.brief, ...selection, role: 'worker',
+          name: plan.name, callsign: plan.callsign || args.callsign, brief: plan.brief, ...selection, role: 'worker',
           department: department || null, slotId, slotLabel, capability, channel, ...workspace,
         };
       }), { env });
@@ -512,7 +551,6 @@ export function createMcpHandler({ env = process.env } = {}) {
       }
       throw error;
     }
-
     const entries = provisioning.map((item, idx) => {
       const { plan, capability, workspace, channel, noSpawn } = item.value;
       const result = addedResults[idx];
@@ -525,12 +563,80 @@ export function createMcpHandler({ env = process.env } = {}) {
       return { result, plan, noSpawn };
     });
     await maybeTriggerTranslator(id, env).catch(() => {});
-
     if (compact) return fitCompactAddResponse(id, entries);
     const results = entries.map(entry => entry.result);
     return (args.workers || args.tasks || args.n !== undefined) ? { members: results } : results[0];
   }
-
+  async function doHuddleOpen(id, state, args) {
+    guardManage(state, args);
+    if (state.closed) throw new Error('Swarm is closed');
+    const trust = resolveCallerTrust(state, args);
+    const owner = trust.isGuest ? trust.conversationId : (env.ANTIGRAVITY_CONVERSATION_ID || args.conversation_id || state.conversationId);
+    const channelName = args.channel || `huddle-${randomUUID().slice(0, 8)}`;
+    if (state.channels?.[channelName]) throw new Error('Channel already exists');
+    if (!(args.topic || args.brief)?.trim()) throw new Error('Topic is required');
+    if (args.max_rounds !== undefined && (args.max_rounds < 1 || args.max_rounds > 20)) throw new Error('max_rounds must be between 1 and 20');
+    const count = args.count ?? (args.members?.length || 2);
+    if (!Number.isSafeInteger(count) || count < 1 || count > 50) throw new Error('count must be between 1 and 50');
+    const names = [...new Set(args.members || [])];
+    for (const name of names) {
+      const member = state.members[name];
+      if (!member || name === 'coordinator' || board.isMemberBusy(member) || Object.values(state.channels || {}).some(ch => ch.kind === 'huddle' && !ch.archived && ch.members?.includes(name))) throw new Error(`Huddle member is not idle: ${name}`);
+    }
+    for (const member of board.findIdleMembers(state, { department: args.department })) {
+      if (names.length >= count) break;
+      if (!names.includes(member.name)) names.push(member.name);
+    }
+    const nativePrompts = [];
+    while (names.length < count) {
+      const name = `huddle-${randomUUID().slice(0, 8)}`;
+      const department = args.department || 'idea';
+      const brief = args.topic || args.brief;
+      const providers = providerSummary({ repoRoot: state.repoRoot, env, includeUnavailable: true });
+      const policy = enforceDivisionPolicy({ department, name, brief, capability: 'readonly', workspace: 'inherit' }, { repoRoot: state.repoRoot, env, providers });
+      const selection = resolveEngineAndVariant(policy.locked ? { ...policy.enforced, capability: 'readonly' } : { engine: 'antigravity', capability: 'readonly' }, { repoRoot: state.repoRoot, env });
+      await board.addMember(id, { name, brief, ...selection, department, slotId: policy.slotId,
+        slotLabel: policy.slotLabel, capability: 'readonly', workspace: undefined,
+        mode: 'inherit', managed: false, silentBrief: true, env });
+      await board.updateMember(id, { name, patch: { status: 'waiting', taskState: 'done' }, env });
+      names.push(name);
+    }
+    const opened = await board.openHuddle(id, { name: channelName, topic: args.topic || args.brief,
+      ownerConversationId: owner, ownerLabel: args.title, memberNames: names, maxRounds: args.max_rounds, env });
+    const latest = board.getSwarmState(id, { env });
+    const channel = opened.channel?.name || opened.name || channelName;
+    for (const name of names) {
+      const member = latest.members[name];
+      if (isNativeAntigravityMember(member)) nativePrompts.push({ name, nativePrompt: buildNativeWorkerPrompt({ swarmId: id, ...member,
+        brief: args.topic || args.brief || member.brief, channels: [channel], capability: member.capability }) });
+      else triggerWorkerWakeup({ swarmId: id, memberName: name, env });
+    }
+    return { ...opened, ok: true, channel, members: names, nativePrompts };
+  }
+  async function doHuddleConclude(id, state, args) {
+    guardManage(state, args);
+    const trust = resolveCallerTrust(state, args);
+    if (trust.isGuest && state.channels?.[args.channel]?.ownerConversationId !== trust.conversationId) throw new Error('Guest session may only conclude its own huddle');
+    const result = await board.concludeHuddle(id, { name: args.channel, summary: args.summary, env });
+    return { ok: true, channel: args.channel, decision: result.decision, released_members: result.released_members || result.releasedMembers || [] };
+  }
+  function doReopen(id, args) {
+    return board.reopenSwarm(id, { conversationId: args.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID, env });
+  }
+  function resolveForReopen(args) {
+    if (args.swarm_id || env.BSWARM_SWARM_ID) return board.resolveSwarmId({ swarmId: args.swarm_id || env.BSWARM_SWARM_ID, env });
+    const conv = args.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID;
+    const state = board.listSwarms({ env }).find(s => s.conversationId === conv || s.attachedSessions?.[conv]);
+    if (!state) throw new Error('No swarm bound to conversation');
+    return state.swarmId;
+  }
+  function guestChannel(state, args, trust) {
+    if (!trust.isGuest) return args.channel;
+    const owned = Object.values(state.channels || {}).filter(ch => ch.kind === 'huddle' && !ch.archived && ch.ownerConversationId === trust.conversationId);
+    const channel = args.channel || (owned.length === 1 ? owned[0].name : null);
+    if (!owned.some(ch => ch.name === channel)) throw new Error('Guest sessions may only access their own huddle channel');
+    return channel;
+  }
   async function doStatus(id, state, args, { compact = true } = {}) {
     const providers = (!compact && args.include_providers === false) ? undefined : providerSummary({ repoRoot: state.repoRoot, env });
     const messages = board.readMessages(id, { all: true, env });
@@ -563,7 +669,6 @@ export function createMcpHandler({ env = process.env } = {}) {
       job_id: j.job_id, status: j.status, done: j.done, failed: j.failed, total: j.total,
       ...(j.items_per_sec > 0 ? { rate: Math.round(j.items_per_sec * 10) / 10 } : {}),
     }));
-
     if (compact) {
       const active = jobs.filter(j => !['done','failed','cancelled','canceled'].includes(j.status));
       const orderedJobs = [...active, ...jobs.filter(j => !active.includes(j))].slice(0, 5);
@@ -591,7 +696,6 @@ export function createMcpHandler({ env = process.env } = {}) {
         ...(Object.keys(engine_health).length ? { engine_health } : {}),
       }, compactRows, args.cursor ?? 0, args.limit ?? 25);
     }
-
     const enrichedByName = new Map(enriched.map(member => [member.name, member]));
     const roster = Object.values(state.members).map(member => {
       const info = enrichedByName.get(member.name);
@@ -608,10 +712,11 @@ export function createMcpHandler({ env = process.env } = {}) {
       ...(divisions === undefined ? {} : { divisions }),
     };
   }
-
   async function doPost(id, state, args) {
     if (typeof args.text !== 'string' || !args.text.trim()) throw new Error('Missing text');
     const trust = resolveCallerTrust(state, args);
+    args = { ...args, channel: guestChannel(state, args, trust) };
+    if (trust.isGuest && (args.accept?.length || args.task_updates || args.task_state || args.blocked_on || args.sender && args.sender !== 'coordinator')) throw new Error('Guest sessions cannot mutate tasks or spoof members');
     let effectiveSender = args.sender || 'coordinator';
     const mergedTaskUpdates = args.task_updates ? { ...args.task_updates } : {};
     if (Array.isArray(args.accept) && args.accept.length) {
@@ -654,15 +759,16 @@ export function createMcpHandler({ env = process.env } = {}) {
     await maybeTriggerTranslator(id, env).catch(() => {});
     return message;
   }
-
   function doRead(id, state, args, { bounded = true } = {}) {
-    const caller = resolveCallerTrust(state, args).lockedMember || env.BSWARM_AGENT || 'coordinator';
+    const trust = resolveCallerTrust(state, args);
+    const channel = guestChannel(state, args, trust);
+    const caller = trust.lockedMember || env.BSWARM_AGENT || 'coordinator';
     const sinceSeq = Math.max(0, Number.isSafeInteger(args.since_seq) ? args.since_seq : 0);
     const all = args.all ?? (caller === 'coordinator');
     if (!bounded && args.limit === undefined && args.max_chars === undefined) {
-      return { messages: board.readMessages(id, { sinceSeq, all, memberName: caller, env }) };
+      return { messages: board.readMessages(id, { sinceSeq, all, memberName: caller, env }).filter(m => !channel || m.channel === channel) };
     }
-    const full = board.readMessages(id, { sinceSeq, all, memberName: caller, env });
+    const full = board.readMessages(id, { sinceSeq, all, memberName: caller, env }).filter(m => !channel || m.channel === channel);
     const limit = Math.max(1, Math.min(100, Number.isSafeInteger(args.limit) ? args.limit : 20));
     const maxChars = Math.max(256, Math.min(40000, Number.isSafeInteger(args.max_chars) ? args.max_chars : 10000));
     const messages = [];
@@ -671,7 +777,7 @@ export function createMcpHandler({ env = process.env } = {}) {
       if (messages.length >= limit) break;
       const size = String(msg.text || '').length + 110;
       if (messages.length === 0 && size > maxChars) {
-        messages.push({ ...msg, text: String(msg.text || '').slice(0, Math.max(64, maxChars - 140)) + '…', truncated: true });
+        messages.push({ ...msg, text: String(msg.text || '').slice(0, Math.max(64, maxChars - 140)) + '\u2026', truncated: true });
         chars = maxChars;
         break;
       }
@@ -683,7 +789,6 @@ export function createMcpHandler({ env = process.env } = {}) {
     const lastSeq = messages.length ? messages[messages.length - 1].seq : sinceSeq;
     return { messages, ...(hasMore ? { has_more: true, next_since_seq: lastSeq } : {}) };
   }
-
   async function doWait(id, state, args) {
     const caller = resolveCallerTrust(state, args).lockedMember || env.BSWARM_AGENT || 'coordinator';
     return waitForBoardEvent({
@@ -694,7 +799,6 @@ export function createMcpHandler({ env = process.env } = {}) {
       timeoutMs: Math.max(1000, Math.min(90000, args.timeout_ms ?? 30000)),
     });
   }
-
   async function doManage(id, state, args) {
     guardManage(state, args);
     if (args.action === 'export') return exportArchive(id, env);
@@ -801,7 +905,6 @@ export function createMcpHandler({ env = process.env } = {}) {
     }
     return board.updateMember(id, { name: args.name, patch, eventReason: 'switch', eventActor: 'coordinator', env });
   }
-
   async function doBatch(id, state, args) {
     const trust = resolveCallerTrust(state, args);
     if (trust.isWorker && trust.crossSwarm) throw new Error('Recursion guard: workers cannot access batch jobs in another swarm');
@@ -854,13 +957,15 @@ export function createMcpHandler({ env = process.env } = {}) {
     if (args.action === 'reduce') return batchStore.reduceJob(id, args.job_id, { outFile: args.out_file || null, env });
     throw new Error(`Unknown batch action: ${args.action}`);
   }
-
   async function call(name, args) {
     // Public v0.5 tools (compact bounded responses).
     if (name === 'bswarm') {
       if (args.action === 'init') return doInit(args, { compact: true });
-      const id = resolve(args);
+      const id = args.action === 'reopen' ? resolveForReopen(args) : resolve(args);
       const state = board.getSwarmState(id, { env });
+      if (args.action === 'huddle_open') return doHuddleOpen(id, state, args);
+      if (args.action === 'huddle_conclude') return doHuddleConclude(id, state, args);
+      if (args.action === 'reopen') { guardManage(state, args); return doReopen(id, args); }
       if (args.action === 'add') return doAdd(id, state, args, { compact: true });
       if (args.action === 'status') return doStatus(id, state, args, { compact: true });
       return doManage(id, state, args);
@@ -891,7 +996,6 @@ export function createMcpHandler({ env = process.env } = {}) {
       const state = board.getSwarmState(id, { env });
       return doManage(id, state, args);
     }
-
     // Legacy v0.4 compatibility aliases (not listed in tools/list).
     if (name === 'bswarm_init') return doInit(args, { compact: false });
     if (name === 'bswarm_join') return doJoin(args);
@@ -905,7 +1009,6 @@ export function createMcpHandler({ env = process.env } = {}) {
     if (name === 'bswarm_manage') return doManage(id, state, args);
     throw new Error(`Unknown tool: ${name}`);
   }
-
   return async function handle(request) {
     const hasId = request && Object.hasOwn(request, 'id');
     const id = hasId ? request.id : null;
@@ -916,9 +1019,9 @@ export function createMcpHandler({ env = process.env } = {}) {
       const params = request.params || {};
       let result;
       switch (request.method) {
-        case 'initialize': result = { protocolVersion: params.protocolVersion || '2025-03-26', serverInfo: { name: 'better-agy-swarm', version: '0.5.0' }, capabilities: { tools: {} } }; break;
+        case 'initialize': result = { protocolVersion: params.protocolVersion || '2025-03-26', serverInfo: { name: 'better-agy-swarm', version: '0.6.0' }, capabilities: { tools: {} } }; break;
         case 'ping': result = {}; break;
-        case 'tools/list': result = { tools }; break;
+        case 'tools/list': result = { tools: publicTools }; break;
         case 'tools/call': {
           const definition = tools.find(item => item.name === params.name) || legacyTools.get(params.name);
           if (!definition) return error(-32602, 'Unknown tool');
@@ -936,7 +1039,6 @@ export function createMcpHandler({ env = process.env } = {}) {
     } catch (err) { return error(-32603, err.message); }
   };
 }
-
 if (isMainModule(import.meta.url)) {
   const handler = createMcpHandler();
   const input = createInterface({ input: createReadStream(null, { fd: 0, autoClose: false }), crlfDelay: Infinity });

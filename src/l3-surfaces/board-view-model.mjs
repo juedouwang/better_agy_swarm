@@ -7,7 +7,7 @@ import { listJobs } from '../l1-board/batch-store.mjs';
 import { getWorkspaceDiff, getWorkspaceChangeCount } from '../l1-board/worktree.mjs';
 import { getSwarmDir } from '../l0-foundation/paths.mjs';
 import { readJsonl } from '../l0-foundation/fs-atomic.mjs';
-import { extractMentions, inferPostTaskState, resolveEffectiveTaskState } from '../l0-foundation/board-routing.mjs';
+import { extractMentions, inferPostTaskState, pickCallsign, resolveEffectiveTaskState } from '../l0-foundation/board-routing.mjs';
 import { summarizeError } from '../l0-foundation/error-summary.mjs';
 import { providerSummary, resolveAdapter } from '../l2-providers/registry.mjs';
 import { divisionSummary, readTranslatorConfig } from '../l2-providers/divisions.mjs';
@@ -42,10 +42,20 @@ export function activeSwarmId(swarmId, env = process.env, { strictConversation =
   const conv = env.ANTIGRAVITY_CONVERSATION_ID || '';
   if (conv) {
     try {
-      return board.resolveSwarmId({ conversationId: conv, env: { ...env, BSWARM_SWARM_ID: '' } });
+      const boundId = board.resolveSwarmId({ conversationId: conv, env: { ...env, BSWARM_SWARM_ID: '' } });
+      try {
+        const boundState = board.getSwarmState(boundId, { env });
+        if (boundState.closed && boundState.repoRoot) {
+          const liveRepoSwarm = board.findPersistentSwarmByRepo(boundState.repoRoot, { env });
+          if (liveRepoSwarm && liveRepoSwarm.swarmId !== boundId) return liveRepoSwarm.swarmId;
+        }
+      } catch {}
+      return boundId;
     } catch (error) {
       if (!error.message.startsWith('No active swarm')) throw error;
-      const attached = board.listSwarms({ env }).find(swarm => !swarm.closed && swarm.attachedSessions?.[conv]);
+      const attached = board.listSwarms({ env })
+        .filter(swarm => !swarm.closed && swarm.attachedSessions?.[conv])
+        .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''))[0];
       if (attached) return attached.swarmId;
       if (strictConversation) return null;
     }
@@ -420,6 +430,7 @@ export function enrichMembers(swarm, { head = 0, postStats = new Map(), messages
   const sessions = swarmSessions(swarm || {});
   const divisions = suppliedDivisions || divisionSummary({ repoRoot: swarm?.repoRoot, env, providers });
   const workspaceCounts = new Map();
+  const usedCallsigns = new Set(Object.values(swarm?.members || {}).map(item => item?.callsign).filter(Boolean));
   const list = [];
   const { lastPost, lastMentionTo } = buildMessageActivityMaps(messages);
   const now = Date.now();
@@ -516,12 +527,18 @@ export function enrichMembers(swarm, { head = 0, postStats = new Map(), messages
       const ch = swarm.channels[session.id];
       return m.activeChannel === session.id || (ch.memberNames || ch.members || []).includes(name);
     });
-    const sessionGroup = name === 'coordinator' ? 'main' : huddle ? huddle.id
-      : swarm.persistent && !board.isMemberBusy(m) && (['done', 'cancelled', 'failed'].includes(m.taskState) || m.activeChannel === null) ? 'idle' : 'main';
+    const isBusyNow = status === 'working' || ['queued', 'active'].includes(taskState);
+    const isIdleStandby = !isBusyNow && (['done', 'cancelled'].includes(taskState) || m.activeChannel === null);
+    const sessionGroup = name === 'coordinator' ? 'main' : huddle ? huddle.id : (isIdleStandby ? 'idle' : 'main');
     const session = sessions.find(item => item.id === sessionGroup);
+    let callsign = name === 'coordinator' ? 'Queen' : m.callsign;
+    if (!callsign) {
+      callsign = pickCallsign([...usedCallsigns]);
+      usedCallsigns.add(callsign);
+    }
     list.push({
       name,
-      callsign: m.callsign || (name === 'coordinator' ? 'Queen' : name),
+      callsign,
       sessionGroup, sessionLabel: session?.label || '\u7a7a\u95f2\u5f85\u547d', sessionRgb: session?.rgb || 'var(--sw-session-idle-rgb)',
       boundaryNote: m.boundaryNote || null,
       conversation_id: m.conversationId || '',

@@ -678,6 +678,12 @@ function handoverState(state, conversationId, index, env) {
   state.members.coordinator.conversationId = conversationId;
   state.attachedSessions ||= {};
   delete state.attachedSessions[conversationId];
+  if (oldConversationId && oldConversationId !== conversationId) {
+    Object.defineProperty(state.attachedSessions, oldConversationId, {
+      value: { label: null, attachedAt: new Date().toISOString(), previousQueen: true },
+      enumerable: true, configurable: true, writable: true,
+    });
+  }
   for (const member of Object.values(state.members)) {
     if (member.role !== 'coordinator' && member.engine === 'antigravity'
         && (member.sessionOwner || member.conversationId) === oldConversationId && !isMemberBusy(member)) {

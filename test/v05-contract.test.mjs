@@ -357,9 +357,9 @@ test('v0.5 audit regressions: cross-swarm batch isolation, closed guard, steps, 
   assert.equal(divRes.isError, undefined);
   assert.ok(Array.isArray(divRes.structuredContent.divisions));
 
-  // 2. Create two swarms A and B; add worker w-a in swarm A
-  const sA = (await callTool(handle, 'bswarm', { action: 'init', title: 'Swarm A', repo_root: repo, conversation_id: 'conv-a' })).structuredContent.swarm_id;
-  const sB = (await callTool(handle, 'bswarm', { action: 'init', title: 'Swarm B', repo_root: repo, conversation_id: 'conv-b' })).structuredContent.swarm_id;
+  // 2. Create two isolated swarms A and B; add worker w-a in swarm A
+  const sA = (await callTool(handle, 'bswarm', { action: 'init', title: 'Swarm A', repo_root: repo, conversation_id: 'conv-a', fresh: true })).structuredContent.swarm_id;
+  const sB = (await callTool(handle, 'bswarm', { action: 'init', title: 'Swarm B', repo_root: repo, conversation_id: 'conv-b', fresh: true })).structuredContent.swarm_id;
   await callTool(handle, 'bswarm', { action: 'add', swarm_id: sA, name: 'w-a', brief: 'Work A', workspace: 'inherit', capability: 'readonly' });
   await callTool(handle, 'bswarm_board', { action: 'join', swarm_id: sA, name: 'w-a', conversation_id: 'conv-w-a' });
   await board.updateMember(sA, { name: 'w-a', patch: { lastStepCount: 14 }, env });

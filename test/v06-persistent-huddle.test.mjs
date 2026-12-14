@@ -823,3 +823,98 @@ test('hive-view.js v0.6 renders minimalist callsign hexes, spatial session clust
   assert.match(ovHtml, /Decision 2/);
   assert.doesNotMatch(ovHtml, /Oldest decision 1/, 'overview must cap to latest 3 decisions');
 });
+
+test('init defaults to persistent for repo_root, handover keeps previous session attached, and legacy swarms get English callsigns + idle standby', async t => {
+  const f = makeFixture(t);
+
+  // 1. Legacy closed non-persistent swarm in repo without persisted callsigns
+  const legacy = await f.callOk('bswarm', {
+    action: 'init',
+    persistent: false,
+    title: 'Legacy Pre-v0.6 Run',
+    repo_root: f.repo,
+    conversation_id: 'conv-legacy',
+  });
+  assert.equal(legacy.persistent, false);
+  await f.callOk('bswarm', {
+    action: 'add',
+    swarm_id: legacy.swarm_id,
+    name: 'astra-track-a-protocol',
+    department: 'inspector',
+    engine: 'antigravity',
+    capability: 'readonly',
+    workspace: 'inherit',
+    brief: 'Legacy audit A',
+    conversation_id: 'conv-legacy',
+  });
+  await f.callOk('bswarm', {
+    action: 'add',
+    swarm_id: legacy.swarm_id,
+    name: 'astra-track-b-codereview',
+    department: 'inspector',
+    engine: 'antigravity',
+    capability: 'readonly',
+    workspace: 'inherit',
+    brief: 'Legacy audit B',
+    conversation_id: 'conv-legacy',
+  });
+  // Strip callsigns on disk to simulate pre-v0.6 persisted state
+  await board.updateMember(legacy.swarm_id, { name: 'astra-track-a-protocol', patch: { callsign: null, status: 'waiting', taskState: 'done' }, env: f.env });
+  await board.updateMember(legacy.swarm_id, { name: 'astra-track-b-codereview', patch: { callsign: null, status: 'waiting', taskState: 'done' }, env: f.env });
+
+  const legacySnap = f.api.getSwarm({ conversationId: 'conv-legacy', omitRaw: '1' });
+  assert.equal(legacySnap.activeSwarmId, legacy.swarm_id);
+  const legA = legacySnap.members.find(m => m.name === 'astra-track-a-protocol');
+  const legB = legacySnap.members.find(m => m.name === 'astra-track-b-codereview');
+  assert.equal(legA.callsign, CALLSIGN_POOL[0]);
+  assert.equal(legB.callsign, CALLSIGN_POOL[1]);
+  assert.equal(legA.sessionGroup, 'idle');
+  assert.equal(legB.sessionGroup, 'idle');
+
+  // Close the legacy swarm
+  await f.callOk('bswarm', { action: 'close', swarm_id: legacy.swarm_id, conversation_id: 'conv-legacy' });
+
+  // 2. Session A calls init with repo_root and WITHOUT explicit persistent flag -> defaults to persistent=true!
+  const initA = await f.callOk('bswarm', {
+    action: 'init',
+    title: 'Shared Repo Swarm',
+    repo_root: f.repo,
+    conversation_id: 'conv-shared-a',
+  });
+  assert.equal(initA.created, true);
+  assert.equal(initA.persistent, true);
+  assert.equal(board.findPersistentSwarmByRepo(f.repo, { env: f.env })?.swarmId, initA.swarm_id);
+
+  await f.callOk('bswarm', {
+    action: 'add',
+    swarm_id: initA.swarm_id,
+    name: 'worker-one',
+    department: 'idea',
+    engine: 'antigravity',
+    capability: 'readonly',
+    workspace: 'inherit',
+    brief: 'Analyze baseline',
+    conversation_id: 'conv-shared-a',
+  });
+  await f.callOk('bswarm', { action: 'task', swarm_id: initA.swarm_id, name: 'worker-one', task_state: 'done', conversation_id: 'conv-shared-a' });
+
+  // 3. Closed legacy conversation automatically redirects Sidecar view to live persistent repo swarm
+  const redirectedSnap = f.api.getSwarm({ conversationId: 'conv-legacy', omitRaw: '1' });
+  assert.equal(redirectedSnap.activeSwarmId, initA.swarm_id);
+
+  // 4. Session B calls init with same repo_root (no persistent flag) -> hot handover to same swarm!
+  const initB = await f.callOk('bswarm', {
+    action: 'init',
+    repo_root: f.repo,
+    conversation_id: 'conv-shared-b',
+  });
+  assert.equal(initB.mode, 'handover');
+  assert.equal(initB.swarm_id, initA.swarm_id);
+
+  // BOTH Session A and Session B see the SAME shared persistent swarm in Sidecar!
+  const snapA = f.api.getSwarm({ conversationId: 'conv-shared-a', omitRaw: '1' });
+  const snapB = f.api.getSwarm({ conversationId: 'conv-shared-b', omitRaw: '1' });
+  assert.equal(snapA.activeSwarmId, initA.swarm_id);
+  assert.equal(snapB.activeSwarmId, initA.swarm_id);
+  assert.equal(snapB.members.find(m => m.name === 'worker-one').sessionGroup, 'idle');
+});

@@ -374,9 +374,10 @@ export function createMcpHandler({ env = process.env } = {}) {
     if (!existing && !args.swarm_id && !conversationId) {
       throw new Error('conversation_id is required when creating a new swarm without swarm_id (pass your current conversation ID so the Sidecar board and wakeups stay bound to this conversation).');
     }
+    const wantPersistent = args.persistent !== undefined ? Boolean(args.persistent) : Boolean(args.repo_root && !args.fresh && !args.swarm_id);
     let swarm = existing
       ? (args.title !== undefined ? await board.setTitle(id, { title: args.title, env }) : existing)
-      : await board.createSwarm({ swarmId: id, title: args.title, repoRoot: args.repo_root, conversationId, persistent: Boolean(args.persistent), env });
+      : await board.createSwarm({ swarmId: id, title: args.title, repoRoot: args.repo_root, conversationId, persistent: wantPersistent, env });
     if (existing && conversationId && !existing.conversationId && !existing.closed) {
       await board.joinMember(swarm.swarmId, { name: 'coordinator', conversationId, env });
       swarm = board.getSwarmState(swarm.swarmId, { env });
@@ -390,6 +391,7 @@ export function createMcpHandler({ env = process.env } = {}) {
         swarm_id: latestSwarm.swarmId,
         title: latestSwarm.title || '',
         created: !existing,
+        persistent: Boolean(latestSwarm.persistent),
         open_board: '[Better Swarm](sidecar://better-agy-swarm/board/)',
         divisions: compactDivisions(divisions),
         ready_engines: providers.filter(p => p.enabled !== false && (p.native || p.available)).map(p => p.id),

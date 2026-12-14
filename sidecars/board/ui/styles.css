@@ -1824,20 +1824,32 @@ button.primary:disabled, .bs-primary-btn:disabled {
 }
 
 .hv-bee.is-standby {
-  --hv-hex-fill: color-mix(in srgb, var(--sw-card) 94%, transparent);
-  --hv-hex-stroke: rgba(var(--sw-session-idle-rgb), 0.26);
-  filter: drop-shadow(0 4px 10px rgba(0, 0, 0, .20));
+  --hv-hex-fill: color-mix(in srgb, var(--sw-card) 42%, transparent);
+  --hv-hex-stroke: rgba(var(--sw-session-idle-rgb), 0.36);
+  opacity: 0.44;
+  filter: saturate(0.45);
 }
 :root[data-theme="light"] .hv-bee.is-standby {
-  --hv-hex-fill: color-mix(in srgb, var(--sw-card) 92%, transparent);
-  --hv-hex-stroke: rgba(var(--sw-session-idle-rgb), 0.32);
-  filter: drop-shadow(0 3px 8px rgba(20, 35, 65, .08));
+  --hv-hex-fill: color-mix(in srgb, var(--sw-card) 54%, transparent);
+  --hv-hex-stroke: rgba(var(--sw-session-idle-rgb), 0.42);
+  opacity: 0.48;
+  filter: saturate(0.45);
+}
+.hv-bee.is-standby .hv-hex-poly {
+  stroke-dasharray: 4 3;
+  stroke-width: 1.25;
 }
 .hv-bee.is-standby .hv-bee-name { color: var(--sw-fg-muted); font-weight: 500; }
-.hv-bee.is-standby .hv-bee-av { opacity: 0.68; filter: saturate(0.55); }
-.hv-bee.is-standby .hv-st-dot { background: rgba(var(--sw-session-idle-rgb), 0.5); box-shadow: none; }
-.hv-bee.is-standby:hover .hv-bee-av { opacity: 1; filter: saturate(1); }
-.hv-bee.is-standby:hover .hv-bee-name { color: var(--sw-fg); }
+.hv-bee.is-standby .hv-bee-av { opacity: 0.72; filter: saturate(0.55); }
+.hv-bee.is-standby .hv-st-dot { background: rgba(var(--sw-session-idle-rgb), 0.45); box-shadow: none; }
+.hv-bee.is-standby:hover, .hv-bee.is-standby.is-selected {
+  opacity: 0.96;
+  filter: saturate(1) drop-shadow(0 6px 14px rgba(0, 0, 0, .28));
+  --hv-hex-fill: color-mix(in srgb, var(--sw-card) 92%, transparent);
+  --hv-hex-stroke: rgba(var(--sw-session-idle-rgb), 0.75);
+}
+.hv-bee.is-standby:hover .hv-bee-av, .hv-bee.is-standby.is-selected .hv-bee-av { opacity: 1; filter: saturate(1); }
+.hv-bee.is-standby:hover .hv-bee-name, .hv-bee.is-standby.is-selected .hv-bee-name { color: var(--sw-fg); }
 
 .hv-bee.is-in-session:hover, .hv-bee.is-in-session.is-selected {
   --hv-hex-stroke: rgb(var(--hv-s-rgb));

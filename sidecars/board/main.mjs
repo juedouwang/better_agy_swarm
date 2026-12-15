@@ -52,8 +52,12 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
   const initializedAt = Date.now();
   const swarmStates = new Map();
 
-  function cursorKey(swarm, channel = null) {
-    return `${swarm.swarmId}::${channel ? channel.name : swarm.conversationId}`;
+  function laneIds(swarm) {
+    const lanes = Object.values(swarm.sessionLanes || {});
+    return lanes.length ? lanes.filter(lane => lane.active).map(lane => lane.sessionId) : [swarm.conversationId].filter(Boolean);
+  }
+  function cursorKey(swarm, channel = null, laneSessionId = swarm.conversationId) {
+    return `${swarm.swarmId}::${channel ? channel.name : laneSessionId}`;
   }
   function initializeSwarm(swarm, legacy = false) {
     if (swarmStates.has(swarm.swarmId)) return;
@@ -62,10 +66,10 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
     const initialized = stored?.initialized === true;
     const saved = initialized && stored.cursors && typeof stored.cursors === 'object' ? stored.cursors : {};
     const seed = !initialized && (legacy || Date.parse(swarm.createdAt) < initializedAt);
-    const targets = [null, ...Object.values(swarm.channels || {}).filter(ch => ch.kind === 'huddle' && ch.ownerConversationId && ch.ownerConversationId !== swarm.conversationId)];
+    const targets = [...laneIds(swarm).map(sessionId => ({ sessionId })), ...Object.values(swarm.channels || {}).filter(ch => ch.kind === 'huddle' && ch.ownerConversationId && ch.ownerConversationId !== swarm.conversationId)];
     for (const channel of targets) {
-      const key = cursorKey(swarm, channel);
-      const oldKey = channel ? `${swarm.swarmId}::${channel.name}` : swarm.swarmId;
+      const key = cursorKey(swarm, channel?.sessionId ? null : channel, channel?.sessionId || swarm.conversationId);
+      const oldKey = channel?.name ? `${swarm.swarmId}::${channel.name}` : (channel?.sessionId === swarm.conversationId ? swarm.swarmId : key);
       cursors[key] = saved[key] || cursors[key] || cursors[oldKey] || { lastWokenSeq: seed ? swarm.lastSeq : 0, lastErrorKey: '' };
       saved[key] = cursors[key];
     }
@@ -90,15 +94,15 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
   let poll;
   let rootWatcher;
 
-  function candidate(swarm, channel = null) {
+  function candidate(swarm, channel = null, laneSessionId = swarm.conversationId) {
     initializeSwarm(swarm);
-    const key = cursorKey(swarm, channel);
+    const key = cursorKey(swarm, channel, laneSessionId);
     const cursor = Object.hasOwn(cursors, key)
       ? cursors[key]
       : { lastWokenSeq: 0, lastErrorKey: '' };
     const guestHuddles = Object.values(swarm.channels || {}).filter(ch => ch.kind === 'huddle' && !ch.archived && ch.ownerConversationId && ch.ownerConversationId !== swarm.conversationId);
     const belongs = member => guestHuddles.some(ch => member.activeChannel === ch.name || (ch.memberNames || ch.members || []).includes(member.name));
-    const workers = Object.values(swarm.members).filter(member => !belongs(member)).filter(member => member.name !== 'coordinator' && member.status !== 'killed' && (member.role || 'worker') === 'worker');
+    const workers = Object.values(swarm.members).filter(member => channel || (member.sessionOwner || swarm.conversationId) === laneSessionId).filter(member => !belongs(member)).filter(member => member.name !== 'coordinator' && member.status !== 'killed' && (member.role || 'worker') === 'worker');
     const external = workers.filter(member => !isNativeAntigravityMember(member) && member.taskState !== 'cancelled');
     const errors = workers.filter(member => member.status === 'error' && member.taskState !== 'cancelled')
       .map(member => [member.name, member.errorSummary || (typeof member.error === 'string' ? member.error : JSON.stringify(member.error || 'Unknown worker error'))])
@@ -111,7 +115,7 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
       ['review', 'done', 'failed', 'cancelled'].includes(member.taskState) || member.status === 'error');
     const cancelled = new Set(workers.filter(member => member.taskState === 'cancelled').map(member => member.name));
     const messages = board.readMessages(swarm.swarmId, { sinceSeq: cursor.lastWokenSeq, all: true, env: dataEnv })
-      .filter(message => channel ? message.channel === channel.name : !guestHuddles.some(ch => message.channel === ch.name))
+      .filter(message => channel ? message.channel === channel.name : (message.sessionId || swarm.conversationId) === laneSessionId && !guestHuddles.some(ch => message.channel === ch.name))
       .filter(message => message.sender !== 'coordinator' && (channel || !cancelled.has(message.sender)))
       .filter(message => !isCheckpoint(message.text))
       .filter(message => channel || message.recipients?.includes('coordinator')
@@ -121,16 +125,17 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
     return { cursor, messages, newErrors: channel ? [] : newErrors, errorKey: channel ? '' : errorKey, paused,
       needed: messages.length > 0 || (channel ? paused && !cursor.paused : newErrors.length > 0) };
   }
-  async function deliver(id, channelName = null) {
+  async function deliver(id, channelName = null, laneSessionId = null) {
     if (stopped) return;
     const swarm = board.getSwarmState(id, { env: dataEnv });
     if (swarm.closed || !swarm.conversationId) return;
     const channel = channelName ? swarm.channels?.[channelName] : null;
     if (channelName && (!channel || channel.archived)) return;
-    const target = channel ? channel.ownerConversationId : swarm.conversationId;
+    const target = channel ? channel.ownerConversationId : (laneSessionId || swarm.conversationId);
+    if (!channel && !laneIds(swarm).includes(target)) return;
     if (!target) return;
-    const key = cursorKey(swarm, channel);
-    const event = candidate(swarm, channel);
+    const key = cursorKey(swarm, channel, target);
+    const event = candidate(swarm, channel, target);
     if (!event.needed) return;
     const updates = event.messages.map(message => `#${message.seq} ${message.sender}: ${String(message.text || '').slice(0, 400)}`);
     const errors = event.newErrors.map(([name, error]) => `${name} error: ${String(error).slice(0, 400)}`);
@@ -155,6 +160,7 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
     const active = new Set();
     for (const swarm of board.listSwarms({ env: dataEnv })) {
       if (swarm.closed || !swarm.conversationId) continue;
+      initializeSwarm(swarm);
       const id = swarm.swarmId;
       active.add(id);
       if (started && !watchers.has(id)) {
@@ -181,17 +187,22 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
           }, debounceMs));
         }
       }
-      const event = candidate(swarm);
-      if (event.errorKey !== event.cursor.lastErrorKey && !event.newErrors.length && !running.has(id)) {
-        cursors[cursorKey(swarm)] = { ...event.cursor, lastErrorKey: event.errorKey };
-        persist(swarm);
-      }
-      if (event.needed && !timers.has(id) && !running.has(id)) {
-        timers.set(id, setTimeout(() => {
-          timers.delete(id);
-          const delivery = deliver(id).catch(report).finally(() => running.delete(id));
-          running.set(id, delivery);
-        }, debounceMs));
+      for (const laneSessionId of laneIds(swarm)) {
+        const key = cursorKey(swarm, null, laneSessionId);
+        if (!Object.hasOwn(cursors, key)) { cursors[key] = { lastWokenSeq: 0, lastErrorKey: '' }; persist(swarm); }
+        active.add(key);
+        const event = candidate(swarm, null, laneSessionId);
+        if (event.errorKey !== event.cursor.lastErrorKey && !event.newErrors.length && !running.has(key)) {
+          cursors[key] = { ...event.cursor, lastErrorKey: event.errorKey };
+          persist(swarm);
+        }
+        if (event.needed && !timers.has(key) && !running.has(key)) {
+          timers.set(key, setTimeout(() => {
+            timers.delete(key);
+            const delivery = deliver(id, null, laneSessionId).catch(report).finally(() => running.delete(key));
+            running.set(key, delivery);
+          }, debounceMs));
+        }
       }
     }
     for (const [id, watcher] of watchers) if (!active.has(id)) { watcher.close(); watchers.delete(id); }

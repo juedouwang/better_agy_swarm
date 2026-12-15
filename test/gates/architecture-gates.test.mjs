@@ -224,6 +224,7 @@ test('Gate 4 — MCP server uses host plugin path variables and bounded eager fl
     const serialized = JSON.stringify({ name: t.name, description: t.description, parameters: t.inputSchema });
     const bytes = Buffer.byteLength(serialized, 'utf8');
     assert.ok(bytes <= 1280, `Eager tool ${t.name} schema ${bytes}B exceeds 1280B eviction cap`);
+    assert.equal(bytes, { bswarm: 1263, bswarm_board: 821, bswarm_batch: 1126 }[t.name], `Schema snapshot changed for ${t.name}`);
     totalEagerBytes += bytes;
     for (const [key, prop] of Object.entries(t.inputSchema.properties || {})) {
       if (prop.type === 'array') {
@@ -231,7 +232,7 @@ test('Gate 4 — MCP server uses host plugin path variables and bounded eager fl
       }
     }
   }
-  assert.ok(totalEagerBytes <= 3300, `Total eager schema ${totalEagerBytes}B exceeds 3300B budget`);
+  assert.ok(totalEagerBytes <= 3210, `Total eager schema ${totalEagerBytes}B exceeds 3210B budget`);
 });
 
 test('Gate 4 — coordinator skill and routing frontmatter', () => {

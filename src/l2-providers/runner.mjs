@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, rmSync, renameSync, statSync, watch, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
@@ -114,11 +114,29 @@ async function withWorkerLock(lock, fn) {
   }
 }
 
-export async function withConcurrencySlot(env, signal, fn) {
+export async function withConcurrencySlot(env, signal, fn, { sessionId = null } = {}) {
   const rawLimit = Number(env?.BSWARM_MAX_CONCURRENT_WORKERS ?? 6);
   const maxSlots = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 256) : 6;
   const root = getConcurrencyRoot(env);
   mkdirSync(root, { recursive: true });
+  let sessionSlotDir = null;
+  let sessionSlotToken = null;
+  const sessionQuotaRaw = env?.BSWARM_MAX_CONCURRENT_PER_SESSION;
+  const sessionQuota = Number(sessionQuotaRaw);
+  if (sessionId && sessionQuotaRaw !== undefined && Number.isInteger(sessionQuota) && sessionQuota > 0) {
+    const sessionSlots = Math.min(sessionQuota, maxSlots);
+    const sessionKey = createHash('sha256').update(String(sessionId)).digest('hex').slice(0, 12);
+    let backoff = 30;
+    while (!sessionSlotDir) {
+      if (signal?.aborted) { const error = new Error('Worker stopped'); error.name = 'AbortError'; throw error; }
+      for (let i = 0; i < sessionSlots; i++) {
+        const candidate = path.join(root, `session-${sessionKey}-slot-${i}.lock`);
+        const token = tryAcquireDir(candidate);
+        if (token) { sessionSlotDir = candidate; sessionSlotToken = token; break; }
+      }
+      if (!sessionSlotDir) { await delay(backoff); backoff = Math.min(250, Math.round(backoff * 1.5)); }
+    }
+  }
   let slotDir = null;
   let slotToken = null;
   let backoffMs = 30;
@@ -166,6 +184,7 @@ export async function withConcurrencySlot(env, signal, fn) {
     return await fn();
   } finally {
     releaseDirIfOwned(slotDir, slotToken);
+    releaseDirIfOwned(sessionSlotDir, sessionSlotToken);
   }
 }
 
@@ -399,7 +418,7 @@ function isAutoWakeEligible(member) {
   return external(member) && member.taskState !== 'cancelled';
 }
 
-export function buildTurnPrompt({ swarmId, member, unreadMessages = [], directMessage, isFirstTurn, hasWorkerMcp = false }) {
+export function buildTurnPrompt({ swarmId, member, unreadMessages = [], directMessage, isFirstTurn, hasWorkerMcp = false, leadGrant = null }) {
   const capability = member.capability || 'workspace';
   const activeChannel = typeof member?.activeChannel === 'string' && member.activeChannel.trim()
     ? member.activeChannel.trim()
@@ -429,6 +448,14 @@ export function buildTurnPrompt({ swarmId, member, unreadMessages = [], directMe
       }
     }
     lines.push('');
+  }
+  if (leadGrant && directMessage == null) {
+    lines.push(
+      '## Scoped Lead Boundary',
+      `You hold Scoped Lead authority ONLY inside #${leadGrant.channel} (grantVersion=${leadGrant.grantVersion}, maxSubworkers=${leadGrant.maxSubworkers}, Depth=1 — cannot grant Lead to others, cannot spawn native Antigravity sub-workers).`,
+      'CRITICAL: After dispatching sub-workers, END YOUR TURN IMMEDIATELY to release your concurrency pool slot — do NOT wait or poll inside this turn; you will be woken automatically when sub-workers report back.',
+      '',
+    );
   }
   lines.push(
     `You are ${member.name} in swarm ${swarmId}. Workspace: ${member.workspace} (capability: ${capability}).`,
@@ -460,6 +487,26 @@ export function buildTurnPrompt({ swarmId, member, unreadMessages = [], directMe
     body = `... (truncated for Windows CLI limit)\n${body.slice(-budget)}`;
   }
   return `${header}${body}`;
+}
+
+export function clearMemberRunnerSessionState(swarmId, memberName, { env = process.env } = {}) {
+  const loc = locations(swarmId, memberName, env);
+  for (const file of [loc.summary, loc.direct]) { try { unlinkSync(file); } catch (error) { if (error?.code !== 'ENOENT') throw error; } }
+  try { for (const file of readdirSync(loc.queue)) { try { unlinkSync(path.join(loc.queue, file)); } catch (error) { if (error?.code !== 'ENOENT') throw error; } } } catch (error) { if (error?.code !== 'ENOENT') throw error; }
+  return { cleared: true };
+}
+
+export function dispatchDagEvents(swarmId, dagEvents = [], { env = process.env } = {}) {
+  const triggered = [];
+  for (const event of dagEvents || []) {
+    if (event?.type !== 'auto_dispatched' || !event.assignee) continue;
+    const member = board.getSwarmState(swarmId, { env }).members?.[event.assignee];
+    if (external(member)) {
+      const result = triggerWorkerWakeup({ swarmId, memberName: event.assignee, env });
+      if (result.queued || result.spawned) triggered.push(event.assignee);
+    }
+  }
+  return { triggered };
 }
 
 export function triggerWorkerWakeup({ swarmId, memberName, env = process.env, detached = true, directMessage = null }) {
@@ -779,6 +826,7 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
       while (!controller.signal.aborted) {
         const swarm = board.getSwarmState(swarmId, { env });
         const member = swarm.members[memberName];
+        const activeGrant = swarm.leadGrants?.[memberName]?.active ? swarm.leadGrants[memberName] : null;
         if (swarm.closed || !external(member)) break;
         const requests = queued(loc.queue);
         const direct = requests.find(request => request.directMessage !== null && request.directMessage !== undefined);
@@ -859,12 +907,12 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
                   bswarm: {
                     command: nodeBin,
                     args: workerMcpArgs,
-                    env: { BSWARM_TURN_ID: turnId },
+                    env: { BSWARM_TURN_ID: turnId, ...(activeGrant ? { BSWARM_LEAD_GRANT_VERSION: String(activeGrant.grantVersion) } : {}) },
                   },
                 },
               });
             } else if (!isListener && adapterKind === 'codex') {
-              workerMcp = { command: nodeBin, args: [...workerMcpArgs, '--turn-id', turnId] };
+              workerMcp = { command: nodeBin, args: [...workerMcpArgs, '--turn-id', turnId, ...(activeGrant ? ['--grant-version', String(activeGrant.grantVersion)] : [])] };
             }
             const existingListenerChat = isListener && !direct ? readJsonl(loc.listenerChat).slice(-3) : [];
             let prompt = direct?.directMessage != null
@@ -875,6 +923,7 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
                   directMessage: direct.directMessage,
                   isFirstTurn: !(member.turnCount > 0),
                   hasWorkerMcp,
+                  leadGrant: activeGrant,
                 })
               : isListener
                 ? buildListenerPrompt({
@@ -888,6 +937,7 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
                     unreadMessages: messages,
                     isFirstTurn: !(member.turnCount > 0),
                     hasWorkerMcp,
+                    leadGrant: activeGrant,
                   });
             const listenerEffort = isListener && member.engine === 'antigravity' && !member.reasoningEffort && (member.model === 'flash_lite' || member.model === 'flash')
               ? 'low'
@@ -904,6 +954,7 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
               BSWARM_DATA_DIR: dataRoot,
               BSWARM_WORKER: '1',
               BSWARM_TURN_ID: turnId,
+              ...(activeGrant ? { BSWARM_LEAD_GRANT_VERSION: String(activeGrant.grantVersion) } : {}),
             };
             const forkSource = !state.sessionId && member.forkSource && typeof member.forkSource === 'object' ? member.forkSource : null;
             let forkFromSessionId = forkSource && supportsNativeFork(member.engine) && forkSource.engine === member.engine ? forkSource.sessionId : null;
@@ -998,7 +1049,7 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
               const resumePrompt = `Your previous turn was interrupted (${prevErr}). Check your current workspace and test status, finish any remaining work, and reply with your final @coordinator [done] summary.`;
               turnResult = await runAttempt(resumePrompt);
             }
-          });
+          }, { sessionId: member.sessionOwner || swarm.conversationId || null });
         } catch (error) {
           state.error = error.message;
           turnResult = { code: 1, exitSignal: null, timedOut: false };
@@ -1154,6 +1205,7 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
         for (const request of consumed) try { unlinkSync(request.file); } catch {}
         if (!direct && !isListener) {
           const peerWakeEnv = { ...env, BSWARM_HOST_DAEMON: '0' };
+          dispatchDagEvents(swarmId, state.lastDagEvents || [], { env: peerWakeEnv });
           wakeMentionedWorkers(swarmId, board.readMessages(swarmId, { sinceSeq: beforeSeq, all: true, env }).filter(message => message.sender === memberName && (!message.turnId || message.turnId === turnId)), peerWakeEnv);
           await maybeTriggerTranslator(swarmId, peerWakeEnv).catch(() => {});
         }
@@ -1606,4 +1658,33 @@ export async function closeSwarmAndCleanup(swarmId, { env = process.env } = {}) 
   }
   const prunedLogs = pruneClosedSwarmLogs(swarmId, { env });
   return { ...closed, cleanup: { cleanedWorktrees, preservedWorktrees, prunedLogs } };
+}
+
+export async function closeSessionLaneAndCleanup(swarmId, { sessionId = null, closeProject = false, env = process.env } = {}) {
+  const laneRes = await board.closeSessionLane(swarmId, { sessionId, closeProject, env });
+  const cleanedWorktrees = [];
+  const preservedWorktrees = [];
+  let latestSwarm = board.getSwarmState(swarmId, { env });
+  for (const item of laneRes.laneMembers || []) {
+    latestSwarm = board.getSwarmState(swarmId, { env });
+    const latestMember = latestSwarm.members?.[item.name];
+    if (!latestMember || (latestMember.leaseVersion || 1) === item.leaseVersion) {
+      await stopWorkerProcess({ swarmId, memberName: item.name, env, fallbackPid: item.pid || null }).catch(() => {});
+    }
+    if (item.managed && item.workspace && existsSync(item.workspace) && !item.quarantined) {
+      let clean = false;
+      try { clean = isWorkspaceCleanForClose(item.workspace, { repoRoot: latestSwarm.repoRoot, baseCommit: item.baseCommit }); } catch {}
+      if (clean) {
+        try { if (cleanupWorkspace({ ...item, repoRoot: latestSwarm.repoRoot, env })) cleanedWorktrees.push(item.name); else preservedWorktrees.push(item.name); }
+        catch { preservedWorktrees.push(item.name); }
+      } else preservedWorktrees.push(item.name);
+    }
+  }
+  let prunedLogs = [];
+  if (laneRes.closedProject === true) {
+    await stopAllBatchSchedulers(swarmId, { env }).catch(() => {});
+    await stopTranslatorProcess(swarmId, { env }).catch(() => {});
+    prunedLogs = pruneClosedSwarmLogs(swarmId, { env });
+  }
+  return { ...laneRes, cleanup: { cleanedWorktrees, preservedWorktrees, prunedLogs } };
 }

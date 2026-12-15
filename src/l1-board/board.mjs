@@ -8,6 +8,11 @@ import {
   TASK_STATES, WORKER_POST_TASK_STATES, TERMINAL_TURN_STATES, DEPARTMENTS, parsePostTaskSignal,
 } from '../l0-foundation/board-routing.mjs';
 import { STOP_REASONS } from '../l0-foundation/error-summary.mjs';
+import {
+  statusError, normalizeDependsOn, computeInitialDagStatus,
+  clearStaleIfUpstreamsSettled, evaluateDagAfterTransition, assertLeadAuthority, withRepoIntegrationLock,
+} from './orchestration.mjs';
+export { assertLeadAuthority, withRepoIntegrationLock };
 
 const VALID_CAPABILITIES = new Set(['readonly', 'workspace', 'full']);
 const VALID_STOP_REASONS = new Set([...STOP_REASONS, 'circuit_open', 'quota_exhausted', 'permission_denied', 'unverifiable_process']);
@@ -99,6 +104,8 @@ async function mutate(id, options, fn, { allowClosed = false } = {}) {
   return withDirLock(path.join(getSwarmDir(id, env), '.lock'), () => {
     const state = getSwarmState(id, { env });
     state.tasks ||= {};
+    state.leadGrants ||= {};
+    state.sessionLanes ||= {};
     pruneIdempotency(state);
     reconcileBoardTail(state, env);
     if (state.closed && !allowClosed) throw new Error('Swarm is closed');
@@ -171,15 +178,27 @@ function checkVersion(member, guards = {}) {
       guards.taskVersion !== undefined && guards.taskVersion !== member.taskVersion) throw conflict('Stale Task Version');
   if (guards.leaseVersion !== undefined && guards.leaseVersion !== member.leaseVersion) throw conflict('Stale Lease Version');
 }
-function createMemberTask(state, member, leaseVersion) {
+function createMemberTask(state, member, leaseVersion, { dependsOn = [], autoDispatch = true, parentLead = null, grantVersion = null, sessionId = null, channel = null, dagInit = null } = {}) {
   const now = new Date().toISOString();
   const taskId = randomUUID();
-  Object.assign(member, { currentTaskId: taskId, taskVersion: 1, leaseVersion, leaseReleased: false, dispatchStatus: 'dispatched' });
-  state.tasks[taskId] = { taskId, taskVersion: 1, sessionId: member.sessionOwner || state.conversationId || null,
-    channel: member.activeChannel || 'main', assignee: member.name, leaseVersion, brief: member.brief,
-    state: member.taskState, dispatchStatus: 'dispatched', autoDispatch: true, dependsOn: [], upstreamStale: false,
+  const resolvedSession = sessionId || member.sessionOwner || state.conversationId || null;
+  const resolvedChannel = channel || member.activeChannel || 'main';
+  const init = dagInit || { taskState: member.taskState, dispatchStatus: 'dispatched', dispatchClaimed: true, readyAt: null, readyCycle: 0, blockedOn: member.blockedOn || null };
+  Object.assign(member, {
+    currentTaskId: taskId, taskVersion: 1, leaseVersion, leaseReleased: false,
+    taskState: init.taskState, dispatchStatus: init.dispatchStatus, blockedOn: init.blockedOn ?? null,
+    ...(parentLead ? { parentLead, grantVersion: grantVersion ?? null } : {}),
+  });
+  state.tasks[taskId] = {
+    taskId, taskVersion: 1, sessionId: resolvedSession,
+    channel: resolvedChannel, assignee: member.name, leaseVersion, brief: member.brief,
+    state: member.taskState, dispatchStatus: init.dispatchStatus, dispatchClaimed: Boolean(init.dispatchClaimed),
+    autoDispatch: autoDispatch !== false, dependsOn: [...dependsOn], upstreamStale: false,
     staleUpstream: [], blockedOn: member.blockedOn || null, note: member.taskNote || null,
-    createdAt: now, updatedAt: member.taskUpdatedAt || now, readyAt: null, seq: member.taskSeq || 0 };
+    parentLead: parentLead || null, grantVersion: grantVersion ?? null,
+    createdAt: now, updatedAt: member.taskUpdatedAt || now, readyAt: init.readyAt || null, readyCycle: init.readyCycle || 0, seq: member.taskSeq || 0,
+  };
+  return state.tasks[taskId];
 }
 function syncMemberTask(state, member) {
   const task = state.tasks?.[member.currentTaskId];
@@ -189,15 +208,33 @@ function syncMemberTask(state, member) {
   if (FINAL_TASK_STATES.has(member.taskState)) member.leaseReleased = true;
 }
 function applyTaskTransition(state, member, nextState, options = {}) {
-  if (member.currentTaskId && FINAL_TASK_STATES.has(member.taskState) && !FINAL_TASK_STATES.has(nextState)) {
+  const now = options.now || new Date().toISOString();
+  const prevState = member.taskState ?? null;
+  const prevTaskId = member.currentTaskId || null;
+  const prevVersion = member.taskVersion || 1;
+  if (nextState === 'done' && prevTaskId && state.tasks?.[prevTaskId]?.upstreamStale === true && options.ackStale !== true) {
+    throw conflict('Upstream Rework Stale');
+  }
+  if (prevTaskId && FINAL_TASK_STATES.has(prevState) && !FINAL_TASK_STATES.has(nextState)) {
     member.taskState = nextState;
     createMemberTask(state, member, (member.leaseVersion || 1) + 1);
   }
-  if (nextState === 'active' && ['review', 'blocked', 'failed'].includes(member.taskState) && member.currentTaskId) {
+  if (nextState === 'active' && ['review', 'blocked', 'failed'].includes(prevState) && member.currentTaskId) {
     member.taskVersion = (member.taskVersion || 1) + 1;
+    clearStaleIfUpstreamsSettled(state, state.tasks?.[member.currentTaskId]);
   }
-  applyMemberTaskTransition(member, nextState, options);
+  if (nextState === 'cancelled') member.dispatchStatus = 'cancelled';
+  applyMemberTaskTransition(member, nextState, { ...options, now });
   syncMemberTask(state, member);
+  return evaluateDagAfterTransition(state, {
+    taskId: member.currentTaskId,
+    fromState: prevState,
+    toState: member.taskState,
+    fromVersion: prevVersion,
+    toVersion: member.taskVersion || 1,
+    cleanReview: options.cleanReview !== false,
+    now,
+  });
 }
 function memberOf(state, name) {
   const member = state.members[name];
@@ -219,6 +256,7 @@ function normalizeTaskUpdateEntry(spec, fallbackState) {
     if (typeof state !== 'string' || !TASK_STATE_SET.has(state)) throw new Error(`Invalid taskState: ${state}`);
     const out = { state };
     for (const key of ['taskId', 'taskVersion', 'leaseVersion']) if (spec[key] !== undefined) out[key] = spec[key];
+    if (spec.ackStale !== undefined || spec.ack_stale !== undefined) out.ackStale = Boolean(spec.ackStale ?? spec.ack_stale);
     if (spec.note !== undefined) out.note = clipNote(spec.note);
     if (spec.blockedOn !== undefined) {
       if (spec.blockedOn !== null && typeof spec.blockedOn !== 'string') throw new Error('Invalid blockedOn');
@@ -244,7 +282,7 @@ function applyMemberTaskTransition(member, nextState, { seq = 0, now = new Date(
   else if (!['blocked', 'failed'].includes(nextState)) member.taskNote = null;
 }
 
-function appendPost(state, { sender = 'coordinator', text, channel, control, taskState, taskUpdates, blockedOn, turnId, skipAutoReopen = false, taskId, taskVersion, leaseVersion, requestId, callerKey, payloadHash }, env) {
+function appendPost(state, { sender = 'coordinator', text, channel, control, taskState, taskUpdates, blockedOn, turnId, skipAutoReopen = false, taskId, taskVersion, leaseVersion, requestId, callerKey, payloadHash, sessionId, grantVersion, ackStale = false }, env) {
   const member = memberOf(state, sender);
   checkVersion(member, { taskId, taskVersion, leaseVersion });
   if (member.status === 'killed') throw new Error('Member is killed');
@@ -265,8 +303,9 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
   if (!control && sender !== 'coordinator' && cleanTurnId && member.activeTurnId !== cleanTurnId) {
     throw new Error('Stale turnId: member turn is inactive or superseded');
   }
+  const hasLeadUpdates = sender !== 'coordinator' && taskUpdates !== undefined && taskUpdates !== null && Boolean(state.leadGrants?.[sender]?.active);
   if (sender !== 'coordinator') {
-    if (taskUpdates !== undefined && taskUpdates !== null) throw new Error('Only coordinator may pass taskUpdates');
+    if (taskUpdates !== undefined && taskUpdates !== null && !hasLeadUpdates) throw new Error('Only coordinator may pass taskUpdates');
     if (taskState === 'cancelled') throw new Error('Only coordinator may cancel tasks');
     if (taskState !== undefined && taskState !== null && !WORKER_POST_TASK_STATE_SET.has(taskState)) {
       throw new Error(`Invalid worker taskState: ${taskState}`);
@@ -282,6 +321,7 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
         throw new Error(`Invalid taskUpdates target: ${targetName}`);
       }
       if (target.status === 'killed') throw new Error(`Cannot update task state for killed member: ${targetName}`);
+      if (hasLeadUpdates) assertLeadAuthority(state, { memberName: sender, channel: target.activeChannel || 'main', grantVersion });
       const spec = normalizeTaskUpdateEntry(rawSpec);
       checkVersion(target, spec);
       parsedUpdates.set(targetName, spec);
@@ -305,6 +345,7 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
   const seq = Math.max(state.lastSeq || 0, tailSeq) + 1;
   const routing = resolveRecipients(text, state.members, state.channels, sender);
   const appliedUpdates = {};
+  const dagEvents = [];
 
   if (!control && !skipAutoReopen && !workerCancelled && !done && !['review', 'blocked', 'failed'].includes(signal)) {
     for (const targetName of routing.recipients) {
@@ -312,7 +353,7 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
       const target = state.members[targetName];
       if (isWorkerMember(target) && target.status !== 'killed' && REOPENABLE_STATES.has(target.taskState)) {
         const from = target.taskState ?? null;
-        applyTaskTransition(state, target, 'active', { seq, now });
+        dagEvents.push(...applyTaskTransition(state, target, 'active', { seq, now }));
         recordTaskEvent(state, { member: targetName, from, to: 'active', seq, actor: sender, reason: 'mention_reopen', turnId: cleanTurnId }, env);
         appliedUpdates[targetName] = 'active';
       }
@@ -322,7 +363,7 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
   for (const [targetName, spec] of parsedUpdates.entries()) {
     const target = state.members[targetName];
     const from = target.taskState ?? null;
-    applyTaskTransition(state, target, spec.state, { seq, now, note: spec.note, blockedOn: spec.blockedOn });
+    dagEvents.push(...applyTaskTransition(state, target, spec.state, { seq, now, note: spec.note, blockedOn: spec.blockedOn, ackStale: spec.ackStale ?? ackStale }));
     recordTaskEvent(state, { member: targetName, from, to: spec.state, seq, actor: sender, reason: 'task_update', note: target.taskNote, blockedOn: target.blockedOn, turnId: cleanTurnId }, env);
     if (!target.pid && TERMINAL_STATE_SET.has(spec.state)) target.status = 'waiting';
     releaseFinishedMember(state, target);
@@ -342,22 +383,23 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
       const cleanBlocked = typeof blockedOn === 'string' && blockedOn.trim() ? blockedOn.trim() : null;
       const from = member.taskState ?? null;
       if (signal === 'review') {
-        applyTaskTransition(state, member, 'review', { seq, now, note: null });
+        dagEvents.push(...applyTaskTransition(state, member, 'review', { seq, now, note: null }));
         recordTaskEvent(state, { member: sender, from, to: 'review', seq, actor: sender, reason: 'post_signal', turnId: cleanTurnId }, env);
       } else if (signal === 'blocked') {
         resolvedBlockedOn = cleanBlocked || routing.recipients[0] || 'coordinator';
-        applyTaskTransition(state, member, 'blocked', { seq, now, note: text, blockedOn: resolvedBlockedOn });
+        dagEvents.push(...applyTaskTransition(state, member, 'blocked', { seq, now, note: text, blockedOn: resolvedBlockedOn }));
         recordTaskEvent(state, { member: sender, from, to: 'blocked', seq, actor: sender, reason: 'post_signal', note: member.taskNote, blockedOn: resolvedBlockedOn, turnId: cleanTurnId }, env);
       } else if (signal === 'failed') {
-        applyTaskTransition(state, member, 'failed', { seq, now, note: text });
+        dagEvents.push(...applyTaskTransition(state, member, 'failed', { seq, now, note: text }));
         recordTaskEvent(state, { member: sender, from, to: 'failed', seq, actor: sender, reason: 'post_signal', note: member.taskNote, turnId: cleanTurnId }, env);
       } else if (REOPENABLE_STATES.has(member.taskState)) {
-        applyTaskTransition(state, member, 'active', { seq, now });
+        dagEvents.push(...applyTaskTransition(state, member, 'active', { seq, now }));
         recordTaskEvent(state, { member: sender, from, to: 'active', seq, actor: sender, reason: 'post_signal', turnId: cleanTurnId }, env);
       }
     }
   }
 
+  const resolvedSessionId = sessionId || member.sessionOwner || state.channels[resolvedChannel]?.sessionId || state.channels[resolvedChannel]?.ownerConversationId || state.conversationId || null;
   const taskSnapshots = {};
   for (const name of new Set([sender, ...Object.keys(appliedUpdates)])) {
     const target = state.members[name];
@@ -371,6 +413,7 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
     sender,
     text,
     channel: resolvedChannel,
+    ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
     ...(control ? { control } : {}),
     ...(requestId ? { requestId, callerKey, payloadHash } : {}),
     ...(Object.keys(taskSnapshots).length ? { taskSnapshots } : {}),
@@ -384,6 +427,7 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
   };
   appendJsonl(file, message);
   state.lastSeq = seq;
+  if (dagEvents.length) state.lastDagEvents = dagEvents;
   const discussion = state.channels[resolvedChannel];
   if (sender !== 'coordinator' && !control && discussion?.kind === 'huddle') {
     discussion.roundCount = (discussion.roundCount || 0) + 1;
@@ -393,7 +437,7 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
   if (!member.pid) {
     member.status = (workerCancelled || done || (signal && TERMINAL_STATE_SET.has(signal))) ? 'waiting' : 'working';
   }
-  return message;
+  return dagEvents.length ? { ...message, dagEvents } : message;
 }
 export async function createSwarm({ swarmId = randomUUID(), title = '', repoRoot = process.cwd(), conversationId, persistent = false, env = process.env } = {}) {
   assertSafeId(swarmId);
@@ -410,7 +454,8 @@ export async function createSwarm({ swarmId = randomUUID(), title = '', repoRoot
       if (readJsonSafe(statePath(swarmId, env))) throw new Error(`Swarm already exists: ${swarmId}`);
       const timestamp = new Date().toISOString();
       const state = { swarmId, title, repoRoot: root, conversationId: conversationId || null,
-        createdAt: timestamp, updatedAt: timestamp, lastSeq: 0, closed: false, persistent: Boolean(persistent), decisions: [], attachedSessions: {}, channels: {}, tasks: {},
+        createdAt: timestamp, updatedAt: timestamp, lastSeq: 0, closed: false, persistent: Boolean(persistent), decisions: [], attachedSessions: {}, channels: {}, tasks: {}, leadGrants: {},
+        sessionLanes: conversationId ? { [conversationId]: { sessionId: conversationId, label: title || null, attachedAt: timestamp, active: true, closedAt: null } } : {},
         members: { coordinator: { name: 'coordinator', callsign: 'Queen', role: 'coordinator', engine: 'antigravity', status: 'working', taskState: null, conversationId: conversationId || null, joinedAt: timestamp } } };
       mkdirSync(getSwarmDir(swarmId, env), { recursive: true });
       appendFileSync(boardPath(swarmId, env), '', { mode: 0o600 });
@@ -435,7 +480,12 @@ export function setTitle(id, { title, ...options } = {}) {
   return mutate(id, options, state => { state.title = title; });
 }
 export function addMember(id, options = {}) {
-  const { name, engine = 'antigravity', role = 'worker', department = null, slotId = null, slotLabel = null, silentBrief = false, capability = 'workspace', brief, model, variant = null, variantAccent = null, profile = null, reasoningEffort = null, workspace, mode = 'inherit', branch = null, managed = false, channel, extraArgs = [], baseCommit = null } = options;
+  const {
+    name, engine = 'antigravity', role = 'worker', department = null, slotId = null, slotLabel = null, silentBrief = false,
+    capability = 'workspace', brief, model, variant = null, variantAccent = null, profile = null, reasoningEffort = null,
+    workspace, mode = 'inherit', branch = null, managed = false, channel, extraArgs = [], baseCommit = null,
+    dependsOn, autoDispatch, parentLead = null, grantVersion = null, sessionId = null,
+  } = options;
   if (!Array.isArray(extraArgs) || extraArgs.some(arg => typeof arg !== 'string')) throw new Error('extraArgs must be a string array');
   if (!isSafeMemberName(name)) throw new Error(`Unsafe or reserved member name: ${name}`);
   if (!VALID_CAPABILITIES.has(capability)) throw new Error(`Invalid capability: ${capability}`);
@@ -449,22 +499,48 @@ export function addMember(id, options = {}) {
   return mutate(id, options, (state, env) => {
     if (Object.hasOwn(state.members, name)) throw new Error(`Member already exists: ${name}`);
     if (channel) channelOf(state, channel);
+    const resolvedChannel = channel || 'main';
+    const resolvedSession = sessionId || options.sessionOwner || state.conversationId || null;
+    let leadGrant = null;
+    if (parentLead) {
+      leadGrant = assertLeadAuthority(state, { memberName: parentLead, channel: resolvedChannel, grantVersion });
+      const activeSubCount = (leadGrant.subworkers || []).filter(subName => {
+        const sub = state.members[subName];
+        return sub && sub.status !== 'killed' && !FINAL_TASK_STATES.has(sub.taskState);
+      }).length;
+      if (activeSubCount >= (leadGrant.maxSubworkers || 4)) throw statusError(409, `Scoped Lead ${parentLead} subworker quota exceeded (${leadGrant.maxSubworkers || 4})`);
+    }
+    const normalizedDeps = normalizeDependsOn(state, dependsOn, { sessionId: resolvedSession });
+    const hasDagConfig = normalizedDeps.length > 0 || autoDispatch === false;
     const now = new Date().toISOString();
-    const member = { name, callsign: memberCallsign(state, options.callsign), activeChannel: channel || 'main', sessionOwner: options.sessionOwner || state.conversationId || null, boundaryNote: options.boundaryNote || null, savedCapability: null, role, department: resolvedDept, slotId: slotId || null, slotLabel: slotLabel || null, engine, capability, variant, variantAccent, profile, reasoningEffort, brief, model: model || null, workspace: workspace || state.repoRoot,
+    const dagInit = hasDagConfig ? computeInitialDagStatus(state, normalizedDeps, { autoDispatch: autoDispatch !== false, now }) : null;
+    const initialStatus = skipPost ? 'waiting' : (dagInit && dagInit.dispatchStatus !== 'dispatched' ? 'waiting' : 'working');
+    const member = { name, callsign: memberCallsign(state, options.callsign), activeChannel: resolvedChannel, sessionOwner: resolvedSession, boundaryNote: options.boundaryNote || null, savedCapability: null, role, department: resolvedDept, slotId: slotId || null, slotLabel: slotLabel || null, engine, capability, variant, variantAccent, profile, reasoningEffort, brief, model: model || null, workspace: workspace || state.repoRoot,
       mode, branch, managed, baseCommit, extraArgs: [...extraArgs], sessionId: null, lastReadSeq: 0,
-      lastStepCount: 0, lastActivity: null, lastUsage: null, pid: null, turnCount: 0, error: null, stopReason: null, errorSummary: null, status: skipPost ? 'waiting' : 'working',
-      taskState: role === 'worker' ? 'queued' : null, taskUpdatedAt: now, taskNote: null, taskSeq: 0, blockedOn: null, activeTurnId: null, lastCompletedTurnId: null,
-      conversationId: null, joinedAt: now };
+      lastStepCount: 0, lastActivity: null, lastUsage: null, pid: null, turnCount: 0, error: null, stopReason: null, errorSummary: null, status: initialStatus,
+      taskState: role === 'worker' ? (dagInit ? dagInit.taskState : 'queued') : null, taskUpdatedAt: now, taskNote: null, taskSeq: 0, blockedOn: dagInit?.blockedOn || null, activeTurnId: null, lastCompletedTurnId: null,
+      parentLead: parentLead || null, grantVersion: grantVersion ?? null, conversationId: null, joinedAt: now };
     state.members[name] = member;
-    if (isWorkerMember(member)) createMemberTask(state, member, 1);
+    if (isWorkerMember(member)) {
+      createMemberTask(state, member, 1, {
+        dependsOn: normalizedDeps,
+        autoDispatch: autoDispatch !== false,
+        parentLead,
+        grantVersion: leadGrant?.grantVersion ?? grantVersion ?? null,
+        sessionId: resolvedSession,
+        channel: resolvedChannel,
+        dagInit,
+      });
+    }
+    if (leadGrant) leadGrant.subworkers = [...new Set([...(leadGrant.subworkers || []), name])];
     if (channel) state.channels[channel].members.push(name);
-    const briefPost = skipPost ? null : appendPost(state, { sender: 'coordinator', text: `@${name} ${brief}`, skipAutoReopen: true }, env);
+    const briefPost = skipPost ? null : appendPost(state, { sender: parentLead || 'coordinator', channel: parentLead ? resolvedChannel : 'main', sessionId: resolvedSession, text: `@${name} ${brief}`, skipAutoReopen: true }, env);
     if (isWorkerMember(member)) {
       if (briefPost) member.taskSeq = briefPost.seq;
       syncMemberTask(state, member);
-      recordTaskEvent(state, { member: name, from: null, to: 'queued', actor: 'coordinator', reason: 'add_member' }, env);
+      recordTaskEvent(state, { member: name, from: null, to: member.taskState, actor: parentLead || 'coordinator', reason: 'add_member' }, env);
     }
-    return { swarmId: id, member, briefPost };
+    return { swarmId: id, member, task: isWorkerMember(member) ? state.tasks[member.currentTaskId] : null, briefPost };
   });
 }
 export function addMembers(id, specs = [], { env = process.env } = {}) {
@@ -550,6 +626,7 @@ export function updateMember(id, options = {}) {
     'callsign', 'activeChannel', 'sessionOwner', 'boundaryNote', 'savedCapability',
     'currentTaskId', 'taskVersion', 'leaseVersion', 'leaseReleased', 'dispatchStatus', 'fenced', 'quarantined',
     'quarantinedWorkspaces', 'infraFailStreak', 'infraFailTimestamps', 'infraFailTaskId', 'failedStage', 'forkSource', 'forkMode',
+    'parentLead', 'grantVersion', 'upstreamStale', 'conversationId', 'workspace', 'branch', 'managed', 'mode', 'baseCommit',
   ]);
   for (const key of Object.keys(patch)) if (!allowed.has(key)) throw new Error(`Unsupported member field: ${key}`);
   if (patch.extraArgs !== undefined && (!Array.isArray(patch.extraArgs) || patch.extraArgs.some(arg => typeof arg !== 'string'))) throw new Error('extraArgs must be a string array');
@@ -581,15 +658,22 @@ export function updateMember(id, options = {}) {
     }
     if (expectedTurnId !== undefined && member.activeTurnId !== expectedTurnId) return member;
     const prevTaskState = member.taskState ?? null;
+    const prevTaskVersion = member.taskVersion || 1;
+    if (patch.taskState === 'done' && member.currentTaskId && state.tasks?.[member.currentTaskId]?.upstreamStale === true && options.ackStale !== true) {
+      throw conflict('Upstream Rework Stale');
+    }
     if (member.currentTaskId && FINAL_TASK_STATES.has(prevTaskState) && patch.taskState && !FINAL_TASK_STATES.has(patch.taskState)) {
       member.taskState = patch.taskState;
       createMemberTask(state, member, (member.leaseVersion || 1) + 1);
     }
-    if ((options.isSwitch || patch.taskState === 'active' && ['review', 'blocked', 'failed'].includes(prevTaskState)) && member.currentTaskId && !FINAL_TASK_STATES.has(prevTaskState)) member.taskVersion = (member.taskVersion || 1) + 1;
+    if ((options.isSwitch || patch.taskState === 'active' && ['review', 'blocked', 'failed'].includes(prevTaskState)) && member.currentTaskId && !FINAL_TASK_STATES.has(prevTaskState)) {
+      member.taskVersion = (member.taskVersion || 1) + 1;
+      if (patch.taskState === 'active') clearStaleIfUpstreamsSettled(state, state.tasks?.[member.currentTaskId]);
+    }
     Object.assign(member, patch);
     if (patch.slotId !== undefined) member.slotId = patch.slotId || null;
     if (patch.slotLabel !== undefined) member.slotLabel = patch.slotLabel || null;
-    if (patch.taskState === 'cancelled') member.activeTurnId = null;
+    if (patch.taskState === 'cancelled') { member.activeTurnId = null; member.dispatchStatus = 'cancelled'; }
     if (patch.taskState !== undefined && patch.taskState !== prevTaskState && isWorkerMember(member)) {
       member.taskUpdatedAt = new Date().toISOString();
       member.taskSeq = state.lastSeq || 0;
@@ -605,10 +689,22 @@ export function updateMember(id, options = {}) {
       }, env);
     }
     syncMemberTask(state, member);
+    if (patch.taskState !== undefined && patch.taskState !== prevTaskState && isWorkerMember(member) && member.currentTaskId) {
+      const dagEvents = evaluateDagAfterTransition(state, {
+        taskId: member.currentTaskId,
+        fromState: prevTaskState,
+        toState: member.taskState,
+        fromVersion: prevTaskVersion,
+        toVersion: member.taskVersion || 1,
+        cleanReview: true,
+        now: member.taskUpdatedAt || new Date().toISOString(),
+      });
+      if (dagEvents.length) state.lastDagEvents = dagEvents;
+    }
     return member;
   });
 }
-export function updateTaskState(id, { name, names, tasks, taskState, note, blockedOn, taskId, taskVersion, leaseVersion, actor = 'coordinator', env = process.env } = {}) {
+export function updateTaskState(id, { name, names, tasks, taskState, note, blockedOn, taskId, taskVersion, leaseVersion, ackStale = false, grantVersion, callerSessionId, actor = 'coordinator', env = process.env } = {}) {
   const targetNames = [...new Set([
     ...(typeof name === 'string' && name ? [name] : []),
     ...(Array.isArray(names) ? names.filter(item => typeof item === 'string' && item) : []),
@@ -619,7 +715,7 @@ export function updateTaskState(id, { name, names, tasks, taskState, note, block
   return mutate(id, { env }, (state, reqEnv) => {
     const plan = new Map();
     for (const targetName of targetNames) {
-      plan.set(targetName, normalizeTaskUpdateEntry({ state: taskState, ...(note !== undefined ? { note } : {}), ...(blockedOn !== undefined ? { blockedOn } : {}) }));
+      plan.set(targetName, normalizeTaskUpdateEntry({ state: taskState, ...(note !== undefined ? { note } : {}), ...(blockedOn !== undefined ? { blockedOn } : {}), ...(ackStale ? { ackStale: true } : {}) }));
     }
     if (tasks) {
       for (const [targetName, spec] of Object.entries(tasks)) {
@@ -630,17 +726,23 @@ export function updateTaskState(id, { name, names, tasks, taskState, note, block
       const target = state.members[targetName];
       if (!Object.hasOwn(state.members, targetName) || !isWorkerMember(target)) throw new Error(`Unknown or non-worker member: ${targetName}`);
       if (target.status === 'killed') throw new Error(`Member is killed: ${targetName}`);
+      if (actor !== 'coordinator') {
+        assertLeadAuthority(state, { memberName: actor, channel: target.activeChannel || 'main', grantVersion });
+      } else if (callerSessionId && target.sessionOwner && target.sessionOwner !== callerSessionId) {
+        throw statusError(403, `Cross-session task mutation forbidden for ${targetName}`);
+      }
       checkVersion(target, { taskId, taskVersion, leaseVersion, ...plan.get(targetName) });
     }
     const now = new Date().toISOString();
     const updated = {};
     const cancelledNames = [];
+    const dagEvents = [];
     for (const [targetName, spec] of plan.entries()) {
       const target = state.members[targetName];
       const from = target.taskState ?? null;
       const prevBlockedOn = target.blockedOn ?? null;
       const prevNote = target.taskNote ?? null;
-      applyTaskTransition(state, target, spec.state, { seq: state.lastSeq || 0, now, note: spec.note, blockedOn: spec.blockedOn });
+      dagEvents.push(...applyTaskTransition(state, target, spec.state, { seq: state.lastSeq || 0, now, note: spec.note, blockedOn: spec.blockedOn, ackStale: spec.ackStale ?? ackStale }));
       if (!target.pid && TERMINAL_STATE_SET.has(spec.state)) target.status = 'waiting';
       releaseFinishedMember(state, target);
       if (spec.state === 'cancelled') cancelledNames.push(targetName);
@@ -659,7 +761,8 @@ export function updateTaskState(id, { name, names, tasks, taskState, note, block
       }
       updated[targetName] = target;
     }
-    return { updated, cancelledNames };
+    if (dagEvents.length) state.lastDagEvents = dagEvents;
+    return { updated, cancelledNames, dagEvents };
   });
 }
 export function readTaskEvents(id, { env = process.env } = {}) {
@@ -720,7 +823,7 @@ export function createChannel(id, options = {}) {
   if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(options.name)) throw new Error('Invalid channel name');
   return mutate(id, options, state => {
     if (Object.hasOwn(state.channels, options.name)) throw new Error('Channel already exists');
-    const channel = { name: options.name, members: [], archived: false };
+    const channel = { name: options.name, members: [], archived: false, sessionId: options.sessionId || state.conversationId || null };
     state.channels[options.name] = channel;
     return channel;
   });
@@ -749,12 +852,16 @@ export function killMember(id, options = {}) {
   if (options.name === 'coordinator') throw new Error('Cannot kill coordinator');
   return mutate(id, options, (state, env) => {
     const member = memberOf(state, options.name);
+    if (options.callerSessionId && member.sessionOwner && member.sessionOwner !== options.callerSessionId) {
+      throw statusError(403, `Cross-session kill forbidden for ${options.name}`);
+    }
     member.status = 'killed';
     member.pid = null;
     member.activeTurnId = null;
     if (isWorkerMember(member) && !['done', 'failed', 'cancelled'].includes(member.taskState)) {
       const from = member.taskState ?? null;
-      applyTaskTransition(state, member, 'cancelled', { seq: state.lastSeq || 0, note: null });
+      const dagEvents = applyTaskTransition(state, member, 'cancelled', { seq: state.lastSeq || 0, note: null });
+      if (dagEvents.length) state.lastDagEvents = dagEvents;
       recordTaskEvent(state, { member: options.name, from, to: 'cancelled', actor: options.actor || 'coordinator', reason: 'kill' }, env);
     }
     return member;
@@ -958,6 +1065,7 @@ export function openHuddle(id, { name, topic, ownerConversationId, ownerLabel, m
     });
     const now = new Date().toISOString();
     const channel = { name, members: [...new Set(memberNames)], archived: false, kind: 'huddle', topic: topic.trim(),
+      sessionId: ownerConversationId || state.conversationId || null,
       ownerConversationId: ownerConversationId || state.conversationId || null, ownerLabel: ownerLabel || null,
       roundCount: 0, maxRounds, pausedByRoundCap: false, createdAt: now, archivedAt: null, summary: null };
     state.channels[name] = channel;
@@ -1051,6 +1159,228 @@ export function bumpTaskVersionOnSwitch(id, { name, env = process.env, ...guards
     return member;
   });
 }
-export function bumpTaskAttempt(id, { name, env = process.env, ...guards } = {}) {
-  return bumpTaskVersionOnSwitch(id, { name, env, ...guards });
+export function bumpTaskAttempt(id, { name, actor = 'coordinator', grantVersion, env = process.env, ...guards } = {}) {
+  return mutate(id, { env }, state => {
+    const member = memberOf(state, name);
+    if (actor !== 'coordinator') assertLeadAuthority(state, { memberName: actor, channel: member.activeChannel || 'main', grantVersion });
+    checkVersion(member, guards);
+    if (member.currentTaskId && !FINAL_TASK_STATES.has(member.taskState)) {
+      const from = member.taskState;
+      const fromVersion = member.taskVersion || 1;
+      member.taskVersion = fromVersion + 1;
+      clearStaleIfUpstreamsSettled(state, state.tasks?.[member.currentTaskId]);
+      syncMemberTask(state, member);
+      if (from === 'failed') {
+        const dagEvents = evaluateDagAfterTransition(state, {
+          taskId: member.currentTaskId, fromState: 'failed', toState: 'active', fromVersion, toVersion: member.taskVersion, now: new Date().toISOString(),
+        });
+        if (dagEvents.length) state.lastDagEvents = dagEvents;
+      }
+    }
+    return member;
+  });
+}
+
+export async function dispatchTask(id, { name, brief, dependsOn = [], autoDispatch = true, channel = 'main', sessionId, capability, baseCommit, boundaryNote, parentLead = null, grantVersion = null, requestId = null, callerKey = null, env = process.env } = {}) {
+  if (typeof brief !== 'string' || !brief.trim()) throw new Error('Public brief is required');
+  if (capability !== undefined && !VALID_CAPABILITIES.has(capability)) throw new Error(`Invalid capability: ${capability}`);
+  const payload = { name, brief: brief.trim(), dependsOn, autoDispatch: autoDispatch !== false, channel, sessionId, capability, parentLead };
+  const resolvedCaller = callerKey || parentLead || sessionId || 'coordinator';
+  return executeIdempotentMutation(id, { requestId, callerKey: resolvedCaller, action: 'dispatch_task', payload, env }, (state, reqEnv) => {
+    const member = memberOf(state, name);
+    if (!isPoolIdle(state, member)) throw conflict('Member Busy');
+    if (channel !== 'main') channelOf(state, channel);
+    const resolvedSession = sessionId || state.conversationId || null;
+    let leadGrant = null;
+    if (parentLead) {
+      leadGrant = assertLeadAuthority(state, { memberName: parentLead, channel, grantVersion });
+      const activeSubCount = (leadGrant.subworkers || []).filter(subName => {
+        const sub = state.members[subName];
+        return sub && sub.status !== 'killed' && !FINAL_TASK_STATES.has(sub.taskState);
+      }).length;
+      if (activeSubCount >= (leadGrant.maxSubworkers || 4)) throw statusError(409, `Scoped Lead ${parentLead} subworker quota exceeded (${leadGrant.maxSubworkers || 4})`);
+    }
+    const normalizedDeps = normalizeDependsOn(state, dependsOn, { sessionId: resolvedSession });
+    const now = new Date().toISOString();
+    const dagInit = computeInitialDagStatus(state, normalizedDeps, { autoDispatch: autoDispatch !== false, now });
+    const prevSessionOwner = member.sessionOwner || null;
+    const crossSession = Boolean(prevSessionOwner && resolvedSession && prevSessionOwner !== resolvedSession);
+    const from = member.taskState;
+    Object.assign(member, {
+      brief: brief.trim(), activeChannel: channel, sessionOwner: resolvedSession, boundaryNote: boundaryNote || null,
+      status: dagInit.dispatchStatus === 'dispatched' ? 'working' : 'waiting',
+      error: null, stopReason: null, errorSummary: null, infraFailStreak: 0, infraFailTimestamps: [],
+    });
+    if (capability !== undefined) member.capability = capability;
+    if (baseCommit !== undefined) member.baseCommit = baseCommit;
+    const task = createMemberTask(state, member, (member.leaseVersion || 1) + 1, {
+      dependsOn: normalizedDeps, autoDispatch: autoDispatch !== false, parentLead, grantVersion: leadGrant?.grantVersion ?? grantVersion ?? null,
+      sessionId: resolvedSession, channel, dagInit,
+    });
+    if (leadGrant) leadGrant.subworkers = [...new Set([...(leadGrant.subworkers || []), name])];
+    const post = appendPost(state, { sender: parentLead || 'coordinator', channel, sessionId: resolvedSession, text: `@${name} ${brief.trim()}`, skipAutoReopen: true }, reqEnv);
+    member.taskSeq = post.seq;
+    syncMemberTask(state, member);
+    recordTaskEvent(state, { member: name, from, to: member.taskState, actor: parentLead || 'coordinator', reason: 'dispatch_task', force: true }, reqEnv);
+    const dagEvents = dagInit.dispatchStatus === 'ready_manual'
+      ? [{ type: 'ready_manual', taskId: task.taskId, taskVersion: task.taskVersion, readyCycle: task.readyCycle, assignee: name, sessionId: resolvedSession, channel, eventKey: `ready_manual_notify:${state.swarmId}:${task.taskId}:${task.taskVersion}:${task.readyCycle}` }]
+      : [];
+    return { swarmId: id, taskId: task.taskId, taskVersion: task.taskVersion, leaseVersion: member.leaseVersion, dispatchStatus: task.dispatchStatus, state: task.state, crossSession, postSeq: post.seq, dagEvents };
+  });
+}
+
+export async function confirmDispatch(id, { name, taskId, leaseVersion, actor = 'coordinator', actorSessionId = null, grantVersion = null, requestId = null, callerKey = null, env = process.env } = {}) {
+  const payload = { name: name || null, taskId: taskId || null, leaseVersion: leaseVersion ?? null, actor, actorSessionId };
+  const resolvedCaller = callerKey || actorSessionId || actor || 'coordinator';
+  return executeIdempotentMutation(id, { requestId, callerKey: resolvedCaller, action: 'confirm_dispatch', payload, env }, (state, reqEnv) => {
+    const member = name ? memberOf(state, name) : (taskId && state.tasks?.[taskId]?.assignee ? memberOf(state, state.tasks[taskId].assignee) : null);
+    if (!member) throw new Error('Member or valid taskId is required');
+    const resolvedTaskId = taskId || member.currentTaskId;
+    const task = resolvedTaskId ? state.tasks?.[resolvedTaskId] : null;
+    if (!task) throw new Error(`Unknown task: ${resolvedTaskId || ''}`);
+    if (actor !== 'coordinator') {
+      assertLeadAuthority(state, { memberName: actor, channel: task.channel || 'main', grantVersion });
+    } else if (actorSessionId && task.sessionId && task.sessionId !== actorSessionId) {
+      throw statusError(403, 'Cross-session confirm_dispatch is forbidden');
+    }
+    if (task.taskId !== member.currentTaskId) throw conflict('Stale Task Version');
+    if (leaseVersion !== undefined && leaseVersion !== null && member.leaseVersion !== leaseVersion) throw conflict('Stale Lease Version');
+    if (task.dispatchStatus !== 'ready_manual' || task.state !== 'queued') throw conflict('Already Dispatched');
+    const now = new Date().toISOString();
+    task.dispatchStatus = 'dispatched';
+    task.state = 'active';
+    task.dispatchClaimed = true;
+    task.updatedAt = now;
+    member.dispatchStatus = 'dispatched';
+    member.taskState = 'active';
+    member.taskUpdatedAt = now;
+    if (member.status !== 'killed') member.status = 'working';
+    recordTaskEvent(state, { member: member.name, from: 'queued', to: 'active', actor, reason: 'confirm_dispatch' }, reqEnv);
+    return { swarmId: id, name: member.name, taskId: task.taskId, taskVersion: task.taskVersion, leaseVersion: member.leaseVersion, state: task.state, dispatchStatus: task.dispatchStatus };
+  });
+}
+
+export async function grantLead(id, { memberName, channel, sessionId = null, maxSubworkers = 4, actor = 'coordinator', requestId = null, callerKey = null, env = process.env } = {}) {
+  if (actor !== 'coordinator') throw statusError(403, 'Depth=1 violation: only coordinator may grant Scoped Lead authority');
+  if (!memberName || memberName === 'coordinator') throw new Error('Valid worker memberName is required');
+  if (!channel || channel === 'main') throw new Error('Scoped Lead must be bound to a non-main sub-channel');
+  if (!Number.isInteger(maxSubworkers) || maxSubworkers < 1 || maxSubworkers > 20) throw new Error('maxSubworkers must be between 1 and 20');
+  const payload = { memberName, channel, sessionId, maxSubworkers };
+  const resolvedCaller = callerKey || sessionId || 'coordinator';
+  return executeIdempotentMutation(id, { requestId, callerKey: resolvedCaller, action: 'lead_grant', payload, env }, state => {
+    const member = memberOf(state, memberName);
+    if (member.status === 'killed') throw new Error('Member is killed');
+    if (member.parentLead) throw statusError(403, 'Depth=1 violation: subworker cannot be granted Lead authority');
+    const ch = channelOf(state, channel);
+    const resolvedSession = sessionId || ch.sessionId || state.conversationId || null;
+    state.leadGrants ||= {};
+    const prev = state.leadGrants[memberName];
+    const grantVersion = (prev?.grantVersion || 0) + 1;
+    const now = new Date().toISOString();
+    const grant = { memberName, channel, sessionId: resolvedSession, maxSubworkers, grantVersion, grantedAt: now, active: true, subworkers: [] };
+    state.leadGrants[memberName] = grant;
+    member.activeChannel = channel;
+    member.sessionOwner = resolvedSession;
+    member.grantVersion = grantVersion;
+    if (!ch.members.includes(memberName)) ch.members.push(memberName);
+    return { swarmId: id, grant };
+  });
+}
+
+export async function revokeLead(id, { memberName, sessionId = null, actor = 'coordinator', requestId = null, callerKey = null, env = process.env } = {}) {
+  if (actor !== 'coordinator') throw statusError(403, 'Only coordinator may revoke Scoped Lead authority');
+  if (!memberName) throw new Error('memberName is required');
+  const payload = { memberName, sessionId };
+  const resolvedCaller = callerKey || sessionId || 'coordinator';
+  return executeIdempotentMutation(id, { requestId, callerKey: resolvedCaller, action: 'lead_revoke', payload, env }, state => {
+    state.leadGrants ||= {};
+    const grant = state.leadGrants[memberName];
+    if (!grant) throw new Error(`No lead grant found for ${memberName}`);
+    if (sessionId && grant.sessionId && grant.sessionId !== sessionId) throw statusError(403, 'Cross-session lead_revoke is forbidden');
+    const now = new Date().toISOString();
+    grant.active = false;
+    grant.revokedAt = now;
+    const subworkers = [...(grant.subworkers || [])];
+    return { swarmId: id, grant: { ...grant }, subworkers };
+  });
+}
+
+export function attachSessionLane(id, { conversationId, label = null, env = process.env } = {}) {
+  if (typeof conversationId !== 'string' || !conversationId.trim()) throw new Error('Conversation ID is required');
+  const file = getConvIndexPath(env);
+  return withDirLock(`${file}.lock`, () => mutate(id, { env }, state => {
+    const index = readConvIndex(env);
+    const previousId = Object.hasOwn(index, conversationId) ? index[conversationId] : null;
+    const previous = previousId && isSafeId(previousId) ? readJsonSafe(statePath(previousId, env)) : null;
+    if (previousId && previousId !== id && isPlainObject(previous) && !previous.closed) throw new Error('Conversation already bound');
+    const now = new Date().toISOString();
+    state.sessionLanes ||= {};
+    state.sessionLanes[conversationId] = { sessionId: conversationId, label, attachedAt: state.sessionLanes[conversationId]?.attachedAt || now, active: true, closedAt: null };
+    if (!state.conversationId) {
+      state.conversationId = conversationId;
+      state.members.coordinator.conversationId = conversationId;
+    }
+    Object.defineProperty(index, conversationId, { value: id, enumerable: true, configurable: true, writable: true });
+    writeJsonAtomic(file, index);
+    return state;
+  }));
+}
+
+export function closeSessionLane(id, { sessionId, closeProject = false, env = process.env } = {}) {
+  return mutate(id, { env }, (state, reqEnv) => {
+    const now = new Date().toISOString();
+    state.sessionLanes ||= {};
+    if (state.conversationId && !state.sessionLanes[state.conversationId]) {
+      state.sessionLanes[state.conversationId] = { sessionId: state.conversationId, label: state.title || null, attachedAt: state.createdAt || now, active: true, closedAt: null };
+    }
+    const targetSession = sessionId || state.conversationId || null;
+    if (closeProject) {
+      for (const lane of Object.values(state.sessionLanes)) { lane.active = false; lane.closedAt ||= now; }
+    } else if (targetSession && state.sessionLanes[targetSession]) {
+      state.sessionLanes[targetSession].active = false;
+      state.sessionLanes[targetSession].closedAt = now;
+    }
+    const laneMembers = [];
+    for (const member of Object.values(state.members || {})) {
+      if (member.name === 'coordinator') continue;
+      const belongs = closeProject || (targetSession && member.sessionOwner === targetSession);
+      if (!belongs) continue;
+      laneMembers.push({
+        name: member.name, leaseVersion: member.leaseVersion || 1, pid: member.pid || null,
+        workspace: member.workspace || null, managed: Boolean(member.managed), mode: member.mode || 'inherit',
+        branch: member.branch || null, baseCommit: member.baseCommit || null, quarantined: Boolean(member.quarantined),
+      });
+      if (isWorkerMember(member) && !FINAL_TASK_STATES.has(member.taskState)) {
+        const from = member.taskState ?? null;
+        applyTaskTransition(state, member, 'cancelled', { seq: state.lastSeq || 0, now, note: null });
+        recordTaskEvent(state, { member: member.name, from, to: 'cancelled', actor: 'coordinator', reason: closeProject ? 'close_project' : 'close_lane' }, reqEnv);
+      }
+      if (!member.fenced && !member.quarantined) {
+        member.sessionOwner = null;
+        member.activeChannel = null;
+        member.leaseReleased = true;
+        if (member.status === 'working') member.status = 'waiting';
+      }
+      if (member.activeTurnId) member.activeTurnId = null;
+    }
+    if (state.leadGrants) {
+      for (const grant of Object.values(state.leadGrants)) {
+        if (closeProject || (targetSession && grant.sessionId === targetSession)) {
+          grant.active = false;
+          grant.revokedAt ||= now;
+        }
+      }
+    }
+    const remainingActiveLanes = Object.values(state.sessionLanes).filter(lane => lane.active).map(lane => lane.sessionId);
+    const shouldCloseProject = Boolean(closeProject || remainingActiveLanes.length === 0);
+    if (shouldCloseProject) {
+      state.closed = true;
+      for (const member of Object.values(state.members || {})) {
+        if (member.status === 'working') member.status = 'waiting';
+        if (member.pid) member.pid = null;
+        if (member.activeTurnId) member.activeTurnId = null;
+      }
+    }
+    return { swarmId: id, sessionId: targetSession, closedProject: shouldCloseProject, remainingActiveLanes, laneMembers };
+  }, { allowClosed: true });
 }

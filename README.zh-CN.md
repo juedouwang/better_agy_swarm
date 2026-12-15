@@ -3,7 +3,7 @@
   <h1>Better Swarm</h1>
   <p>把 Antigravity 和你常用的编程 CLI 放到同一块协作板。</p>
   <p>
-    <a href="https://github.com/juedouwang/better_agy_swarm/releases/tag/v0.6.0"><img src="https://img.shields.io/badge/version-v0.6.0-8b75df" alt="版本 v0.6.0"></a>
+    <a href="https://github.com/juedouwang/better_agy_swarm/releases/tag/v0.7.0"><img src="https://img.shields.io/badge/version-v0.7.0-8b75df" alt="版本 v0.7.0"></a>
     <a href="package.json"><img src="https://img.shields.io/badge/Node.js-%3E%3D20-43853d" alt="Node.js >=20"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT 许可证"></a>
     <a href="https://github.com/juedouwang/better_agy_swarm/actions/workflows/ci.yml"><img src="https://github.com/juedouwang/better_agy_swarm/actions/workflows/ci.yml/badge.svg" alt="CI 状态"></a>

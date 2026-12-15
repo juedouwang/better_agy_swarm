@@ -105,7 +105,7 @@ test('MCP stdio initialization exposes compact v0.5 flat tools and the Sidecar l
   const rpc = stdio(t, f.env);
   const initialized = (await rpc('initialize', { protocolVersion: '2025-11-25' })).result;
   assert.equal(initialized.protocolVersion, '2025-11-25');
-  assert.deepEqual(initialized.serverInfo, { name: 'better-agy-swarm', version: '0.6.0' });
+  assert.deepEqual(initialized.serverInfo, { name: 'better-agy-swarm', version: '0.7.0' });
   assert.deepEqual(initialized.capabilities, { tools: {} });
   assert.deepEqual((await rpc('ping')).result, {});
   const tools = (await rpc('tools/list')).result.tools;

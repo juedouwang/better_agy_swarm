@@ -2,6 +2,16 @@
 
 User-facing changes are recorded here. Versions follow semantic versioning.
 
+## [0.7.0]
+
+### Added
+
+- **Reliability Bedrock (L1 Task Table, 3-State Liveness, Circuit Breaker, Durable Idempotency):** Introduced `state.tasks` as the single source of truth with `(taskId, taskVersion, leaseVersion)` version guards, strict `isPoolIdle` reuse rules, leased `-L<leaseVersion>` Git worktrees with quarantine markers and `inheritWriteLock`, 3-state `probePid` (`live`/`exited`/`unverifiable`), honest `kill` dirty-worktree preservation (`bswarm_admin.force_cleanup` for forced cleanup), 30-minute `(memberName, taskId)` infrastructure circuit breaker (`circuit_open` at 3 strikes, immediate `quota_exhausted` at 1 auth strike, business `[failed]` streak reset), and SHA-256 canonical `request_id` idempotency with multi-record JSONL/state crash recovery (`reconcileBoardTail`).
+- **Short-Task Speed & Tiered Native CLI Fork:** Compressed native worker onboarding from 3 steps to 1 via implicit auto-join on first `post` and bounded inline context (`<= 5` messages / `<= 1500` chars); added `bswarm_admin(dispatch, fork_from)` supporting native headless CLI fork across Codex (`exec fork`), Claude (`--resume --fork-session`), OpenCode (`--fork`), and Pi (`--fork`) with automatic `summary_fallback` and cross-engine context summary injection; suppressed `[checkpoint]` coordinator wakeups and peer ping-pong; completed Pi 7-level `--thinking` mapping and private temp-file long-prompt argv fallback.
+- **Acceptance-Driven Task DAG & Depth=1 Scoped Lead (`src/l1-board/orchestration.mjs`):** Added pure `taskId` dependency graphs with `after: "done" | "review"`, automatic `blocked_upstream -> waiting_deps` recovery on upstream retry, deterministic 3-case `after: "review"` upstream-rework invalidation (`upstreamStale` acceptance gate + `ack_stale`), and `auto_dispatch: false` manual confirmation (`confirm_dispatch`). Added opt-in channel-scoped Depth=1 Leads (`lead_grant` / `lead_revoke`) for both native Antigravity and external Codex/Claude workers (conditional `worker-mcp` tools, turn-yielding deadlock prevention, hard rejection of external Lead -> native subworkers).
+- **Cross-Session Peer Coordinator Lanes:** Replaced implicit single-queen hijacking with equal peer `sessionLanes`, atomic idle-pool borrowing with cross-session CLI/native session cleanup, automatic `share` worktree isolation for concurrent writers, repository-level `withRepoIntegrationLock`, lane-scoped `close` ("session-leave, last-one-turns-off-lights") plus `bswarm_admin(close_project)`, per-session concurrency quotas (`BSWARM_MAX_CONCURRENT_PER_SESSION`), and multi-lane `agentapi` wake routing (`wake-cursors.json`).
+- **Conversation-First Sidecar Message Board & 0-Token Anti-Stall Sentinel (`sidecars/board/sentinel.mjs`):** Refactored Message Board around strict top-level conversation isolation (wide left tree / narrow AUX_PANE 1-row dropdown, non-destructive `legacy-main` read-only archive fallback, server- and UI-enforced cross-window read-only spectator mode, structured delivery/failure evidence cards, collapsed `[checkpoint]` bars, Member Inspector 3-line evidence card, and Hive DAG dependency edges) while removing regex-based filter misclassifications. Added a pure local 0-token read-only sentinel (S1–S4 / D1–D2) persisted in `sentinel-dedup.json`.
+
 ## [0.6.0]
 
 ### Added
@@ -48,6 +58,7 @@ User-facing changes are recorded here. Versions follow semantic versioning.
 - Local CLI defaults, isolated Git worktree support, append-only board history, and coordinator acceptance of worker submissions.
 - MIT clean-room architecture using official plugin and Sidecar surfaces, Node.js built-ins, a zero-dependency package, and the `L0 <- L1 <- L2 <- L3/sidecars` layering contract.
 
+[0.7.0]: https://github.com/juedouwang/better_agy_swarm/releases/tag/v0.7.0
 [0.6.0]: https://github.com/juedouwang/better_agy_swarm/releases/tag/v0.6.0
 [0.5.0]: https://github.com/juedouwang/better_agy_swarm/releases/tag/v0.5.0
 [0.4.0]: https://github.com/juedouwang/better_agy_swarm/releases/tag/v0.4.0

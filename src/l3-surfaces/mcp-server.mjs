@@ -1265,7 +1265,7 @@ export function createMcpHandler({ env = process.env } = {}) {
       const params = request.params || {};
       let result;
       switch (request.method) {
-        case 'initialize': result = { protocolVersion: params.protocolVersion || '2025-03-26', serverInfo: { name: 'better-agy-swarm', version: '0.6.0' }, capabilities: { tools: {} } }; break;
+        case 'initialize': result = { protocolVersion: params.protocolVersion || '2025-03-26', serverInfo: { name: 'better-agy-swarm', version: '0.7.0' }, capabilities: { tools: {} } }; break;
         case 'ping': result = {}; break;
         case 'tools/list': result = { tools: publicTools }; break;
         case 'tools/call': {

@@ -823,6 +823,23 @@ test('hive-view.js v0.6 renders minimalist callsign hexes, spatial session clust
   assert.match(ovHtml, /Decision 3/);
   assert.match(ovHtml, /Decision 2/);
   assert.doesNotMatch(ovHtml, /Oldest decision 1/, 'overview must cap to latest 3 decisions');
+
+  // 5. Completed/standby hive stops all flowing line animations in live view, while replay still shows historical flow
+  const settledSnap = {
+    ...snap,
+    sessions: [{ id: 'main', label: '主群', short: '主群', rgb: 'var(--sw-session-amber-rgb)' }],
+    members: snap.members.map(m => m.name === 'coordinator'
+      ? { ...m, status: 'waiting' }
+      : { ...m, status: 'waiting', taskState: 'done', sessionGroup: 'idle' }),
+  };
+  win.SwarmHive.map(settledSnap, host, { focus: { mode: 'swarm' } });
+  const settledSvg = host.firstElementChild.querySelector('.hv-svg').innerHTML;
+  assert.doesNotMatch(settledSvg, /hv-flow-pulse/, 'finished/standby bees must not keep flowing pulses in live view');
+  assert.doesNotMatch(settledSvg, /hv-huddle-arc/, 'concluded huddles must not render active huddle arcs');
+
+  win.SwarmHive.map(settledSnap, host, { seq: 2, focus: { mode: 'swarm' } });
+  const replaySvg = host.firstElementChild.querySelector('.hv-svg').innerHTML;
+  assert.match(replaySvg, /hv-flow-pulse/, 'time-scrubber replay should still animate historical message flow');
 });
 
 test('init defaults to persistent for repo_root, handover keeps previous session attached, and legacy swarms get English callsigns + idle standby', async t => {

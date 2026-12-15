@@ -1574,15 +1574,18 @@
           const cp = evidence.coordMap.get(item.name);
           const rec = stInfo.members[item.name];
           const isWorking = rec?.visualState === 'working';
+          const isItemStandby = memberSessionOf(item) === 'idle';
           const isSel = isPairSelected(focus, 'coordinator', item.name) || focusTouches(item.name);
           const pathD = `M${pCoord.x},${pCoord.y} L${pw.x},${pw.y}`;
           const stroke = isIssuesMode
             ? 'var(--sw-honey)'
             : isSel
               ? 'var(--sw-primary)'
-              : (cp ? 'rgba(148,163,184,0.42)' : 'rgba(148,163,184,0.16)');
+              : isItemStandby
+                ? 'rgba(148,163,184,0.18)'
+                : (cp ? 'rgba(148,163,184,0.42)' : 'rgba(148,163,184,0.16)');
           const strokeOp = isIssuesMode ? ' stroke-opacity="0.72"' : '';
-          const sw = isSel ? 2.1 : (cp ? 1.45 : 1.05);
+          const sw = isSel ? 2.1 : (isItemStandby ? 1.0 : (cp ? 1.45 : 1.05));
           tethers.push(`<g class="hv-edge${isSel ? ' is-selected' : ''}" data-edge-a="coordinator" data-edge-b="${esc(item.name)}" data-edge-seq="${cp?.lastSeq || ''}">
             <path d="${pathD}" fill="none" stroke="transparent" stroke-width="14"/>
             <path class="hv-edge-vis" d="${pathD}" fill="none" stroke="${stroke}"${strokeOp} stroke-width="${sw}" stroke-linecap="round"/>
@@ -1590,7 +1593,10 @@
 
           const isLatestUp = latestSender === item.name && latestTargets.includes('coordinator');
           const isLatestDown = latestSender === 'coordinator' && latestTargets.includes(item.name);
-          if (!isIssuesMode && (isLatestUp || isLatestDown || (stInfo.live && !snap?.closed && isWorking))) {
+          const shouldFlow = stInfo.live
+            ? (!snap?.closed && isWorking && !isItemStandby)
+            : (isLatestUp || isLatestDown);
+          if (!isIssuesMode && shouldFlow) {
             const flowD = isLatestUp ? `M${pw.x},${pw.y} L${pCoord.x},${pCoord.y}` : pathD;
             pulsePaths.push(`<path class="hv-flow-pulse" d="${flowD}" fill="none"/>`);
           }
@@ -1622,6 +1628,7 @@
         chosenPeers = [...prioritized, ...rest].slice(0, budgets.peerCap);
       }
 
+      const memberByName = new Map(members.map(m => [m.name, m]));
       const peerArcs = [];
       let labelUsed = 0;
       for (let idx = 0; idx < chosenPeers.length; idx++) {
@@ -1630,6 +1637,16 @@
         const p2 = pos.get(pair.b);
         if (!p1 || !p2) continue;
         linkAdj(pair.a, pair.b);
+
+        const mA = memberByName.get(pair.a);
+        const mB = memberByName.get(pair.b);
+        const aStandby = memberSessionOf(mA) === 'idle';
+        const bStandby = memberSessionOf(mB) === 'idle';
+        const bothStandby = aStandby && bStandby;
+        const pairActive = !snap?.closed && (
+          (!aStandby && stInfo.members[pair.a]?.visualState === 'working')
+          || (!bStandby && stInfo.members[pair.b]?.visualState === 'working')
+        );
 
         const isSel = isPairSelected(focus, pair.a, pair.b) || (focusMember && (pair.a === focusMember || pair.b === focusMember));
         const lane = idx % 3;
@@ -1652,10 +1669,10 @@
         const lx = 0.25 * p1.x + 0.5 * ctrlX + 0.25 * p2.x;
         const ly = 0.25 * p1.y + 0.5 * ctrlY + 0.25 * p2.y;
 
-        const hot = isSel || idx === 0;
+        const hot = isSel || (!bothStandby && idx === 0);
         const stroke = isSel || hot ? 'var(--sw-peer)' : 'var(--sw-primary)';
-        const strokeOp = isSel ? 1 : (hot ? 0.82 : 0.52);
-        const sw = isSel ? 2.15 : (hot ? 1.7 : 1.3);
+        const strokeOp = isSel ? 1 : (bothStandby ? 0.26 : (hot ? 0.82 : 0.52));
+        const sw = isSel ? 2.15 : (bothStandby ? 1.15 : (hot ? 1.7 : 1.3));
         const showLabel = isSel || labelUsed < budgets.labelCap;
         if (showLabel) labelUsed++;
 
@@ -1663,7 +1680,7 @@
         const pillW = Math.max(30, badgeTxt.length * 6.8 + 12);
         const pillHtml = showLabel
           ? `<g class="hv-edge-pill">
-              <rect x="${(lx - pillW / 2).toFixed(1)}" y="${(ly - 8.5).toFixed(1)}" width="${pillW.toFixed(1)}" height="17" rx="8.5" fill="var(--sw-card)" stroke="var(--sw-peer)" stroke-opacity="${isSel ? 1 : 0.54}" stroke-width="${isSel ? 1.4 : 1}"/>
+              <rect x="${(lx - pillW / 2).toFixed(1)}" y="${(ly - 8.5).toFixed(1)}" width="${pillW.toFixed(1)}" height="17" rx="8.5" fill="var(--sw-card)" stroke="var(--sw-peer)" stroke-opacity="${isSel ? 1 : (bothStandby ? 0.28 : 0.54)}" stroke-width="${isSel ? 1.4 : 1}"/>
               <text x="${lx.toFixed(1)}" y="${(ly + 3).toFixed(1)}" text-anchor="middle" fill="${isSel ? 'var(--sw-peer)' : 'var(--sw-fg-2)'}" font-size="9.5" font-family="var(--sw-mono)" font-weight="600">${esc(badgeTxt)}</text>
             </g>`
           : '';
@@ -1676,7 +1693,10 @@
         </g>`);
 
         const peerIsLatest = latestComm && ((latestSender === pair.a && latestTargets.includes(pair.b)) || (latestSender === pair.b && latestTargets.includes(pair.a)));
-        if (peerIsLatest || isPeerMode) {
+        const shouldPeerFlow = stInfo.live
+          ? (pairActive && (peerIsLatest || isPeerMode))
+          : (peerIsLatest || isPeerMode);
+        if (shouldPeerFlow) {
           pulsePaths.push(`<path class="hv-flow-pulse is-peer" d="${dirPathD}" fill="none"/>`);
         }
       }
@@ -1728,11 +1748,13 @@
         auraDefs.push(`<radialGradient id="${gid}" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="rgb(${sMeta.rgb})" stop-opacity="0.20"/><stop offset="68%" stop-color="rgb(${sMeta.rgb})" stop-opacity="0.05"/><stop offset="100%" stop-color="rgb(${sMeta.rgb})" stop-opacity="0"/></radialGradient>`);
         auraShapes.push(`<circle cx="${acx.toFixed(1)}" cy="${acy.toFixed(1)}" r="${(hexR * 1.8 + pts.length * 18).toFixed(1)}" fill="url(#${gid})" opacity="${isDim ? 0.12 : 1}" pointer-events="none"/>`);
         if (sMeta.id !== 'main' && pts.length >= 2) {
+          const huddleActive = !snap?.closed && !sMeta.pausedByRoundCap
+            && sMembers.some(m => stInfo.members[m.name]?.visualState === 'working');
           for (let i = 0; i < pts.length; i++) {
             for (let j = i + 1; j < pts.length; j++) {
               const p1 = pts[i], p2 = pts[j];
               const mx = (p1.x + p2.x) / 2, my = (p1.y + p2.y) / 2 - 10;
-              sessionArcs.push(`<path class="hv-huddle-arc" d="M${p1.x},${p1.y} Q${mx.toFixed(1)},${my.toFixed(1)} ${p2.x},${p2.y}" fill="none" stroke="rgba(${sMeta.rgb}, ${isDim ? 0.14 : 0.72})" stroke-width="2.1" stroke-dasharray="5 6"/>`);
+              sessionArcs.push(`<path class="hv-huddle-arc${huddleActive ? '' : ' is-settled'}" d="M${p1.x},${p1.y} Q${mx.toFixed(1)},${my.toFixed(1)} ${p2.x},${p2.y}" fill="none" stroke="rgba(${sMeta.rgb}, ${isDim ? 0.14 : (huddleActive ? 0.72 : 0.36)})" stroke-width="2.1" stroke-dasharray="5 6"/>`);
             }
           }
         }

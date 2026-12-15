@@ -10,7 +10,7 @@ import { getDataRoot, getSwarmDir, getSwarmsRoot, isMainModule } from '../../src
 import { readJsonSafe, writeJsonAtomic } from '../../src/l0-foundation/fs-atomic.mjs';
 import { prepareSpawn } from '../../src/l0-foundation/process-exec.mjs';
 import { redactSecrets } from '../../src/l0-foundation/redact.mjs';
-import { DEPARTMENTS } from '../../src/l0-foundation/board-routing.mjs';
+import { DEPARTMENTS, isCheckpoint } from '../../src/l0-foundation/board-routing.mjs';
 import * as board from '../../src/l1-board/board.mjs';
 import { cleanupWorkspace, provisionWorkspace } from '../../src/l1-board/worktree.mjs';
 import { providerSummary, providerModelCatalog, providerModelCatalogAsync, resolveEngineAndVariant, upsertVariant, deleteVariant, upsertCustomProvider, setProviderEnabled } from '../../src/l2-providers/registry.mjs';
@@ -49,6 +49,39 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
   const dataEnv = { ...env, BSWARM_DATA_DIR: sidecarDataRoot(env) };
   const stateFile = path.resolve(env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || getDataRoot(dataEnv), 'wake-state.json');
   const cursors = readJsonSafe(stateFile, {});
+  const initializedAt = Date.now();
+  const swarmStates = new Map();
+
+  function cursorKey(swarm, channel = null) {
+    return `${swarm.swarmId}::${channel ? channel.name : swarm.conversationId}`;
+  }
+  function initializeSwarm(swarm, legacy = false) {
+    if (swarmStates.has(swarm.swarmId)) return;
+    const file = path.join(getSwarmDir(swarm.swarmId, dataEnv), 'wake-cursors.json');
+    const stored = readJsonSafe(file, null);
+    const initialized = stored?.initialized === true;
+    const saved = initialized && stored.cursors && typeof stored.cursors === 'object' ? stored.cursors : {};
+    const seed = !initialized && (legacy || Date.parse(swarm.createdAt) < initializedAt);
+    const targets = [null, ...Object.values(swarm.channels || {}).filter(ch => ch.kind === 'huddle' && ch.ownerConversationId && ch.ownerConversationId !== swarm.conversationId)];
+    for (const channel of targets) {
+      const key = cursorKey(swarm, channel);
+      const oldKey = channel ? `${swarm.swarmId}::${channel.name}` : swarm.swarmId;
+      cursors[key] = saved[key] || cursors[key] || cursors[oldKey] || { lastWokenSeq: seed ? swarm.lastSeq : 0, lastErrorKey: '' };
+      saved[key] = cursors[key];
+    }
+    swarmStates.set(swarm.swarmId, { file, cursors: saved });
+    persist(swarm);
+  }
+  function persist(swarm) {
+    const state = swarmStates.get(swarm.swarmId);
+    for (const [key, cursor] of Object.entries(cursors)) {
+      if (key.startsWith(`${swarm.swarmId}::`)) state.cursors[key] = cursor;
+    }
+    cursors[swarm.swarmId] = cursors[cursorKey(swarm)];
+    writeJsonAtomic(state.file, { initialized: true, cursors: state.cursors });
+    writeJsonAtomic(stateFile, cursors);
+  }
+  for (const swarm of board.listSwarms({ env: dataEnv })) initializeSwarm(swarm, true);
   const watchers = new Map();
   const timers = new Map();
   const running = new Map();
@@ -58,7 +91,8 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
   let rootWatcher;
 
   function candidate(swarm, channel = null) {
-    const key = channel ? `${swarm.swarmId}::${channel.name}` : swarm.swarmId;
+    initializeSwarm(swarm);
+    const key = cursorKey(swarm, channel);
     const cursor = Object.hasOwn(cursors, key)
       ? cursors[key]
       : { lastWokenSeq: 0, lastErrorKey: '' };
@@ -79,6 +113,7 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
     const messages = board.readMessages(swarm.swarmId, { sinceSeq: cursor.lastWokenSeq, all: true, env: dataEnv })
       .filter(message => channel ? message.channel === channel.name : !guestHuddles.some(ch => message.channel === ch.name))
       .filter(message => channel || message.sender !== 'coordinator' && !cancelled.has(message.sender))
+      .filter(message => !isCheckpoint(message.text))
       .filter(message => channel || message.recipients?.includes('coordinator')
         || ['blocked', 'failed'].includes(message.taskState)
         || ((message.done || message.taskState === 'review') && completed));
@@ -94,7 +129,7 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
     if (channelName && (!channel || channel.archived)) return;
     const target = channel ? channel.ownerConversationId : swarm.conversationId;
     if (!target) return;
-    const key = channel ? `${id}::${channel.name}` : id;
+    const key = cursorKey(swarm, channel);
     const event = candidate(swarm, channel);
     if (!event.needed) return;
     const updates = event.messages.map(message => `#${message.seq} ${message.sender}: ${String(message.text || '').slice(0, 400)}`);
@@ -110,7 +145,7 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
       value: { lastWokenSeq: Math.max(event.cursor.lastWokenSeq, ...event.messages.map(item => item.seq)), lastErrorKey: event.errorKey, paused: event.paused },
       enumerable: true, configurable: true, writable: true,
     });
-    writeJsonAtomic(stateFile, cursors);
+    persist(swarm);
   }
 
   function report(error) { writeSync(2, `Better Swarm Wake: ${error.message}\n`); }
@@ -136,7 +171,7 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
         const event = candidate(swarm, ch);
         if (!event.paused && event.cursor.paused) {
           cursors[key] = { ...event.cursor, paused: false };
-          writeJsonAtomic(stateFile, cursors);
+          persist(swarm);
         }
         if (event.needed && !timers.has(key) && !running.has(key)) {
           timers.set(key, setTimeout(() => {
@@ -148,9 +183,8 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
       }
       const event = candidate(swarm);
       if (event.errorKey !== event.cursor.lastErrorKey && !event.newErrors.length && !running.has(id)) {
-        cursors[id] ??= { lastWokenSeq: 0, lastErrorKey: '' };
-        cursors[id].lastErrorKey = event.errorKey;
-        writeJsonAtomic(stateFile, cursors);
+        cursors[cursorKey(swarm)] = { ...event.cursor, lastErrorKey: event.errorKey };
+        persist(swarm);
       }
       if (event.needed && !timers.has(id) && !running.has(id)) {
         timers.set(id, setTimeout(() => {

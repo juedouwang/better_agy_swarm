@@ -16,6 +16,7 @@ export function buildTurnCommand({
   prompt,
   cwd,
   sessionId,
+  forkFromSessionId,
   model,
   reasoningEffort,
   capability = 'workspace',
@@ -26,6 +27,7 @@ export function buildTurnCommand({
 } = {}) {
   const args = ['-p'];
   if (sessionId) args.push('--resume', sessionId);
+  else if (forkFromSessionId) args.push('--resume', forkFromSessionId, '--fork-session');
   args.push('--output-format', 'stream-json', '--verbose');
   if (model && !hasFlag(extraArgs, '--model')) args.push('--model', model);
   if (reasoningEffort && CLAUDE_EFFORTS.has(reasoningEffort) && !hasFlag(extraArgs, '--effort')) {

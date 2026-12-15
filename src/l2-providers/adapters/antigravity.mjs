@@ -14,15 +14,24 @@ export function isNativeAntigravityMember(member) {
   return !member.model || NATIVE_ANTIGRAVITY_MODELS.has(member.model);
 }
 
-export function buildNativeWorkerPrompt({ swarmId, name, brief, briefSeq, workspace, mode, branch, channels = [], capability = 'workspace' }) {
+export function buildNativeWorkerPrompt({ swarmId, name, brief, briefSeq, workspace, mode, branch, channels = [], capability = 'workspace', recentMessages = [], maxMessages = 5, maxChars = 1500 }) {
+  const limit = Math.max(0, Math.min(1500, Math.floor(Number(maxChars) || 0)));
+  const count = Math.max(0, Math.min(5, Math.floor(Number(maxMessages) || 0)));
+  const context = count ? recentMessages.slice(-count).map(message =>
+    typeof message === 'string' ? message : `#${message.seq ?? '?'} ${message.sender || '?'}: ${message.text || ''}`
+  ).join('\n') : '';
+  const block = context && limit >= 'Recent context:\n'.length
+    ? ('Recent context:\n' + context).slice(0, limit) : '';
   return [
     `You are ${name} in swarm ${swarmId}. Workspace: ${workspace} (${mode || 'inherit'}${branch ? `, branch ${branch}` : ''}; ${capability}).`,
     `Brief #${briefSeq}: ${brief}`,
     ...(channels.length ? [`Channels: ${channels.join(', ')}.`] : []),
+    ...(block ? [block] : []),
     `Use bswarm_board MCP directly (never shell bswarm):`,
+    `When inline context is sufficient, skip join/read and post once directly (implicit auto-join). For extra history, join and read first.`,
     `1. bswarm_board({ action:"join", swarm_id:"${swarmId}", name:"${name}", conversation_id:"<your-conv-id>" })`,
     `2. bswarm_board({ action:"read", swarm_id:"${swarmId}", since_seq:0 })`,
-    `3. bswarm_board({ action:"post", swarm_id:"${swarmId}", sender:"${name}", text:"@coordinator [done] <summary>" }) (use task_state:"blocked" if blocked).`,
+    `3. bswarm_board({ action:"post", swarm_id:"${swarmId}", sender:"${name}", conversation_id:"<your-conv-id>", text:"@coordinator [done] <summary>" }) (use task_state:"blocked" if blocked).`,
   ].join('\n');
 }
 

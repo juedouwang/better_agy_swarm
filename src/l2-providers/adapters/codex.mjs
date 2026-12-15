@@ -24,6 +24,7 @@ export function buildTurnCommand({
   prompt,
   cwd,
   sessionId,
+  forkFromSessionId,
   model,
   profile,
   reasoningEffort,
@@ -33,12 +34,14 @@ export function buildTurnCommand({
   bin = 'codex',
 } = {}) {
   const skipGitCheck = !extraArgs.some(arg => arg === '--skip-git-repo-check' || arg.startsWith('--skip-git-repo-check='));
+  const fork = !sessionId && forkFromSessionId;
   const args = sessionId
     ? ['exec', 'resume', '--json', ...(skipGitCheck ? ['--skip-git-repo-check'] : [])]
+    : fork ? ['exec', 'fork', '--json', ...(skipGitCheck ? ['--skip-git-repo-check'] : [])]
     : ['exec', '--json', ...(skipGitCheck ? ['--skip-git-repo-check'] : []), '-C', cwd];
-  if (!sessionId && profile) args.push('-p', profile);
+  if (!sessionId && !fork && profile) args.push('-p', profile);
   if (!hasCapabilityOverride(extraArgs)) {
-    if (!sessionId) {
+    if (!sessionId && !fork) {
       if (capability === 'readonly') args.push('-s', 'read-only', '-c', 'approval_policy="never"');
       else if (capability === 'full') args.push('--dangerously-bypass-approvals-and-sandbox');
       else args.push('-s', 'workspace-write', '-c', 'approval_policy="never"');
@@ -55,7 +58,7 @@ export function buildTurnCommand({
   }
   if (model) args.push('-m', model);
   if (reasoningEffort) args.push('-c', 'model_reasoning_effort=' + JSON.stringify(reasoningEffort));
-  args.push(...extraArgs, ...(sessionId ? [sessionId, '-'] : ['-']));
+  args.push(...extraArgs, ...(sessionId || fork ? [sessionId || forkFromSessionId, '-'] : ['-']));
   return { bin, args, cwd, prompt, promptMode: 'stdin' };
 }
 

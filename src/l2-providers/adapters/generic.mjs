@@ -1,3 +1,8 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
+import { mapPiThinking } from '../registry.mjs';
 import { shellQuote, takeover, recordStep, recordError, recordPermissionDenial, resetPermissionStreak, jsonEvent } from './common.mjs';
 
 export function interpolate(template, values) {
@@ -30,9 +35,20 @@ export function createAdapter(provider) {
   return {
     buildTurnCommand(options) {
       const values = { ...options, ...Object.fromEntries(Object.entries(options).filter(([, value]) => value != null)) };
-      const template = options.sessionId && provider.resumeArgs ? provider.resumeArgs : provider.args || provider.turnTemplate || [];
+      if (provider.id === 'pi' && values.thinking == null) values.thinking = mapPiThinking(options.reasoningEffort);
+      const template = options.sessionId && provider.resumeArgs ? provider.resumeArgs
+        : !options.sessionId && options.forkFromSessionId && provider.forkArgs ? provider.forkArgs
+        : provider.args || provider.turnTemplate || [];
       if (!Array.isArray(template)) throw new Error('Provider command template must be an array of arguments');
       const promptMode = provider.promptMode || 'stdin';
+      let promptFile;
+      if (promptMode === 'arg' && String(options.prompt || '').length > (options.maxArgPromptChars ?? 4000)) {
+        const dir = options.promptDir || os.tmpdir();
+        mkdirSync(dir, { recursive: true });
+        promptFile = path.resolve(dir, `bswarm-prompt-${randomUUID()}.txt`);
+        writeFileSync(promptFile, String(options.prompt || ''), { mode: 0o600, flag: 'wx' });
+        values.prompt = `Read and execute the full instructions from file: ${promptFile}`;
+      }
       const extraModelArgs = options.model && provider.modelArgs
         ? provider.modelArgs.map(arg => interpolate(arg, values)).filter(Boolean)
         : [];
@@ -54,6 +70,7 @@ export function createAdapter(provider) {
         cwd: options.cwd,
         prompt: options.prompt,
         promptMode,
+        ...(promptFile ? { promptFile } : {}),
       };
     },
     parseStreamLine(line, state) {

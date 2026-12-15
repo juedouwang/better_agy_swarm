@@ -24,12 +24,14 @@ const defaults = {
   },
   opencode: {
     id: 'opencode', bin: 'opencode',
+    forkArgs: ['run', '--format', 'json', '--session', '{{forkFromSessionId}}', '--fork', '{{?model:--model}}', '{{model}}', '{{prompt}}'],
     args: ['run', '--format', 'json', '{{?model:--model}}', '{{model}}', '{{?sessionId:--session}}', '{{sessionId}}', '{{prompt}}'],
     promptMode: 'arg', outputFormat: 'ndjson', sessionIdField: 'sessionID',
   },
   pi: {
     id: 'pi', bin: 'pi',
-    args: ['-p', '--mode', 'json', '{{?model:--model}}', '{{model}}', '{{?sessionId:--session}}', '{{sessionId}}', '{{prompt}}'],
+    forkArgs: ['-p', '--mode', 'json', '--fork', '{{forkFromSessionId}}', '{{?model:--model}}', '{{model}}', '{{?thinking:--thinking}}', '{{thinking}}', '{{prompt}}'],
+    args: ['-p', '--mode', 'json', '{{?model:--model}}', '{{model}}', '{{?thinking:--thinking}}', '{{thinking}}', '{{?sessionId:--session}}', '{{sessionId}}', '{{prompt}}'],
     promptMode: 'arg', outputFormat: 'ndjson', sessionIdField: 'sessionId',
   },
 };
@@ -42,7 +44,7 @@ const visuals = {
   opencode: { creature: 'bee', color: '#262934', highlight: '#e0e5f0', badge: 'OC' },
   pi: { creature: 'bee', color: '#b2cf86', highlight: '#e0f4bf', badge: 'PI' },
 };
-const providerFields = ['id', 'bin', 'adapter', 'enabled', 'model', 'args', 'resumeArgs', 'turnTemplate', 'modelArgs', 'promptMode', 'outputFormat', 'sessionIdField', 'sessionIdRegex', 'takeoverTemplate', 'visual', 'variants'];
+const providerFields = ['id', 'bin', 'adapter', 'enabled', 'model', 'args', 'resumeArgs', 'forkArgs', 'turnTemplate', 'modelArgs', 'promptMode', 'outputFormat', 'sessionIdField', 'sessionIdRegex', 'takeoverTemplate', 'visual', 'variants'];
 const variantFields = ['id', 'label', 'model', 'profile', 'reasoningEffort', 'capability', 'extraArgs', 'accent', 'enabled'];
 const pick = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 const safeId = value => isSafeId(value) && !['constructor', 'prototype', '__proto__'].includes(value);
@@ -90,7 +92,7 @@ function validateProvider(id, value) {
   if (value.adapter !== undefined && !['claude', 'codex', 'generic'].includes(value.adapter)) throw new Error('Invalid adapter');
   if (value.promptMode !== undefined && !['stdin', 'arg'].includes(value.promptMode)) throw new Error('Invalid prompt mode');
   if (value.outputFormat !== undefined && !['text', 'ndjson'].includes(value.outputFormat)) throw new Error('Invalid output format');
-  for (const key of ['args', 'resumeArgs', 'turnTemplate', 'modelArgs']) if (value[key] !== undefined) validateArgs(value[key], key);
+  for (const key of ['args', 'resumeArgs', 'forkArgs', 'turnTemplate', 'modelArgs']) if (value[key] !== undefined) validateArgs(value[key], key);
   if (value.visual) {
     if (Object.keys(value.visual).some(key => !['creature', 'color', 'highlight', 'badge'].includes(key))) throw new Error('Unknown visual field');
     if (value.visual.creature && !['bee', 'whale'].includes(value.visual.creature)) throw new Error('Invalid creature');
@@ -364,4 +366,17 @@ export function resolveAdapter(engine, options = {}) {
   const adapter = { claude, codex, antigravity }[provider.adapter || engine];
   if (adapter) return { ...adapter, provider };
   return { ...createAdapter(provider), provider };
+}
+
+export function mapPiThinking(effort) {
+  return ({ none: 'off', minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'xhigh', ultra: 'xhigh' })[effort];
+}
+
+export function supportsNativeFork(engineOrProvider) {
+  const provider = typeof engineOrProvider === 'string' ? defaults[engineOrProvider] : engineOrProvider;
+  return Boolean(provider && (['codex', 'claude'].includes(provider.adapter || provider.id) || provider.forkArgs?.length));
+}
+
+export function buildForkIdentityHeader({ memberName, sourceMember, workspace }) {
+  return `You are ${memberName}. Do not impersonate ${sourceMember}.\nYour workspace is ${workspace}. Work as ${memberName} in this workspace.`;
 }

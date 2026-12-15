@@ -13,9 +13,9 @@ import { summarizeError } from '../l0-foundation/error-summary.mjs';
 import { TERMINAL_TURN_STATES, isCheckpoint, isDone } from '../l0-foundation/board-routing.mjs';
 import { stopAllBatchSchedulers } from './batch-runner.mjs';
 import * as board from '../l1-board/board.mjs';
-import { cleanupWorkspace, isWorkspaceCleanForClose } from '../l1-board/worktree.mjs';
+import { cleanupWorkspace, isWorkspaceCleanForClose, quarantineWorkspaceMarker } from '../l1-board/worktree.mjs';
 import { BUILTIN_TRANSLATOR, readTranslatorConfig } from './divisions.mjs';
-import { resolveAdapter } from './registry.mjs';
+import { resolveAdapter, supportsNativeFork, buildForkIdentityHeader } from './registry.mjs';
 import { isNativeAntigravityMember } from './adapters/antigravity.mjs';
 
 const workerFile = fileURLToPath(new URL('./runner-worker.mjs', import.meta.url));
@@ -50,10 +50,13 @@ function translatorLocations(swarmId, env) {
   };
 }
 
-function alive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
+export function probePid(pid, { killFn = process.kill } = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) return 'exited';
+  try { killFn(pid, 0); return 'live'; }
+  catch (error) { return error?.code === 'ESRCH' ? 'exited' : 'unverifiable'; }
 }
+
+function alive(pid) { return probePid(pid) !== 'exited'; }
 
 // Publish an initialized directory atomically so contenders never see a missing owner.
 function tryAcquireDir(lockDir) {
@@ -488,9 +491,12 @@ export function wakeMentionedWorkers(swarmId, messages, env = process.env) {
   const members = state.members || {};
   const names = new Set();
   for (const message of messages || []) {
-    if (!message || (message.sender === 'coordinator' && message.done)) continue;
+    if (!message) continue;
+    const coordinator = message.sender === 'coordinator';
+    if (!coordinator && isCheckpoint(message.text)) continue;
     const channelName = typeof message.channel === 'string' && message.channel.trim() ? message.channel.trim() : 'main';
     const channelObj = Object.hasOwn(channels, channelName) ? channels[channelName] : null;
+    const activeHuddle = channelObj?.kind === 'huddle' && !channelObj.archived && !isHuddleCapped(channelObj);
     if (isHuddleCapped(channelObj)) continue;
     const updates = message.taskUpdates && typeof message.taskUpdates === 'object' ? message.taskUpdates : null;
     for (const name of message.recipients || []) {
@@ -501,6 +507,8 @@ export function wakeMentionedWorkers(swarmId, messages, env = process.env) {
       }
       const target = Object.hasOwn(members, name) ? members[name] : null;
       if (!isAutoWakeEligible(target)) continue;
+      if (!coordinator && !activeHuddle && (message.done || message.taskState === 'review') && target.taskState !== 'queued') continue;
+      if (!coordinator && !activeHuddle && ['review', 'done'].includes(target.taskState)) continue;
       if (isTargetBusyInOtherChannel(target, channelName)) continue;
       names.add(name);
     }
@@ -539,12 +547,14 @@ function formatTimeoutReason(kind, ms, priorError) {
 }
 
 async function executeTurn({ command, adapter, childEnv, loc, state, patch, timeoutMs, idleTimeoutMs = 0, permissionAbortStreak = 3, signal }) {
-  return new Promise(resolve => {
+  try {
+    return await new Promise(resolve => {
     let prepared;
     try {
       prepared = prepareSpawn(command.bin, command.args, childEnv);
     } catch (error) {
       state.error = error.message;
+      state.spawnFailed = true;
       return resolve({ code: 1, exitSignal: null, timedOut: false, timeoutKind: null });
     }
     const child = spawn(prepared.command, prepared.args, {
@@ -678,6 +688,7 @@ async function executeTurn({ command, adapter, childEnv, loc, state, patch, time
 
     child.stdin.on('error', error => { if (error.code !== 'EPIPE') state.error = error.message; });
     child.on('error', error => {
+      state.spawnFailed = true;
       state.error = error.message;
       if (!child.pid) finish(1, null);
     });
@@ -689,7 +700,44 @@ async function executeTurn({ command, adapter, childEnv, loc, state, patch, time
     // EOF is essential for Codex exec and for CLIs waiting for a complete stdin prompt.
     child.stdin.end(command.promptMode === 'stdin' ? command.prompt : undefined);
     if (signal.aborted) onAbort();
-  });
+    });
+  } finally {
+    if (command.promptFile) { try { unlinkSync(command.promptFile); } catch {} }
+  }
+}
+
+export function classifyFailureForCircuit({ stopReason = 'completed', rawDetail, errorSummary, turnResult = {}, state = {}, turnPosts = state.turnPosts || [], failed } = {}) {
+  const text = [rawDetail, errorSummary, state.error].map(value => typeof value === 'string' ? value : JSON.stringify(value ?? '')).join(' ');
+  if (/\b40[12]\b|unauthorized|insufficient[_ ]quota|insufficient[_ ]balance|subscription.*ended/i.test(text)) {
+    return { kind: 'auth_quota', immediate: true, stopReason: 'quota_exhausted', failedStage: 'auth_quota', countsInfra: false };
+  }
+  if (state.abortedLoop || state.permissionDenied || ['aborted_loop', 'permission_blocked'].includes(stopReason)) {
+    return { kind: 'permission', stopReason: state.abortedLoop || stopReason === 'aborted_loop' ? 'aborted_loop' : 'permission_blocked', failedStage: 'permission', countsInfra: false };
+  }
+  if (turnResult.code === 0 && !state.error && turnPosts.some(post => post.taskState === 'failed')) {
+    return { kind: 'business', countsInfra: false, resetInfra: true, failedStage: null };
+  }
+  let failedStage = null;
+  if (state.spawnFailed || /\bENOENT\b|\bEACCES\b|prepareSpawn/i.test(text)) failedStage = 'spawn';
+  else if (turnResult.timedOut || stopReason === 'timeout') failedStage = 'timeout';
+  else if (stopReason === 'api_error' || /\b429\b|\b5\d\d\b|stream.*error|stream disconnected|transport error|reconnecting|ECONNRESET|ETIMEDOUT|socket hang up|error decoding response body/i.test(text)) failedStage = 'api_error';
+  else if ((typeof turnResult.code === 'number' && turnResult.code !== 0) || turnResult.exitSignal || state.error || state.turnFailed || failed || state.emptyReply) failedStage = 'crash';
+  return failedStage ? { kind: failedStage, failedStage, countsInfra: true }
+    : { kind: 'completed', failedStage: null, countsInfra: false, resetInfra: true };
+}
+
+export function advanceCircuitBreaker(member, classification, { env = process.env, now = Date.now() } = {}) {
+  const currentTaskId = member.currentTaskId ?? null;
+  const rawWindow = Number(env.BSWARM_CIRCUIT_WINDOW_MS ?? 1800000);
+  const windowMs = Number.isFinite(rawWindow) && rawWindow >= 0 ? rawWindow : 1800000;
+  let timestamps = member.infraFailTaskId === currentTaskId
+    ? (member.infraFailTimestamps || []).filter(time => Number.isFinite(time) && time >= now - windowMs) : [];
+  if (classification.resetInfra) timestamps = [];
+  if (classification.countsInfra) timestamps.push(now);
+  const patch = { infraFailTaskId: currentTaskId, infraFailTimestamps: timestamps, infraFailStreak: timestamps.length, failedStage: classification.failedStage };
+  if (classification.immediate) Object.assign(patch, { stopReason: classification.stopReason, status: 'error' });
+  else if (timestamps.length >= 3 && classification.countsInfra) Object.assign(patch, { stopReason: 'circuit_open', status: 'error' });
+  return patch;
 }
 
 function hasStructuredDenials(denials) {
@@ -819,7 +867,7 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
               workerMcp = { command: nodeBin, args: [...workerMcpArgs, '--turn-id', turnId] };
             }
             const existingListenerChat = isListener && !direct ? readJsonl(loc.listenerChat).slice(-3) : [];
-            const prompt = direct?.directMessage != null
+            let prompt = direct?.directMessage != null
               ? buildTurnPrompt({
                   swarmId,
                   member,
@@ -857,11 +905,25 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
               BSWARM_WORKER: '1',
               BSWARM_TURN_ID: turnId,
             };
+            const forkSource = !state.sessionId && member.forkSource && typeof member.forkSource === 'object' ? member.forkSource : null;
+            let forkFromSessionId = forkSource && supportsNativeFork(member.engine) && forkSource.engine === member.engine ? forkSource.sessionId : null;
+            let forkSummary = forkSource?.summaryText || '';
+            if (forkSource?.summaryFile) {
+              try { forkSummary = readFileSync(forkSource.summaryFile, 'utf8') || forkSummary; } catch {}
+            }
+            const basePrompt = prompt;
+            if (forkFromSessionId) prompt = buildForkIdentityHeader({ memberName, sourceMember: forkSource.memberName, workspace: member.workspace }) + '\n\n' + basePrompt;
+            else if (forkSource) {
+              prompt = forkSummary ? forkSummary + '\n\n' + basePrompt : basePrompt;
+              state.forkMode = 'summary';
+              await patch({ forkMode: 'summary', forkSource: null }, { expectedTurnId: turnId });
+            }
             const runAttempt = async attemptPrompt => {
               const cmd = adapter.buildTurnCommand({
                 prompt: attemptPrompt,
                 cwd: member.workspace,
                 sessionId: state.sessionId,
+                forkFromSessionId,
                 model: member.model,
                 profile: member.profile,
                 reasoningEffort: listenerEffort,
@@ -887,7 +949,25 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
                 signal: controller.signal,
               });
             };
-            turnResult = await runAttempt(prompt);
+            try { turnResult = await runAttempt(prompt); }
+            catch (error) {
+              if (!forkFromSessionId || !forkSummary) throw error;
+              state.error = error.message;
+              turnResult = { code: 1, exitSignal: null, timedOut: false };
+            }
+            if (forkFromSessionId) {
+              if (!state.error && !state.turnFailed && turnResult.code === 0 && !turnResult.exitSignal && !turnResult.timedOut && state.sessionId) {
+                state.forkMode = 'native';
+                await patch({ forkMode: 'native', forkSource: null }, { expectedTurnId: turnId });
+              } else if (forkSummary && !controller.signal.aborted) {
+                appendJsonl(loc.log, { timestamp: new Date().toISOString(), stream: 'system', event: 'fork_summary_fallback', raw: 'Native fork failed. Retrying with source summary.' });
+                Object.assign(state, { error: null, turnFailed: false, finalText: '', sessionId: null, spawnFailed: false, permissionDenied: false, abortedLoop: false, permissionDenialStreak: 0, permissionDenials: [] });
+                forkFromSessionId = null;
+                turnResult = await runAttempt(forkSummary + '\n\n' + basePrompt);
+                state.forkMode = 'summary_fallback';
+                await patch({ forkMode: 'summary_fallback', forkSource: null }, { expectedTurnId: turnId });
+              }
+            }
             let autoResumes = 0;
             while (
               autoResumes < maxAutoResumes
@@ -961,6 +1041,19 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
           });
           stopReason = summarized.stopReason;
           errorSummary = summarized.errorSummary;
+        }
+
+        state.emptyReply = emptyReply;
+        const classification = classifyFailureForCircuit({ stopReason, rawDetail, errorSummary, turnResult, state, turnPosts, failed });
+        const circuitPatch = advanceCircuitBreaker(member, classification, { env });
+        state.failedStage = classification.failedStage;
+        if (classification.stopReason) stopReason = classification.stopReason;
+        if (circuitPatch.stopReason) {
+          stopReason = circuitPatch.stopReason;
+          failed = true;
+          errorSummary = stopReason === 'circuit_open'
+            ? 'Circuit open after ' + circuitPatch.infraFailStreak + ' infrastructure failures (' + state.failedStage + ')'
+            : (errorSummary || 'Authentication or quota exhausted (' + state.failedStage + ')');
         }
 
         const failurePrefix = stopReason === 'permission_blocked' || stopReason === 'aborted_loop'
@@ -1050,6 +1143,9 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
           error: state.errorSummary,
           activeTurnId: null,
           lastCompletedTurnId: turnId,
+          ...circuitPatch,
+          failedStage: state.failedStage,
+          ...(state.forkMode ? { forkMode: state.forkMode, forkSource: null } : {}),
           ...(!direct && !isListener && failed ? { taskState: 'failed', taskNote: errorSummary, blockedOn: null } : {}),
         }, {
           expectedTurnId: turnId,
@@ -1062,6 +1158,7 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
           await maybeTriggerTranslator(swarmId, peerWakeEnv).catch(() => {});
         }
         completed++;
+        if (circuitPatch.stopReason) { superseded = true; break; }
         if (!stillThisTurn || (isListener && failed)) {
           if (!stillThisTurn) {
             const latest = board.getSwarmState(swarmId, { env }).members[memberName];
@@ -1103,7 +1200,7 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
   return { acquired, completed };
 }
 
-export async function stopWorkerProcess({ swarmId, memberName, env = process.env, fallbackPid = null }) {
+export async function stopWorkerProcess({ swarmId, memberName, env = process.env, fallbackPid = null, probeFn = probePid, terminateFn = terminatePid }) {
   const loc = locations(swarmId, memberName, env);
   const owner = readJsonSafe(path.join(loc.lock, 'owner.json'));
   const childInfo = readJsonSafe(path.join(loc.lock, 'child.json'));
@@ -1111,28 +1208,44 @@ export async function stopWorkerProcess({ swarmId, memberName, env = process.env
   if (!member) throw new Error('Unknown member');
   const pid = owner?.pid || member.pid || fallbackPid;
   const childPid = childInfo?.pid;
-  if (pid && pid !== process.pid && alive(pid)) {
-    terminatePid(pid, 'SIGTERM');
-    for (let count = 0; count < 20 && alive(pid); count++) await delay(25);
-    if (alive(pid)) terminatePid(pid, 'SIGKILL');
-  }
-  if (childPid && childPid !== process.pid && childPid !== pid && alive(childPid)) {
-    terminatePid(childPid, 'SIGTERM');
-    for (let count = 0; count < 10 && alive(childPid); count++) await delay(25);
-    if (alive(childPid)) terminatePid(childPid, 'SIGKILL');
-  }
-  if (!alive(pid)) {
-    const currentOwner = readJsonSafe(path.join(loc.lock, 'owner.json'));
-    const sameToken = owner?.token && currentOwner?.token === owner.token;
-    const staleSamePid = !owner?.token && currentOwner?.pid === owner?.pid && !alive(currentOwner?.pid);
-    if (sameToken || staleSamePid || (!currentOwner && existsSync(loc.lock))) {
-      rmSync(loc.lock, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  for (const target of new Set([pid, childPid])) {
+    if (target === process.pid || probeFn(target) !== 'live') continue;
+    try { await terminateFn(target, 'SIGTERM'); } catch {}
+    for (let count = 0; count < 20 && probeFn(target) === 'live'; count++) await delay(25);
+    if (probeFn(target) === 'live') {
+      try { await terminateFn(target, 'SIGKILL'); } catch {}
+      for (let count = 0; count < 20 && probeFn(target) === 'live'; count++) await delay(25);
     }
   }
-  if (!board.getSwarmState(swarmId, { env }).closed && member.status !== 'killed') {
-    await board.updateMember(swarmId, { name: memberName, patch: { pid: null, activeTurnId: null }, env });
+  const probes = [probeFn(pid), probeFn(childPid)];
+  const liveness = probes.includes('unverifiable') ? 'unverifiable' : probes.includes('live') ? 'live' : 'exited';
+  if (liveness !== 'exited') {
+    const patch = { fenced: true, stopReason: 'unverifiable_process', pid: pid || childPid || member.pid };
+    if (member.managed && member.workspace) {
+      quarantineWorkspaceMarker({ workspace: member.workspace, reason: 'unverifiable_process' });
+      patch.quarantined = true;
+      patch.quarantinedWorkspaces = [...new Set([...(member.quarantinedWorkspaces || []), member.workspace])];
+    }
+    const latest = board.getSwarmState(swarmId, { env });
+    const writable = !latest.closed && latest.members[memberName]?.status !== 'killed';
+    if (writable) await board.updateMember(swarmId, { name: memberName, patch, env });
+    if (writable && member.mode === 'inherit') {
+      await board.setInheritWriteLock(swarmId, { lockedByMember: memberName, pid: pid || childPid || null, leaseVersion: member.leaseVersion || 1, since: new Date().toISOString(), env });
+    }
+    return { stopped: false, liveness, fenced: true };
   }
-  return { stopped: true };
+  const currentOwner = readJsonSafe(path.join(loc.lock, 'owner.json'));
+  const sameToken = owner?.token && currentOwner?.token === owner.token;
+  const staleSamePid = !owner?.token && currentOwner?.pid === owner?.pid && probeFn(currentOwner?.pid) === 'exited';
+  if (sameToken || staleSamePid || (!currentOwner && existsSync(loc.lock))) {
+    rmSync(loc.lock, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  }
+  const latest = board.getSwarmState(swarmId, { env });
+  if (!latest.closed && latest.members[memberName]?.status !== 'killed') await board.updateMember(swarmId, { name: memberName, patch: {
+    pid: null, activeTurnId: null,
+    ...(member.taskState === 'cancelled' && member.status === 'working' ? { status: 'waiting' } : {}),
+  }, env });
+  return { stopped: true, liveness: 'exited', fenced: false };
 }
 
 export function readWorkerLog(swarmId, memberName, { limit = 100, env = process.env } = {}) {
@@ -1147,12 +1260,17 @@ export function readWorkerSummary(swarmId, memberName, { env = process.env } = {
 export function isWorkerProcessAlive(swarmId, memberName, member = null, { env = process.env, graceMs = 15000 } = {}) {
   const loc = locations(swarmId, memberName, env);
   const owner = readJsonSafe(path.join(loc.lock, 'owner.json'));
-  if (alive(owner?.pid)) {
-    return { alive: true, hasLock: true, hasPendingWakeup: false, pid: owner.pid };
+  const ownerLiveness = probePid(owner?.pid);
+  if (ownerLiveness !== 'exited') {
+    return { alive: true, liveness: ownerLiveness, hasLock: true, hasPendingWakeup: false, pid: owner.pid };
   }
   const memberPid = Number.isInteger(member?.pid) ? member.pid : null;
-  if (alive(memberPid)) {
-    return { alive: true, hasLock: Boolean(owner), hasPendingWakeup: false, pid: memberPid };
+  const memberLiveness = probePid(memberPid);
+  const childPid = readJsonSafe(path.join(loc.lock, 'child.json'))?.pid;
+  const childLiveness = probePid(childPid);
+  if (memberLiveness !== 'exited' || childLiveness !== 'exited') {
+    const liveness = [memberLiveness, childLiveness].includes('unverifiable') ? 'unverifiable' : 'live';
+    return { alive: true, liveness, hasLock: Boolean(owner), hasPendingWakeup: false, pid: memberLiveness !== 'exited' ? memberPid : childPid };
   }
   let hasPendingWakeup = false;
   try {
@@ -1165,7 +1283,7 @@ export function isWorkerProcessAlive(swarmId, memberName, member = null, { env =
       } catch {}
     }
   } catch {}
-  return { alive: false, hasLock: Boolean(owner), hasPendingWakeup, pid: owner?.pid ?? memberPid };
+  return { alive: false, liveness: 'exited', hasLock: Boolean(owner), hasPendingWakeup, pid: owner?.pid ?? memberPid };
 }
 
 export function readListenerChat(swarmId, { limit = 200, env = process.env } = {}) {

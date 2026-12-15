@@ -7,7 +7,7 @@ import { listJobs } from '../l1-board/batch-store.mjs';
 import { getWorkspaceDiff, getWorkspaceChangeCount } from '../l1-board/worktree.mjs';
 import { getSwarmDir } from '../l0-foundation/paths.mjs';
 import { readJsonl } from '../l0-foundation/fs-atomic.mjs';
-import { extractMentions, inferPostTaskState, pickCallsign, resolveEffectiveTaskState } from '../l0-foundation/board-routing.mjs';
+import { isCheckpoint, extractMentions, inferPostTaskState, pickCallsign, resolveEffectiveTaskState } from '../l0-foundation/board-routing.mjs';
 import { summarizeError } from '../l0-foundation/error-summary.mjs';
 import { providerSummary, resolveAdapter } from '../l2-providers/registry.mjs';
 import { divisionSummary, readTranslatorConfig } from '../l2-providers/divisions.mjs';
@@ -536,6 +536,18 @@ export function enrichMembers(swarm, { head = 0, postStats = new Map(), messages
       callsign = pickCallsign([...usedCallsigns], { seed: swarm?.swarmId || swarm?.repoRoot });
       usedCallsigns.add(callsign);
     }
+    const changedFiles = swarm?.closed || name === 'coordinator' || role === 'listener' || rawStatus === 'killed' ? null : changedFileCount(m, workspaceCounts);
+    const task = m.currentTaskId && swarm?.tasks && Object.hasOwn(swarm.tasks, m.currentTaskId) ? swarm.tasks[m.currentTaskId] : null;
+    const activeGrant = swarm?.leadGrants && Object.hasOwn(swarm.leadGrants, name) && swarm.leadGrants[name]?.active ? swarm.leadGrants[name] : null;
+    const effectiveDispatchStatus = task?.dispatchStatus || m.dispatchStatus || null;
+    const effectiveUpstreamStale = Boolean(task?.upstreamStale || m.upstreamStale);
+    const effectiveStaleUpstream = task?.staleUpstream || m.staleUpstream || [];
+    const effectiveFailedStage = m.failedStage || null;
+    const evidence = {
+      files: typeof changedFiles === 'number' && changedFiles > 0 ? `${changedFiles} 文件改动` : (m.capability === 'readonly' ? '只读' : '无文件改动'),
+      test: effectiveFailedStage || (effectiveUpstreamStale ? '上游已返工' : (effectiveDispatchStatus === 'ready_manual' ? '待确认派发' : (taskState || rawStatus || 'waiting'))),
+      path: m.branch || (m.workspace ? path.basename(m.workspace) : (m.activeChannel || 'main')),
+    };
     list.push({
       name,
       callsign,
@@ -594,7 +606,23 @@ export function enrichMembers(swarm, { head = 0, postStats = new Map(), messages
       stopReason,
       errorSummary,
       error: m.error || null,
-      changedFileCount: swarm?.closed || name === 'coordinator' || role === 'listener' || rawStatus === 'killed' ? null : changedFileCount(m, workspaceCounts),
+      changedFileCount: changedFiles,
+      changedFilesCount: changedFiles,
+      sessionOwner: m.sessionOwner || null,
+      lastSessionOwner: m.lastSessionOwner || null,
+      currentTaskId: m.currentTaskId || null,
+      taskVersion: m.taskVersion || 1,
+      leaseVersion: m.leaseVersion || 1,
+      dispatchStatus: effectiveDispatchStatus,
+      upstreamStale: effectiveUpstreamStale,
+      staleUpstream: effectiveStaleUpstream,
+      dependsOn: task?.dependsOn || [],
+      parentLead: m.parentLead || null,
+      leadChannel: activeGrant?.channel || null,
+      failedStage: effectiveFailedStage,
+      forkMode: m.forkMode || null,
+      quarantined: Boolean(m.quarantined),
+      evidence,
       external,
       visual: { ...provider?.visual, accent: m.variantAccent || variant?.accent },
     });
@@ -693,7 +721,7 @@ export function buildSystemAttention(members, swarm) {
   return out;
 }
 
-function normalizeMessages(rawMessages, membersMap, translationMap = new Map()) {
+function normalizeMessages(rawMessages, membersMap, translationMap = new Map(), swarm = {}) {
   const names = Object.keys(membersMap || {});
   const postStats = new Map();
   const edges = new Map();
@@ -708,9 +736,10 @@ function normalizeMessages(rawMessages, membersMap, translationMap = new Map()) 
     const time = m.time || m.timestamp || '';
     const ts = boardTimeMs(time);
     const channel = typeof m.channel === 'string' && m.channel ? m.channel : 'main';
+    const sessionId = typeof m.sessionId === 'string' && m.sessionId.trim() ? m.sessionId : (swarm.channels?.[m.channel]?.ownerConversationId || 'legacy-main');
     const control = m.control && typeof m.control === 'object' && !Array.isArray(m.control) ? m.control : null;
     if (control) {
-      messages.push({ seq, agent, sender: agent, text, time, timestamp: time, ts, channel, control, mentions: [], recipients: [], all: false, done: false, refs: [] });
+      messages.push({ seq, agent, sender: agent, text, time, timestamp: time, ts, channel, sessionId, isCheckpoint: false, failedStage: m.failedStage || null, control, mentions: [], recipients: [], all: false, done: false, refs: [] });
       continue;
     }
     nonControlCount++;
@@ -736,7 +765,7 @@ function normalizeMessages(rawMessages, membersMap, translationMap = new Map()) 
     }
     const tr = translationMap.get(seq);
     messages.push({
-      seq, agent, sender: agent, text, time, timestamp: time, ts, channel, control: null,
+      seq, agent, sender: agent, text, time, timestamp: time, ts, channel, sessionId, isCheckpoint: Boolean(isCheckpoint(text)), failedStage: m.failedStage || null, control: null,
       mentions, recipients, all, done: Boolean(m.done), refs: Array.isArray(m.refs) ? m.refs : [],
       ...(tr ? { translation: { text: tr.text, mood: tr.mood || 'progress', to: tr.to || 'all', translatedAt: tr.translatedAt || '' } } : {}),
       ...(m.taskState ? { taskState: m.taskState } : {}),
@@ -746,6 +775,56 @@ function normalizeMessages(rawMessages, membersMap, translationMap = new Map()) 
     });
   }
   return { messages, postStats, edges: [...edges.values()], nonControlCount, firstPostTs };
+}
+
+function conversationData(swarm, messages, members, conv) {
+  const tasks = swarm.tasks || {};
+  const leadGrants = swarm.leadGrants || {};
+  const lanes = { ...(swarm.sessionLanes || {}) };
+  if (swarm.conversationId && !lanes[swarm.conversationId]) lanes[swarm.conversationId] = { active: true };
+  for (const ch of Object.values(swarm.channels || {})) if (ch.ownerConversationId && !lanes[ch.ownerConversationId]) lanes[ch.ownerConversationId] = { active: true, guest: true };
+  for (const [id, attached] of Object.entries(swarm.attachedSessions || {})) { const owner = attached?.ownerConversationId || id; if (!lanes[owner]) lanes[owner] = { active: attached?.active !== false, guest: true }; }
+  if (messages.some(m => m.sessionId === 'legacy-main') || !Object.values(lanes).some(l => l.active !== false)) lanes['legacy-main'] = { active: false };
+  const firstActive = Object.keys(lanes).find(id => id !== 'legacy-main' && lanes[id].active !== false);
+  const dagEdges = Object.entries(tasks).flatMap(([id,t]) => (t.dependsOn || []).map(d => { const upstreamTaskId = typeof d === 'string' ? d : d.taskId; return { from: tasks[upstreamTaskId]?.assignee || upstreamTaskId, to: t.assignee, upstreamTaskId, downstreamTaskId: id, after: d.after || 'done', state: t.state, dispatchStatus: t.dispatchStatus || null, upstreamStale: Boolean(t.upstreamStale) }; }));
+  const conversations = Object.entries(lanes).map(([id,lane]) => {
+    const active = id !== 'legacy-main' && lane.active !== false;
+    const isCurrent = id !== 'legacy-main' && id === (conv || swarm.conversationId || firstActive);
+    const kind = id === 'legacy-main' ? 'legacy' : isCurrent && active ? 'current' : active ? 'peer' : 'history';
+    const owned = members.filter(m => (m.sessionOwner || m.lastSessionOwner) === id);
+    const ownMessages = messages.filter(m => m.sessionId === id);
+    const ids = new Set(ownMessages.map(m => m.channel));
+    if (active && !lane.guest) ids.add('main');
+    for (const [chId,ch] of Object.entries(swarm.channels || {})) if ((ch.sessionId || ch.ownerConversationId || (ch.kind === 'huddle' ? null : 'legacy-main')) === id) ids.add(chId);
+    const chColors = ['teal', 'violet', 'coral'];
+    let colorIdx = 0;
+    const channels = [...ids].map(chId => {
+      const ch = swarm.channels?.[chId] || {};
+      const grant = Object.entries(leadGrants).find(([, g]) => g.active && g.channel === chId && g.sessionId === id);
+      const lead = grant ? { ...grant[1], memberName: grant[1].memberName || grant[0] } : null;
+      const chMsgs = ownMessages.filter(m => m.channel === chId);
+      const memberSet = new Set(owned.filter(m => (m.channels || []).includes(chId) || m.activeChannel === chId).map(m => m.name));
+      for (const m of chMsgs) if (m.sender) memberSet.add(m.sender);
+      if (chId === 'main') memberSet.add('coordinator');
+      const rgb = ch.rgb || (chId === 'main' ? 'var(--sw-session-amber-rgb)' : `var(--sw-session-${chColors[colorIdx++ % chColors.length]}-rgb)`);
+      const chKind = chId === 'main' ? 'main' : ch.kind === 'huddle' ? 'huddle' : lead ? 'lead' : 'channel';
+      const decision = (swarm.decisions || []).find(d => (d.huddle || d.channel) === chId && (!d.sessionId || d.sessionId === id)) || null;
+      const workingCnt = owned.filter(m => ((m.channels || []).includes(chId) || m.activeChannel === chId) && m.status === 'working').length;
+      const statusText = ch.statusText || (ch.archived ? '已归档' : chKind === 'huddle' ? `${ch.roundCount || 0}/${ch.maxRounds || 6} 轮` : lead ? `工头 ${lead.memberName}` : (workingCnt ? `${workingCnt} 工作中` : '待命'));
+      return {
+        id: chId, name: chId === 'main' ? '主群' : chId, kind: chKind, archived: Boolean(ch.archived), rgb,
+        lead: lead?.memberName || null, topic: ch.topic || '', roundCount: ch.roundCount || 0, maxRounds: ch.maxRounds ?? null,
+        pausedByRoundCap: Boolean(ch.pausedByRoundCap), decision, messageCount: chMsgs.length, members: [...memberSet], statusText,
+        dag: Object.entries(tasks).filter(([, t]) => (t.sessionId || swarm.conversationId) === id && (t.channel || 'main') === chId).map(([taskId, t]) => ({
+          taskId, name: t.assignee, state: t.state, dispatchStatus: t.dispatchStatus || null, upstreamStale: Boolean(t.upstreamStale), dependsOn: t.dependsOn || [],
+        })),
+      };
+    });
+    return { id, isCurrent, readOnly: id === 'legacy-main' || Boolean(swarm.closed) || !active || (Boolean(conv) && id !== conv), kind, label: id === 'legacy-main' ? '历史归档 · 旧版记录' : lane.label || (isCurrent ? (swarm.title || '当前会话') : ('会话 ' + id.slice(0,8))), channels, messageCount: ownMessages.length, lastTime: ownMessages.at(-1)?.time || null, alert: owned.some(m => m.rawStatus === 'error' || m.status === 'error' || m.taskState === 'failed') ? 'error' : owned.some(m => ['review','blocked'].includes(m.taskState) || m.upstreamStale || m.dispatchStatus === 'ready_manual') ? 'warn' : null };
+  });
+  const rank = { current: 0, peer: 1, history: 2, legacy: 3 };
+  conversations.sort((a,b) => rank[a.kind] - rank[b.kind]);
+  return { conversations, tasks, leadGrants, dagEdges };
 }
 
 export function snapshot({ swarm_id, conversationId, since_seq = 0, etag, computeEtag = true } = {}, env = process.env) {
@@ -770,7 +849,7 @@ export function snapshot({ swarm_id, conversationId, since_seq = 0, etag, comput
       member: null,
       title: '',
       closed: false,
-      persistent: false, queenBusy: false, decisions: [], sessions: [],
+      persistent: false, queenBusy: false, decisions: [], sessions: [], conversations: [], tasks: {}, leadGrants: {}, dagEdges: [],
       head: 0,
       members: [],
       messages: [],
@@ -821,7 +900,7 @@ export function snapshot({ swarm_id, conversationId, since_seq = 0, etag, comput
     }
   }
   const taskEvents = typeof board.readTaskEvents === 'function' ? board.readTaskEvents(swarm.swarmId, { env: reqEnv }) : [];
-  const { messages, postStats, edges, nonControlCount, firstPostTs } = normalizeMessages(rawMessages, swarm.members, translationMap);
+  const { messages, postStats, edges, nonControlCount, firstPostTs } = normalizeMessages(rawMessages, swarm.members, translationMap, swarm);
   const channels = buildChannelsList(swarm);
   const head = messages.length ? Math.max(swarm.lastSeq || 0, messages[messages.length - 1].seq) : (swarm.lastSeq || 0);
   const members = enrichMembers(swarm, { head, postStats, messages, providers, divisions, channels, env: reqEnv });
@@ -859,6 +938,7 @@ export function snapshot({ swarm_id, conversationId, since_seq = 0, etag, comput
     closed: Boolean(swarm.closed),
     persistent: Boolean(swarm.persistent), queenBusy: board.isMainQueenBusy(swarm),
     decisions: Array.isArray(swarm.decisions) ? swarm.decisions : [], sessions: swarmSessions(swarm),
+    ...conversationData(swarm, messages, members, conv),
     repoRoot: swarm.repoRoot || '',
     dir: getSwarmDir(swarm.swarmId, reqEnv),
     member,
@@ -938,6 +1018,19 @@ export function workerDetail({ swarm_id, name, log_limit = 100, include_diff = t
   const variant = provider?.variants?.find(v => v.id === rawMember.variant);
   const summary = readWorkerSummary(swarm_id, name, { env });
   const resolvedErr = resolveMemberError(rawMember, summary);
+  const task = rawMember.currentTaskId && swarm.tasks && Object.hasOwn(swarm.tasks, rawMember.currentTaskId) ? swarm.tasks[rawMember.currentTaskId] : null;
+  const activeGrant = swarm.leadGrants && Object.hasOwn(swarm.leadGrants, name) && swarm.leadGrants[name]?.active ? swarm.leadGrants[name] : null;
+  let diff = null;
+  if (include_diff) {
+    try { diff = getWorkspaceDiff(rawMember.workspace || swarm.repoRoot, { baseRef: rawMember.baseCommit || 'HEAD' }); }
+    catch (error) { diff = { error: error.message }; }
+  }
+  const changedCount = Array.isArray(diff?.changedFiles) ? diff.changedFiles.length : 0;
+  const evidence = {
+    files: changedCount > 0 ? `${changedCount} 文件改动` : (rawMember.capability === 'readonly' ? '只读' : '无文件改动'),
+    test: rawMember.failedStage || ((task?.upstreamStale || rawMember.upstreamStale) ? '上游已返工' : ((task?.dispatchStatus || rawMember.dispatchStatus) === 'ready_manual' ? '待确认派发' : (rawMember.taskState || rawMember.status || 'waiting'))),
+    path: rawMember.branch || (rawMember.workspace ? path.basename(rawMember.workspace) : (rawMember.activeChannel || 'main')),
+  };
   const member = {
     ...rawMember,
     department: rawMember.department || null,
@@ -945,6 +1038,14 @@ export function workerDetail({ swarm_id, name, log_limit = 100, include_diff = t
     capability: rawMember.capability || 'workspace',
     stopReason: resolvedErr.stopReason || null,
     errorSummary: resolvedErr.errorSummary || null,
+    dispatchStatus: task?.dispatchStatus || rawMember.dispatchStatus || null,
+    upstreamStale: Boolean(task?.upstreamStale || rawMember.upstreamStale),
+    staleUpstream: task?.staleUpstream || rawMember.staleUpstream || [],
+    dependsOn: task?.dependsOn || [],
+    leadChannel: activeGrant?.channel || null,
+    quarantined: Boolean(rawMember.quarantined),
+    changedFilesCount: changedCount,
+    evidence,
     external: !isNativeAntigravityMember(rawMember),
     visual: { ...provider?.visual, accent: rawMember.variantAccent || variant?.accent },
   };
@@ -952,16 +1053,13 @@ export function workerDetail({ swarm_id, name, log_limit = 100, include_diff = t
   if (member.external) {
     try { adapter = resolveAdapter(rawMember.engine, { repoRoot: swarm.repoRoot, env }); } catch { adapter = null; }
   }
-  let diff = null;
-  if (include_diff) {
-    try { diff = getWorkspaceDiff(rawMember.workspace || swarm.repoRoot, { baseRef: rawMember.baseCommit || 'HEAD' }); }
-    catch (error) { diff = { error: error.message }; }
-  }
   const enrichedSummary = summary && !summary.rawError && resolvedErr.rawDetail && resolvedErr.rawDetail !== resolvedErr.errorSummary
     ? { ...summary, rawError: resolvedErr.rawDetail }
     : summary;
   return {
     member,
+    task,
+    evidence,
     summary: enrichedSummary,
     logs: readWorkerLog(swarm_id, name, { limit: log_limit, env }),
     listenerChat: [],

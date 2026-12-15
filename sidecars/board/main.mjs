@@ -1,3 +1,4 @@
+import { createSentinel } from './sentinel.mjs';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, watch, writeSync } from 'node:fs';
@@ -16,7 +17,7 @@ import { cleanupWorkspace, provisionWorkspace } from '../../src/l1-board/worktre
 import { providerSummary, providerModelCatalog, providerModelCatalogAsync, resolveEngineAndVariant, upsertVariant, deleteVariant, upsertCustomProvider, setProviderEnabled } from '../../src/l2-providers/registry.mjs';
 import { divisionSummary, saveDivisionAssignment, resetDivisionAssignments, enforceDivisionPolicy, readTranslatorConfig, saveTranslatorConfig } from '../../src/l2-providers/divisions.mjs';
 import { isNativeAntigravityMember } from '../../src/l2-providers/adapters/antigravity.mjs';
-import { closeSwarmAndCleanup, stopWorkerProcess, triggerWorkerWakeup, wakeMentionedWorkers, maybeTriggerTranslator, readTranslatorStatus, stopTranslatorProcess, translateSwarmNow } from '../../src/l2-providers/runner.mjs';
+import { dispatchDagEvents, closeSwarmAndCleanup, stopWorkerProcess, triggerWorkerWakeup, wakeMentionedWorkers, maybeTriggerTranslator, readTranslatorStatus, stopTranslatorProcess, translateSwarmNow } from '../../src/l2-providers/runner.mjs';
 import { activeSwarmId, exportArchive, readRawFiles, snapshot, workerDetail } from '../../src/l3-surfaces/board-view-model.mjs';
 
 const execute = promisify(execFile);
@@ -427,6 +428,7 @@ export function createBoardApiHandler({ env = process.env } = {}) {
         omitRaw,
         rawTab,
         tail,
+        conversations: result.conversations, tasks: result.tasks, leadGrants: result.leadGrants, dagEdges: result.dagEdges,
         swarm: result.swarm,
         title: result.title,
         closed: result.closed,
@@ -494,7 +496,10 @@ export function createBoardApiHandler({ env = process.env } = {}) {
       const reqEnv = resolveEnv(conversationId);
       const id = activeSwarmId(data.swarmId || data.swarm_id, reqEnv, { strictConversation: true, allowFallback: !conversationId });
       if (!id) throw new Error('No active swarm');
+      const requestedSession = data.sessionId || data.session_id;
+      if (requestedSession === 'legacy-main' || (requestedSession && requestedSession !== conversationId)) throw Object.assign(new Error('403 Read-only spectator mode'), { statusCode: 403 });
       const taskUpdates = data.task_updates ?? data.taskUpdates;
+      if (conversationId && taskUpdates) { const state = board.getSwarmState(id, { env: reqEnv }); for (const name of Object.keys(taskUpdates)) { const m = state.members?.[name]; if (m && (m.sessionOwner || m.lastSessionOwner) !== conversationId) throw Object.assign(new Error('403 Read-only spectator mode'), { statusCode: 403 }); } }
       const message = await board.postMessage(id, {
         text: data.text,
         sender: 'coordinator',
@@ -519,6 +524,9 @@ export function createBoardApiHandler({ env = process.env } = {}) {
       const reqEnv = resolveEnv(conversationId);
       const id = activeSwarmId(data.swarmId || data.swarm_id, reqEnv, { strictConversation: true, allowFallback: !conversationId });
       if (!id) throw new Error('No active swarm');
+      const target = board.getSwarmState(id, { env: reqEnv }).members?.[data.name];
+      const owner = target?.sessionOwner || target?.lastSessionOwner;
+      if (conversationId && owner && owner !== conversationId) throw Object.assign(new Error('403 Cross-session spectator mode is read-only'), { statusCode: 403 });
       return triggerWorkerWakeup({ swarmId: id, memberName: data.name, directMessage: data.text, env: reqEnv });
     },
     async workerAction(data = {}) {
@@ -541,14 +549,37 @@ export function createBoardApiHandler({ env = process.env } = {}) {
       if (data.action === 'close') return closeSwarmAndCleanup(id, { env: reqEnv });
       if (!Object.hasOwn(state.members, data.name) || data.name === 'coordinator') throw new Error('Unknown worker');
       const member = state.members[data.name];
+      const memberOwner = member.sessionOwner || member.lastSessionOwner || null;
+      if (conversationId && memberOwner && memberOwner !== conversationId && ['task', 'retry', 'switch', 'kill', 'confirm_dispatch'].includes(data.action)) {
+        throw Object.assign(new Error('403 Cross-session spectator mode is read-only'), { statusCode: 403 });
+      }
+      if (data.action === 'confirm_dispatch') {
+        const confirmed = await board.confirmDispatch(id, {
+          name: data.name,
+          taskId: data.taskId ?? data.task_id,
+          leaseVersion: data.leaseVersion ?? data.lease_version,
+          actor: 'coordinator',
+          actorSessionId: conversationId || state.conversationId || null,
+          requestId: data.requestId ?? data.request_id,
+          callerKey: conversationId || state.conversationId || 'coordinator',
+          env: reqEnv,
+        });
+        if (!confirmed.idempotentReplay && !isNativeAntigravityMember(member)) {
+          triggerWorkerWakeup({ swarmId: id, memberName: confirmed.name || data.name, env: reqEnv });
+        }
+        return confirmed;
+      }
       if (data.action === 'task') {
         const result = await board.updateTaskState(id, {
           name: data.name,
           taskState: data.task_state ?? data.taskState,
           note: data.note,
           blockedOn: data.blocked_on ?? data.blockedOn,
+          callerSessionId: conversationId || undefined,
+          ackStale: data.ackStale === true || data.ack_stale === true,
           env: reqEnv,
         });
+        dispatchDagEvents?.(id, result.dagEvents || [], { env: reqEnv });
         const updated = result.updated[data.name];
         if (updated?.taskState === 'cancelled') await stopWorkerProcess({ swarmId: id, memberName: data.name, env: reqEnv });
         return updated;
@@ -715,9 +746,9 @@ export function createBoardApiHandler({ env = process.env } = {}) {
     getSwarmMessages: [...common, 'before', 'beforeSeq', 'before_seq', 'rosterKey', 'limit'],
     getRaw: common,
     getWorkerDetail: [...common, 'name', 'log_limit', 'include_diff'],
-    postCoordinator: [...common, 'text', 'channel', 'task_state', 'taskState', 'blocked_on', 'blockedOn', 'task_updates', 'taskUpdates'],
+    postCoordinator: [...common, 'text', 'channel', 'sessionId', 'session_id', 'task_state', 'taskState', 'blocked_on', 'blockedOn', 'task_updates', 'taskUpdates'],
     directMessage: [...common, 'name', 'text'],
-    workerAction: [...common, 'name', 'action', 'roleSlot', 'role_slot', 'specialty', 'engine', 'variant', 'profile', 'model', 'reasoningEffort', 'reasoning_effort', 'capability', 'resetSession', 'task_state', 'taskState', 'blocked_on', 'blockedOn', 'note', 'plan', 'goal', 'tasks', 'threads'],
+    workerAction: [...common, 'name', 'action', 'roleSlot', 'role_slot', 'specialty', 'engine', 'variant', 'profile', 'model', 'reasoningEffort', 'reasoning_effort', 'capability', 'resetSession', 'task_state', 'taskState', 'blocked_on', 'blockedOn', 'note', 'plan', 'goal', 'tasks', 'threads', 'taskId', 'task_id', 'leaseVersion', 'lease_version', 'requestId', 'request_id', 'ackStale', 'ack_stale'],
     addWorker: [...common, 'name', 'department', 'roleSlot', 'role_slot', 'specialty', 'engine', 'variant', 'profile', 'extra_args', 'extraArgs', 'model', 'reasoningEffort', 'reasoning_effort', 'brief', 'workspace', 'channel', 'capability', 'no_spawn'],
   };
   const required = {
@@ -730,8 +761,8 @@ export function createBoardApiHandler({ env = process.env } = {}) {
     workerAction: ['action'],
     addWorker: ['name', 'brief'],
   };
-  const integerFields = new Set(['since', 'since_seq', 'tail', 'known', 'before', 'beforeSeq', 'before_seq', 'limit', 'log_limit']);
-  const booleanFields = new Set(['refresh', 'enabled', 'resetSession', 'include_diff', 'omitRaw', 'raw', 'rawTab', 'no_spawn', 'reset', 'force', 'isDefault', 'removeSlot']);
+  const integerFields = new Set(['since', 'since_seq', 'tail', 'known', 'before', 'beforeSeq', 'before_seq', 'limit', 'log_limit', 'leaseVersion', 'lease_version']);
+  const booleanFields = new Set(['refresh', 'enabled', 'resetSession', 'include_diff', 'omitRaw', 'raw', 'rawTab', 'no_spawn', 'reset', 'force', 'isDefault', 'removeSlot', 'ackStale', 'ack_stale']);
   const arrayFields = new Set(['extra_args', 'extraArgs', 'keywords']);
   const capabilities = new Set(['readonly', 'workspace', 'full']);
   const workspaceModes = new Set(['inherit', 'share', 'branch']);
@@ -761,9 +792,9 @@ export function createBoardApiHandler({ env = process.env } = {}) {
     if (name === 'saveCustomProvider' && input.provider === undefined) throw new Error('provider is required');
     if (name === 'setTranslator' && input.enabled === undefined) throw new Error('enabled is required');
     if (name === 'workerAction') {
-      const supported = ['export', 'plan', 'close', 'task', 'retry', 'switch', 'kill'];
+      const supported = ['export', 'plan', 'close', 'task', 'retry', 'switch', 'kill', 'confirm_dispatch'];
       if (!supported.includes(input.action)) throw new Error('Unsupported action');
-      if (['retry', 'switch', 'kill', 'task'].includes(input.action) && !input.name?.trim()) throw new Error('name is required');
+      if (['retry', 'switch', 'kill', 'task', 'confirm_dispatch'].includes(input.action) && !input.name?.trim()) throw new Error('name is required');
       if (input.action === 'task' && !(input.task_state || input.taskState)) throw new Error('task_state is required');
       if (input.action === 'plan') {
         if (input.plan !== undefined) objectValue(input.plan, 'plan');
@@ -943,7 +974,7 @@ export function createStandaloneServer({ env = process.env, api = createBoardApi
       const result = await api[route[2]]({ ...query, ...data });
       return sendJson(200, result);
     } catch (error) {
-      return sendJson(400, { error: redactSecrets(error?.message || String(error)) });
+      return sendJson([403, 409].includes(error?.statusCode) ? error.statusCode : 400, { error: redactSecrets(error?.message || String(error)) });
     }
   });
 }
@@ -951,10 +982,11 @@ async function startSidecar() {
   const env = process.env;
   const dataEnv = { ...env, BSWARM_DATA_DIR: sidecarDataRoot(env), BSWARM_HOST_DAEMON: '1' };
   const wake = createWakeWatcher({ env: dataEnv });
+  const sentinel = createSentinel({ env: dataEnv });
   if (env.BSWARM_DISABLE_PREWARM !== '1' && env.NODE_ENV !== 'test' && !env.NODE_TEST_CONTEXT) {
     setTimeout(() => { void providerModelCatalogAsync({ env: dataEnv }).catch(() => {}); }, 200).unref();
   }
-  for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => { void wake.stop(); });
+  for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => { void wake.stop(); sentinel.stop(); });
 
   const hasSidecarEnv = Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN && process.env.ANTIGRAVITY_SIDECAR_WEB_PORT);
   if (hasSidecarEnv) {
@@ -967,7 +999,7 @@ async function startSidecar() {
       registerRoutes(app, api, { SidecarResponse: Response });
       for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => { void app.close?.(); });
       const running = app.run();
-      setImmediate(() => wake.start());
+      setImmediate(() => { wake.start(); sentinel.start(); });
       await running;
       return;
     } catch (error) {
@@ -978,8 +1010,8 @@ async function startSidecar() {
   if (process.env.BSWARM_STANDALONE_PORT) {
     const server = createStandaloneServer();
     server.listen(Number(process.env.BSWARM_STANDALONE_PORT), '127.0.0.1');
-    setImmediate(() => wake.start());
-    for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => server.close());
+    setImmediate(() => { wake.start(); sentinel.start(); });
+    for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => { server.close(); sentinel.stop(); });
   }
 }
 

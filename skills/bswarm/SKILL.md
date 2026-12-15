@@ -10,7 +10,7 @@ Use three flat eager tools, `bswarm`, `bswarm_board`, and `bswarm_batch`. Low-fr
 
 ## Persistent project team
 
-1. Initialize with `bswarm({action:"init",conversation_id,repo_root,persistent:true})`. Reuse the repository team across conversations. An idle queen hands over automatically. When another queen is active, init attaches your session as a guest. Use `takeover:true` only for an intentional handover, or `fresh:true` for a separate team.
+1. Initialize with `bswarm({action:"init",conversation_id,repo_root})`. Each project has ONE fixed persistent team whose ID and title are automatically derived from the project folder name (never pass a custom per-task `title` or `fresh:true`). An idle queen hands over automatically; a closed project team reopens automatically; when another queen is active, init attaches your session as a guest (`huddle_open`). Use `takeover:true` only for an intentional handover.
 2. Assign a small, bounded brief with `bswarm({action:"add",name,callsign,brief,department,reuse_idle:true})`. Departments are `idea`, `builder`, and `inspector`. Division Lock selects configured engines and guardrails. `role_slot` or `specialty` selects a specialist. Reuse skips dirty managed builder worktrees.
 3. Native workers return `nativePrompt`. Dispatch it immediately with the host's native subagent tool. External CLI workers start automatically. Workers join and use board tools directly. Never run swarm CLI commands from workers.
 4. Workers post `[checkpoint]` with `task_state:"active"` during work. Final `[done]` deliveries enter `review`. Accept verified work using `bswarm_board({action:"post",text,accept:[name]})` or `bswarm({action:"task",names:[name],task_state:"done"})`.

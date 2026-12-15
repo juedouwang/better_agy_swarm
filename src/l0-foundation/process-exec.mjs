@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { accessSync, constants, readFileSync, readdirSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 
 const win32 = process.platform === 'win32';
@@ -147,6 +148,28 @@ function normalizeShimToken(token, isTarget, shimDir) {
   return token.includes('\\') || token.includes('/') ? path.normalize(token) : token;
 }
 
+export function resolveNodeExecutable(env = process.env) {
+  const base = path.basename(process.execPath || '').toLowerCase();
+  if (!process.versions?.electron && (base === 'node' || base === 'node.exe')) return process.execPath;
+  return resolveExecutable('node', env) || process.execPath;
+}
+
+function unwrapCodexJsEntrypoint(jsFile) {
+  if (!win32 || typeof jsFile !== 'string') return null;
+  const normalized = jsFile.replace(/\//g, '\\').toLowerCase();
+  if (!normalized.endsWith('\\@openai\\codex\\bin\\codex.js')) return null;
+  const triple = process.arch === 'arm64' ? 'aarch64-pc-windows-msvc' : 'x86_64-pc-windows-msvc';
+  const pkg = process.arch === 'arm64' ? '@openai/codex-win32-arm64' : '@openai/codex-win32-x64';
+  const candidates = [];
+  try {
+    const req = createRequire(jsFile);
+    const pkgJson = req.resolve(`${pkg}/package.json`);
+    candidates.push(path.join(path.dirname(pkgJson), 'vendor', triple, 'bin', 'codex.exe'));
+  } catch {}
+  candidates.push(path.join(path.dirname(jsFile), '..', 'vendor', triple, 'bin', 'codex.exe'));
+  return candidates.find(isFile) || null;
+}
+
 function unwrapWindowsShim(file, env, depth = 0) {
   if (depth > 2) return null;
   let content;
@@ -170,7 +193,7 @@ function unwrapWindowsShim(file, env, depth = 0) {
   let cmdLine = lines[execIndex].replace(/\s%\*\s*$/, '').trim();
   cmdLine = cmdLine.replace(/^endLocal\s*&\s*goto\s+#_undefined_#\s+2>NUL\s*\|\|\s*title\s+%COMSPEC%\s*&\s*/i, '');
   if (/[&|<>]/.test(cmdLine)) return null;
-  cmdLine = cmdLine.replace(/%dp0%/gi, () => dir).replace(/%~dp0/gi, () => dir).replace(/%_prog%/gi, () => process.execPath);
+  cmdLine = cmdLine.replace(/%dp0%/gi, () => dir).replace(/%~dp0/gi, () => dir).replace(/%_prog%/gi, () => resolveNodeExecutable(env));
   if (/%[^%]+%/.test(cmdLine)) return null;
   const tokens = tokenizeCommandLine(cmdLine);
   if (!tokens || !tokens.length) return null;
@@ -181,6 +204,10 @@ function unwrapWindowsShim(file, env, depth = 0) {
   if (/\.(?:cmd|bat)$/i.test(target)) {
     const nested = unwrapWindowsShim(target, env, depth + 1);
     return nested ? { command: nested.command, prefixArgs: [...nested.prefixArgs, ...prefixArgs] } : null;
+  }
+  if (/^node(?:\.exe)?$/i.test(path.basename(target)) && prefixArgs.length === 1) {
+    const nativeCodex = unwrapCodexJsEntrypoint(prefixArgs[0]);
+    if (nativeCodex) return { command: nativeCodex, prefixArgs: [] };
   }
   return { command: target, prefixArgs };
 }

@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertSafeId, getSwarmDir, isPathInside } from '../l0-foundation/paths.mjs';
-import { prepareSpawn, terminateChild, terminatePid } from '../l0-foundation/process-exec.mjs';
+import { prepareSpawn, resolveNodeExecutable, terminateChild, terminatePid } from '../l0-foundation/process-exec.mjs';
 import { clearStaleRecovery, readJsonSafe, writeJsonAtomic } from '../l0-foundation/fs-atomic.mjs';
 import { stripHostInternalEnv } from '../l0-foundation/redact.mjs';
 import { getSwarmState, postMessage } from '../l1-board/board.mjs';
@@ -434,7 +434,9 @@ export function spawnBatchScheduler({ swarmId, jobId, env = process.env, detache
   if (!acquired) return { started: false, pid: null, job_id: jobId };
   try {
     writeJsonAtomic(path.join(lockDir, 'owner.json'), { pid: process.pid, token, state: 'starting', started_at: new Date().toISOString() });
-    const child = spawn(process.execPath, [workerFile, swarmId, jobId], { env: stripHostInternalEnv(env), detached, stdio: 'ignore', windowsHide: true });
+    const spawnDetached = Boolean(detached && (process.platform !== 'win32' || env?.BSWARM_HOST_DAEMON !== '1'));
+    const nodeBin = resolveNodeExecutable(env);
+    const child = spawn(nodeBin, [workerFile, swarmId, jobId], { env: stripHostInternalEnv(env), detached: spawnDetached, stdio: 'ignore', windowsHide: true });
     writeJsonAtomic(path.join(lockDir, 'owner.json'), { pid: child.pid, token, started_at: new Date().toISOString() });
     child.once('error', () => { releaseSchedulerLock(lockDir, token); });
     child.unref();

@@ -904,7 +904,7 @@ export function createStandaloneServer({ env = process.env, api = createBoardApi
 }
 async function startSidecar() {
   const env = process.env;
-  const dataEnv = { ...env, BSWARM_DATA_DIR: sidecarDataRoot(env) };
+  const dataEnv = { ...env, BSWARM_DATA_DIR: sidecarDataRoot(env), BSWARM_HOST_DAEMON: '1' };
   const wake = createWakeWatcher({ env: dataEnv });
   if (env.BSWARM_DISABLE_PREWARM !== '1' && env.NODE_ENV !== 'test' && !env.NODE_TEST_CONTEXT) {
     setTimeout(() => { void providerModelCatalogAsync({ env: dataEnv }).catch(() => {}); }, 200).unref();
@@ -917,7 +917,7 @@ async function startSidecar() {
       const { SidecarApp, Response } = await import('sidecar_sdk');
       const app = new SidecarApp();
       const api = createBoardApiHandler({
-        env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: app.config.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '' },
+        env: { ...process.env, BSWARM_HOST_DAEMON: '1', ANTIGRAVITY_CONVERSATION_ID: app.config.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '' },
       });
       registerRoutes(app, api, { SidecarResponse: Response });
       for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => { void app.close?.(); });

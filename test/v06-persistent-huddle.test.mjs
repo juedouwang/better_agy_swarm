@@ -6,7 +6,8 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { getRepoIndexPath, normalizeRepoKey, getSwarmDir } from '../src/l0-foundation/paths.mjs';
+import { getRepoIndexPath, normalizeRepoKey, getSwarmDir, isSafeId, deriveProjectSwarmId, deriveProjectSwarmName } from '../src/l0-foundation/paths.mjs';
+import { prepareSpawn, resolveNodeExecutable } from '../src/l0-foundation/process-exec.mjs';
 import { CALLSIGN_POOL, pickCallsign } from '../src/l0-foundation/board-routing.mjs';
 import * as board from '../src/l1-board/board.mjs';
 import { getHeadCommit } from '../src/l1-board/worktree.mjs';
@@ -944,4 +945,96 @@ test('init defaults to persistent for repo_root, handover keeps previous session
   assert.equal(snapA.activeSwarmId, initA.swarm_id);
   assert.equal(snapB.activeSwarmId, initA.swarm_id);
   assert.equal(snapB.members.find(m => m.name === 'worker-one').sessionGroup, 'idle');
+});
+
+test('project-named singleton swarm: uses project folder as ID & title (including Chinese), auto-reopens after close, disambiguates duplicate basenames, and unwraps codex.exe directly on Windows', async t => {
+  const f = makeFixture(t);
+
+  // 1. Chinese project folder gets its exact folder name as both swarm_id and title
+  const cnRepo = path.join(f.temp, '自学习缺陷检测');
+  mkdirSync(cnRepo, { recursive: true });
+  f.git(['init'], cnRepo);
+  f.git(['config', 'user.name', 'Tester'], cnRepo);
+  f.git(['config', 'user.email', 'tester@localhost'], cnRepo);
+  writeFileSync(path.join(cnRepo, 'main.py'), 'print("ok")\n');
+  f.git(['add', '.'], cnRepo);
+  f.git(['commit', '-m', 'init cn'], cnRepo);
+
+  assert.equal(isSafeId('自学习缺陷检测'), true);
+  assert.equal(isSafeId('ar眼镜职业规划'), true);
+  assert.equal(deriveProjectSwarmName(cnRepo), '自学习缺陷检测');
+  assert.equal(deriveProjectSwarmId(cnRepo), '自学习缺陷检测');
+
+  const init1 = await f.callOk('bswarm', {
+    action: 'init',
+    title: 'Ad-hoc Task Title Should Not Override Project Name',
+    repo_root: cnRepo,
+    conversation_id: 'conv-cn-1',
+  });
+  assert.equal(init1.created, true);
+  assert.equal(init1.persistent, true);
+  assert.equal(init1.swarm_id, '自学习缺陷检测');
+  assert.equal(init1.title, '自学习缺陷检测');
+
+  // Share worktree on a Chinese-named project swarm uses an ASCII-safe git branch!
+  const addShare = await f.callOk('bswarm', {
+    action: 'add',
+    swarm_id: init1.swarm_id,
+    name: 'cn-builder',
+    department: 'builder',
+    engine: 'antigravity',
+    workspace: 'share',
+    brief: 'Build feature on Chinese repo',
+    conversation_id: 'conv-cn-1',
+  });
+  assert.equal(addShare.added_count, 1);
+  const cnState = board.getSwarmState(init1.swarm_id, { env: f.env });
+  assert.match(cnState.members['cn-builder'].branch, /^bswarm\/[a-z0-9._-]+\/cn-builder$/);
+
+  // 2. Even if someone closes the project swarm, a new conversation in the same project auto-reopens the SAME fixed swarm (never forks a 2nd UUID!)
+  await f.callOk('bswarm', { action: 'close', swarm_id: init1.swarm_id, conversation_id: 'conv-cn-1' });
+  const init2 = await f.callOk('bswarm', {
+    action: 'init',
+    title: 'Another Random Title',
+    repo_root: cnRepo,
+    conversation_id: 'conv-cn-2',
+  });
+  assert.equal(init2.created, false);
+  assert.equal(init2.mode, 'reopened');
+  assert.equal(init2.swarm_id, '自学习缺陷检测');
+  assert.equal(init2.title, '自学习缺陷检测');
+  assert.equal(board.getSwarmState('自学习缺陷检测', { env: f.env }).closed, false);
+
+  // 3. Two different folders on disk with the same basename get disambiguated cleanly without collision
+  const dupA = path.join(f.temp, 'dir-a', 'demo-app');
+  const dupB = path.join(f.temp, 'dir-b', 'demo-app');
+  mkdirSync(dupA, { recursive: true });
+  mkdirSync(dupB, { recursive: true });
+  const initDupA = await f.callOk('bswarm', { action: 'init', repo_root: dupA, conversation_id: 'conv-dup-a' });
+  const initDupB = await f.callOk('bswarm', { action: 'init', repo_root: dupB, conversation_id: 'conv-dup-b' });
+  assert.equal(initDupA.swarm_id, 'demo-app');
+  assert.equal(initDupA.title, 'demo-app');
+  assert.notEqual(initDupB.swarm_id, initDupA.swarm_id);
+  assert.match(initDupB.swarm_id, /^demo-app-[a-f0-9]{6}$/);
+  assert.equal(initDupB.title, 'demo-app');
+
+  // 4. Windows direct native codex.exe unwrap avoids intermediate node codex.js wrapper (which omits windowsHide)
+  assert.ok(resolveNodeExecutable(f.env));
+  if (process.platform === 'win32') {
+    const fakeNpm = path.join(f.temp, 'fake-npm');
+    const triple = process.arch === 'arm64' ? 'aarch64-pc-windows-msvc' : 'x86_64-pc-windows-msvc';
+    const pkgDir = path.join(fakeNpm, 'node_modules', '@openai', process.arch === 'arm64' ? 'codex-win32-arm64' : 'codex-win32-x64');
+    const codexBinDir = path.join(fakeNpm, 'node_modules', '@openai', 'codex', 'bin');
+    const nativeExe = path.join(pkgDir, 'vendor', triple, 'bin', 'codex.exe');
+    mkdirSync(path.dirname(nativeExe), { recursive: true });
+    mkdirSync(codexBinDir, { recursive: true });
+    writeFileSync(path.join(pkgDir, 'package.json'), '{"name":"fake-codex-bin"}');
+    writeFileSync(nativeExe, 'stub');
+    writeFileSync(path.join(codexBinDir, 'codex.js'), '// stub\n');
+    writeFileSync(path.join(fakeNpm, 'codex.cmd'), '@echo off\r\n"%_prog%" "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n');
+    const prepared = prepareSpawn(path.join(fakeNpm, 'codex.cmd'), ['--version'], f.env);
+    assert.equal(prepared.command.toLowerCase(), nativeExe.toLowerCase());
+    assert.deepEqual(prepared.args, ['--version']);
+    assert.equal(prepared.options.windowsHide, true);
+  }
 });

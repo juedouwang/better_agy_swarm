@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { getSwarmDir, getDataRoot, getConcurrencyRoot, isSafeMemberName } from '../l0-foundation/paths.mjs';
 import { writeJsonAtomic, appendJsonl, readJsonSafe, readJsonl, clearStaleRecovery } from '../l0-foundation/fs-atomic.mjs';
-import { prepareSpawn, terminateChild, terminatePid, withPrependedPath } from '../l0-foundation/process-exec.mjs';
+import { prepareSpawn, resolveNodeExecutable, terminateChild, terminatePid, withPrependedPath } from '../l0-foundation/process-exec.mjs';
 import { redactSecrets, stripHostInternalEnv } from '../l0-foundation/redact.mjs';
 import { summarizeError } from '../l0-foundation/error-summary.mjs';
 import { TERMINAL_TURN_STATES, isCheckpoint, isDone } from '../l0-foundation/board-routing.mjs';
@@ -469,9 +469,11 @@ export function triggerWorkerWakeup({ swarmId, memberName, env = process.env, de
   writeJsonAtomic(path.join(loc.queue, `${process.hrtime.bigint().toString().padStart(24, '0')}-${randomUUID()}.json`), { directMessage, timestamp: new Date().toISOString() });
   const owner = readJsonSafe(path.join(loc.lock, 'owner.json'));
   if (alive(owner?.pid)) return { queued: true, spawned: false };
-  const child = spawn(process.execPath, [workerFile, swarmId, memberName], {
+  const spawnDetached = Boolean(detached && (process.platform !== 'win32' || env?.BSWARM_HOST_DAEMON !== '1'));
+  const nodeBin = resolveNodeExecutable(env);
+  const child = spawn(nodeBin, [workerFile, swarmId, memberName], {
     env,
-    detached,
+    detached: spawnDetached,
     stdio: 'ignore',
     windowsHide: true,
   });
@@ -801,19 +803,20 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
             const workerMcpArgs = [workerMcpFile, '--data-dir', dataRoot, '--swarm', swarmId, '--as', memberName];
             const hasWorkerMcp = !isListener && (adapterKind === 'claude' || adapterKind === 'codex');
             let workerMcp = null;
+            const nodeBin = resolveNodeExecutable(env);
             if (!isListener && adapterKind === 'claude') {
               mcpConfigPath = loc.mcpConfig;
               writeJsonAtomic(mcpConfigPath, {
                 mcpServers: {
                   bswarm: {
-                    command: process.execPath,
+                    command: nodeBin,
                     args: workerMcpArgs,
                     env: { BSWARM_TURN_ID: turnId },
                   },
                 },
               });
             } else if (!isListener && adapterKind === 'codex') {
-              workerMcp = { command: process.execPath, args: [...workerMcpArgs, '--turn-id', turnId] };
+              workerMcp = { command: nodeBin, args: [...workerMcpArgs, '--turn-id', turnId] };
             }
             const existingListenerChat = isListener && !direct ? readJsonl(loc.listenerChat).slice(-3) : [];
             const prompt = direct?.directMessage != null
@@ -1054,8 +1057,9 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
         });
         for (const request of consumed) try { unlinkSync(request.file); } catch {}
         if (!direct && !isListener) {
-          wakeMentionedWorkers(swarmId, board.readMessages(swarmId, { sinceSeq: beforeSeq, all: true, env }).filter(message => message.sender === memberName && (!message.turnId || message.turnId === turnId)), env);
-          await maybeTriggerTranslator(swarmId, env).catch(() => {});
+          const peerWakeEnv = { ...env, BSWARM_HOST_DAEMON: '0' };
+          wakeMentionedWorkers(swarmId, board.readMessages(swarmId, { sinceSeq: beforeSeq, all: true, env }).filter(message => message.sender === memberName && (!message.turnId || message.turnId === turnId)), peerWakeEnv);
+          await maybeTriggerTranslator(swarmId, peerWakeEnv).catch(() => {});
         }
         completed++;
         if (!stillThisTurn || (isListener && failed)) {
@@ -1092,7 +1096,7 @@ export async function runWorkerLoop({ swarmId, memberName, env = process.env, tu
     if (!swarm.closed && external(member) && !member.activeTurnId) {
       const pendingDirect = queued(loc.queue).some(request => request.directMessage != null);
       if (pendingDirect || (isAutoWakeEligible(member) && (queued(loc.queue).length || unread(swarmId, member, env, swarm).length))) {
-        triggerWorkerWakeup({ swarmId, memberName, env });
+        triggerWorkerWakeup({ swarmId, memberName, env: { ...env, BSWARM_HOST_DAEMON: '0' } });
       }
     }
   }
@@ -1388,9 +1392,11 @@ export async function maybeTriggerTranslator(swarmId, env = process.env, { allow
   if (!untranslatedMessages(swarmId, env, seenSeqs).length) return { queued: false, spawned: false };
   const owner = readJsonSafe(path.join(loc.lock, 'owner.json'));
   if (alive(owner?.pid)) return { queued: true, spawned: false };
-  const child = spawn(process.execPath, [workerFile, swarmId, '__translator__', ...(force ? ['--force'] : [])], {
+  const spawnDetached = Boolean(process.platform !== 'win32' || env?.BSWARM_HOST_DAEMON !== '1');
+  const nodeBin = resolveNodeExecutable(env);
+  const child = spawn(nodeBin, [workerFile, swarmId, '__translator__', ...(force ? ['--force'] : [])], {
     env,
-    detached: true,
+    detached: spawnDetached,
     stdio: 'ignore',
     windowsHide: true,
   });

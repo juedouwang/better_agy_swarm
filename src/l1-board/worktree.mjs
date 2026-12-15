@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -115,7 +116,9 @@ function assertWorkspaceTarget({ root, mode, swarmId, memberName, env }) {
       || isPathInside(workspace, root)) throw new Error('Unsafe workspace repository boundary');
   mkdirSync(path.dirname(workspace), { recursive: true });
   if (!isPathInside(worktreesRoot, workspace) || existsSync(workspace)) throw new Error('Workspace path already exists or escapes root');
-  return { worktreesRoot, workspace, branch: `bswarm/${swarmId.slice(0, 8)}/${memberName}` };
+  const asciiSlug = swarmId.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[._-]+|[._-]+$/g, '').slice(0, 8);
+  const branchTag = asciiSlug || createHash('sha256').update(swarmId).digest('hex').slice(0, 8);
+  return { worktreesRoot, workspace, branch: `bswarm/${branchTag}/${memberName}` };
 }
 
 export function isGitRepo(dir) {

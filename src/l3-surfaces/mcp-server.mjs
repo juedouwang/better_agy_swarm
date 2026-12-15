@@ -6,7 +6,7 @@ import * as board from '../l1-board/board.mjs';
 import * as batchStore from '../l1-board/batch-store.mjs';
 import { waitForBoardEvent } from '../l1-board/waiter.mjs';
 import { provisionWorkspaceAsync, cleanupWorkspace, getWorkspaceDiff, refreshCleanWorktree } from '../l1-board/worktree.mjs';
-import { getSwarmDir, isMainModule, isSafeMemberName, assertSafeId, isPathInside } from '../l0-foundation/paths.mjs';
+import { getSwarmDir, isMainModule, isSafeMemberName, assertSafeId, isPathInside, deriveProjectSwarmName } from '../l0-foundation/paths.mjs';
 import { TASK_STATES, DEPARTMENTS } from '../l0-foundation/board-routing.mjs';
 import { providerSummary, resolveEngineAndVariant } from '../l2-providers/registry.mjs';
 import { divisionSummary, enforceDivisionPolicy } from '../l2-providers/divisions.mjs';
@@ -331,19 +331,31 @@ export function createMcpHandler({ env = process.env } = {}) {
       id = undefined;
       existing = null;
     }
-    if (!existing && !args.swarm_id && !args.fresh && args.persistent !== false && args.repo_root) {
-      const repoSwarm = board.findPersistentSwarmByRepo(args.repo_root, { env });
-      if (repoSwarm?.persistent && !repoSwarm.closed) {
+    const wantPersistent = args.persistent !== undefined ? Boolean(args.persistent) : Boolean(compact && args.repo_root && !args.fresh && !args.swarm_id);
+    const projectTitle = args.repo_root ? deriveProjectSwarmName(args.repo_root) : '';
+    if (!existing && !args.swarm_id && !args.fresh && wantPersistent && args.repo_root) {
+      const repoSwarm = board.findPersistentSwarmByRepo(args.repo_root, { env, includeClosed: true });
+      if (repoSwarm?.persistent) {
         if (!conversationId) throw new Error('conversation_id is required for persistent swarm attachment');
-        const mainBusy = board.isMainQueenBusy(repoSwarm, { excludeConversationId: conversationId });
-        const handover = !mainBusy || args.takeover === true || repoSwarm.conversationId === conversationId;
-        const swarm = await (handover
-          ? board.handoverCoordinator(repoSwarm.swarmId, { conversationId, env })
-          : board.attachSession(repoSwarm.swarmId, { conversationId, label: args.title || null, env }));
-        const latest = board.getSwarmState(repoSwarm.swarmId, { env });
+        let mode;
+        if (repoSwarm.closed) {
+          await board.reopenSwarm(repoSwarm.swarmId, { conversationId, env });
+          mode = 'reopened';
+        } else {
+          const mainBusy = board.isMainQueenBusy(repoSwarm, { excludeConversationId: conversationId });
+          const handover = !mainBusy || args.takeover === true || repoSwarm.conversationId === conversationId;
+          await (handover
+            ? board.handoverCoordinator(repoSwarm.swarmId, { conversationId, env })
+            : board.attachSession(repoSwarm.swarmId, { conversationId, label: args.title || null, env }));
+          mode = handover ? 'handover' : 'attached_conflict';
+        }
+        let latest = board.getSwarmState(repoSwarm.swarmId, { env });
+        if (projectTitle && !latest.title) {
+          latest = await board.setTitle(latest.swarmId, { title: projectTitle, env });
+        }
         const providers = providerSummary({ repoRoot: latest.repoRoot, env, includeUnavailable: true });
         return {
-          mode: handover ? 'handover' : 'attached_conflict', created: false,
+          mode, created: false,
           swarm_id: latest.swarmId, title: latest.title, persistent: true,
           idle_members: board.findIdleMembers(latest, {}).map(m => m.name),
           active_huddles: Object.values(latest.channels || {}).filter(ch => ch.kind === 'huddle' && !ch.archived),
@@ -351,7 +363,7 @@ export function createMcpHandler({ env = process.env } = {}) {
           open_board: '[Better Swarm](sidecar://better-agy-swarm/board/)',
           divisions: compactDivisions(divisionSummary({ repoRoot: latest.repoRoot, env, providers })),
           ready_engines: providers.filter(p => p.enabled !== false && (p.native || p.available)).map(p => p.id),
-          ...(!handover ? {
+          ...(mode === 'attached_conflict' ? {
             queen_conversation_id: repoSwarm.conversationId,
             busy_members: Object.values(latest.members).filter(board.isMemberBusy).map(m => m.name),
             hint: 'Main queen is active in another session; open a lightweight huddle with action="huddle_open" or pass takeover=true.',
@@ -366,6 +378,7 @@ export function createMcpHandler({ env = process.env } = {}) {
         swarm_id: existing.swarmId,
         title: existing.title || '',
         created: false,
+        persistent: Boolean(existing.persistent),
         open_board: '[Better Swarm](sidecar://better-agy-swarm/board/)',
         divisions: compactDivisions(divisions),
         ready_engines: providers.filter(p => p.enabled !== false && (p.native || p.available)).map(p => p.id),
@@ -374,10 +387,13 @@ export function createMcpHandler({ env = process.env } = {}) {
     if (!existing && !args.swarm_id && !conversationId) {
       throw new Error('conversation_id is required when creating a new swarm without swarm_id (pass your current conversation ID so the Sidecar board and wakeups stay bound to this conversation).');
     }
-    const wantPersistent = args.persistent !== undefined ? Boolean(args.persistent) : Boolean(args.repo_root && !args.fresh && !args.swarm_id);
+    if (!existing && !id && wantPersistent && args.repo_root) {
+      id = board.allocateProjectSwarmId(args.repo_root, { env });
+    }
+    const resolvedTitle = wantPersistent && projectTitle ? projectTitle : args.title;
     let swarm = existing
-      ? (args.title !== undefined ? await board.setTitle(id, { title: args.title, env }) : existing)
-      : await board.createSwarm({ swarmId: id, title: args.title, repoRoot: args.repo_root, conversationId, persistent: wantPersistent, env });
+      ? (!existing.persistent && args.title !== undefined ? await board.setTitle(id, { title: args.title, env }) : existing)
+      : await board.createSwarm({ swarmId: id, title: resolvedTitle, repoRoot: args.repo_root, conversationId, persistent: wantPersistent, env });
     if (existing && conversationId && !existing.conversationId && !existing.closed) {
       await board.joinMember(swarm.swarmId, { name: 'coordinator', conversationId, env });
       swarm = board.getSwarmState(swarm.swarmId, { env });
@@ -1042,7 +1058,7 @@ export function createMcpHandler({ env = process.env } = {}) {
   };
 }
 if (isMainModule(import.meta.url)) {
-  const handler = createMcpHandler();
+  const handler = createMcpHandler({ env: { ...process.env, BSWARM_HOST_DAEMON: '1' } });
   const input = createInterface({ input: createReadStream(null, { fd: 0, autoClose: false }), crlfDelay: Infinity });
   input.on('line', async line => {
     if (!line.trim()) return;

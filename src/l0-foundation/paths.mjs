@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { realpathSync, lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -14,8 +15,40 @@ export function isMainModule(url, entry = process.argv[1]) {
   catch (error) { if (error.code === 'ENOENT') return false; throw error; }
 }
 
+const WINDOWS_RESERVED_ID_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const FORBIDDEN_ID_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function isSafeId(id) {
-  return typeof id === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(id) && !id.includes('..') && !/\s/.test(id);
+  if (typeof id !== 'string' || !id || id.length > 64) return false;
+  if (/[A-Z]/.test(id) || id.includes('..') || /[\s/\\<>:"|?*\x00-\x1f\x7f]/.test(id)) return false;
+  if (id.startsWith('.') || id.endsWith('.') || id.startsWith('-')) return false;
+  if (WINDOWS_RESERVED_ID_RE.test(id)) return false;
+  return /^[\p{Ll}\p{Lo}\p{N}][\p{Ll}\p{Lo}\p{N}._-]{0,63}$/u.test(id);
+}
+
+export function deriveProjectSwarmName(repoRoot) {
+  if (!repoRoot || typeof repoRoot !== 'string') return '';
+  let resolved;
+  try { resolved = realpathSync(repoRoot); } catch { resolved = path.resolve(repoRoot); }
+  return path.basename(resolved).trim();
+}
+
+export function deriveProjectSwarmId(repoRoot, { disambiguate = false } = {}) {
+  const key = normalizeRepoKey(repoRoot);
+  const hash = createHash('sha256').update(key).digest('hex').slice(0, 6);
+  const rawName = deriveProjectSwarmName(repoRoot).toLowerCase();
+  let slug = rawName
+    .replace(/[\s/\\<>:"|?*\x00-\x1f\x7f]+/g, '-')
+    .replace(/[^\p{Ll}\p{Lo}\p{N}._-]+/gu, '-')
+    .replace(/\.{2,}/g, '.')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[._-]+|[._-]+$/g, '');
+  if (!slug || WINDOWS_RESERVED_ID_RE.test(slug) || FORBIDDEN_ID_KEYS.has(slug)) {
+    slug = `project-${hash}`;
+  }
+  const base = slug.slice(0, disambiguate ? 56 : 64).replace(/[._-]+$/g, '') || `project-${hash}`;
+  const candidate = disambiguate ? `${base}-${hash}` : base;
+  return isSafeId(candidate) ? candidate : `project-${hash}`;
 }
 
 export function assertSafeId(id) {

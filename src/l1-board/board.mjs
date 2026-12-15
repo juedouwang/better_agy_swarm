@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, realpathSync, appendFileSync } from 'node:fs';
 import path from 'node:path';
-import { getSwarmDir, getSwarmsRoot, getConvIndexPath, getRepoIndexPath, normalizeRepoKey, assertSafeId, isSafeId, isSafeMemberName } from '../l0-foundation/paths.mjs';
+import { getSwarmDir, getSwarmsRoot, getConvIndexPath, getRepoIndexPath, normalizeRepoKey, deriveProjectSwarmId, assertSafeId, isSafeId, isSafeMemberName } from '../l0-foundation/paths.mjs';
 import { writeJsonAtomic, appendJsonl, readJsonSafe, readJsonl, repairJsonlTailAndReadLast, withDirLock } from '../l0-foundation/fs-atomic.mjs';
 import {
   pickCallsign, resolveRecipients, isDone, isCheckpoint, extractRefs, isMessageVisibleTo,
@@ -648,13 +648,34 @@ function registerRepo(state, env) {
     writeJsonAtomic(file, index);
   });
 }
-export function findPersistentSwarmByRepo(repoRoot, { env = process.env } = {}) {
+export function allocateProjectSwarmId(repoRoot, { env = process.env } = {}) {
+  const primary = deriveProjectSwarmId(repoRoot);
+  const existing = readJsonSafe(statePath(primary, env));
+  if (!isPlainObject(existing)) return primary;
+  if (existing.repoRoot && normalizeRepoKey(existing.repoRoot) === normalizeRepoKey(repoRoot)) return primary;
+  return deriveProjectSwarmId(repoRoot, { disambiguate: true });
+}
+export function findPersistentSwarmByRepo(repoRoot, { env = process.env, includeClosed = false } = {}) {
   if (!repoRoot) return null;
+  const repoKey = normalizeRepoKey(repoRoot);
   const index = readJsonSafe(getRepoIndexPath(env), {});
-  const id = isPlainObject(index) ? index[normalizeRepoKey(repoRoot)] : null;
-  if (!isSafeId(id)) return null;
-  const state = readJsonSafe(statePath(id, env));
-  return isPlainObject(state) && state.persistent === true && !state.closed ? state : null;
+  const indexedId = isPlainObject(index) ? index[repoKey] : null;
+  const candidates = [
+    ...(isSafeId(indexedId) ? [indexedId] : []),
+    deriveProjectSwarmId(repoRoot),
+    deriveProjectSwarmId(repoRoot, { disambiguate: true }),
+  ];
+  const seen = new Set();
+  for (const id of candidates) {
+    if (!isSafeId(id) || seen.has(id)) continue;
+    seen.add(id);
+    const state = readJsonSafe(statePath(id, env));
+    if (!isPlainObject(state) || state.persistent !== true) continue;
+    if (state.repoRoot && normalizeRepoKey(state.repoRoot) !== repoKey) continue;
+    if (!includeClosed && state.closed) continue;
+    return state;
+  }
+  return null;
 }
 export function isMemberBusy(member) {
   return Boolean(member && member.role !== 'coordinator' && member.status !== 'killed'

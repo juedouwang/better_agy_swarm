@@ -803,7 +803,9 @@
       const meta = STATE_META[state] || STATE_META.queued;
       const owners = Array.isArray(ws.owners) && ws.owners.length ? ws.owners : [ws.id];
       const primary = owners[0];
-      const canAccept = state === 'review' && !snap.closed;
+      const ownerMem = byName.get(primary);
+      const foreignOwner = Boolean(snap?.conversationId && ownerMem?.sessionOwner && ownerMem.sessionOwner !== snap.conversationId);
+      const canAccept = state === 'review' && !snap.closed && !foreignOwner && !ownerMem?.upstreamStale;
       const blockedLine = state === 'blocked' && ws.blocked_on ? `等待 @${ws.blocked_on}` : '';
       const cleanNote = blockedLine || cleanSnippet(ws.note, 110);
       const showStateTag = state !== 'done';
@@ -1724,6 +1726,37 @@
         </g>`;
       });
 
+      const rawDagEdges = Array.isArray(snap?.dagEdges) ? snap.dagEdges : [];
+      const dagArrows = isPeerMode ? [] : rawDagEdges.map((edge, idx) => {
+        if (!edge || !edge.from || !edge.to || edge.from === edge.to) return '';
+        const pFrom = pos.get(edge.from);
+        const pTo = pos.get(edge.to);
+        if (!pFrom || !pTo) return '';
+        const stale = Boolean(edge.upstreamStale);
+        if (isIssuesMode && !stale && !issueSet.has(edge.from) && !issueSet.has(edge.to)) return '';
+        linkAdj(edge.from, edge.to);
+        const isSel = isPairSelected(focus, edge.from, edge.to) || focusTouches(edge.from) || focusTouches(edge.to);
+        const dx = pTo.x - pFrom.x;
+        const dy = pTo.y - pFrom.y;
+        const dist = Math.hypot(dx, dy) || 1;
+        const bend = (idx % 2 === 0 ? 1 : -1) * Math.min(34, Math.max(18, hexR * 0.42));
+        const mx = (pFrom.x + pTo.x) / 2 - (dy / dist) * bend;
+        const my = (pFrom.y + pTo.y) / 2 + (dx / dist) * bend;
+        const startPt = clipToNodeBox({ x: mx, y: my }, pFrom, dims.cardHalfW || 58, cardHalfH);
+        const endPt = clipToNodeBox({ x: mx, y: my }, pTo, dims.cardHalfW || 58, cardHalfH);
+        const stroke = stale ? 'var(--sw-warning)' : 'var(--sw-primary)';
+        const sw = isSel ? 2.15 : 1.55;
+        const op = isSel ? 0.96 : (stale ? 0.88 : 0.68);
+        const marker = stale ? 'url(#hv-arrow-dag-stale)' : 'url(#hv-arrow-dag)';
+        const pathD = `M${startPt.x.toFixed(1)},${startPt.y.toFixed(1)} Q${mx.toFixed(1)},${my.toFixed(1)} ${endPt.x.toFixed(1)},${endPt.y.toFixed(1)}`;
+        const titleTxt = `@${edge.from} → @${edge.to}${edge.after ? ` (after:${edge.after})` : ''}${stale ? ' · 上游已返工' : ''}`;
+        return `<g class="hv-edge hv-dag-edge${stale ? ' is-stale' : ''}${isSel ? ' is-selected' : ''}" data-edge-a="${esc(edge.from)}" data-edge-b="${esc(edge.to)}" data-dag-edge="1">
+          <title>${esc(titleTxt)}</title>
+          <path d="${pathD}" fill="none" stroke="transparent" stroke-width="12"/>
+          <path class="hv-edge-vis" d="${pathD}" fill="none" stroke="${stroke}" stroke-opacity="${op}" stroke-width="${sw}" stroke-dasharray="5 3.5" marker-end="${marker}"/>
+        </g>`;
+      }).filter(Boolean);
+
       const calloutW = narrow ? 284 : 356;
       const calloutX = narrow ? 12 : (cx - calloutW / 2);
       const calloutCx = calloutX + calloutW / 2;
@@ -1772,6 +1805,8 @@
         ${auraDefs.join('')}
         <marker id="hv-dot-peer" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="4.5" markerHeight="4.5"><circle cx="4" cy="4" r="2.8" fill="var(--sw-peer)"/></marker>
         <marker id="hv-arrow-wait" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse"><path d="M0,1 L10,5 L0,9 z" fill="var(--sw-honey)"/></marker>
+        <marker id="hv-arrow-dag" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse"><path d="M0,1 L10,5 L0,9 z" fill="var(--sw-primary)"/></marker>
+        <marker id="hv-arrow-dag-stale" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse"><path d="M0,1 L10,5 L0,9 z" fill="var(--sw-warning)"/></marker>
       </defs>
       <rect width="${w}" height="${h}" fill="url(#hv-hex-grid)" pointer-events="none"/>
       ${auraShapes.join('')}
@@ -1780,6 +1815,7 @@
       ${sessionArcs.join('')}
       ${peerArcs.join('')}
       ${pulsePaths.join('')}
+      ${dagArrows.join('')}
       ${depArrows.join('')}
       ${emptyModeCallout}
       <text x="${w - 14}" y="15" text-anchor="end" fill="currentColor" opacity="0.52" font-size="10.5" font-family="var(--sw-mono)" font-weight="500">${svgStatusText}</text>`;
@@ -1809,7 +1845,9 @@
         );
         const tierCls = dims.tier > 1 ? ` is-tier-${dims.tier}` : '';
         const sessionCls = isIdlePool ? ' is-standby' : ' is-in-session';
-        btn.className = `hv-bee ${st} sz-m${tierCls}${sessionCls}${isSel ? ' is-selected' : ''}${isCoord ? ' is-queen' : ''}${isDimmed ? ' is-dimmed' : ''}`;
+        const isLead = !isCoord && Boolean(m.leadChannel);
+        const isStale = !isCoord && Boolean(m.upstreamStale);
+        btn.className = `hv-bee ${st} sz-m${tierCls}${sessionCls}${isSel ? ' is-selected' : ''}${isCoord ? ' is-queen' : ''}${isLead ? ' is-lead' : ''}${isStale ? ' is-stale' : ''}${isDimmed ? ' is-dimmed' : ''}`;
         btn.dataset.n = m.name;
         btn.setAttribute('data-n', m.name);
         btn.dataset.session = sg;
@@ -1827,18 +1865,25 @@
         const deptInfo = !isCoord && m.department && DEPT_META[m.department] ? DEPT_META[m.department] : null;
         const specialty = !isCoord ? m.slotLabel : '';
         const callsign = isCoord ? 'Queen' : (m.callsign || m.name);
-        const titleParts = [callsign, `@${m.name}`, sMeta?.label || '空闲待命', deptInfo?.label, specialty, stText, subText].filter(Boolean);
+        const titleParts = [
+          callsign, `@${m.name}`, isLead ? `工头 #${m.leadChannel}` : '', isStale ? '上游已返工' : '',
+          sMeta?.label || '空闲待命', deptInfo?.label, specialty, stText, subText,
+        ].filter(Boolean);
         if (m.boundaryNote || rec.note) titleParts.push(cleanSnippet(m.boundaryNote || rec.note, 80));
         btn.title = titleParts.join(' · ');
 
         const spriteSz = dims.tier === 1 ? 'sm' : 'xs';
-        const hexSvg = `<svg class="hv-hex-bg" viewBox="0 0 112 128" preserveAspectRatio="xMidYMid meet" aria-hidden="true"><path class="hv-hex-glow" d="${NODE_HEX_OUTER}" fill="none"/><path class="hv-hex-poly" d="${NODE_HEX_OUTER}"/>${isCoord ? `<path class="hv-hex-inner" d="${NODE_HEX_INNER}" fill="none"/>` : ''}</svg>`;
+        const hexSvg = `<svg class="hv-hex-bg" viewBox="0 0 112 128" preserveAspectRatio="xMidYMid meet" aria-hidden="true"><path class="hv-hex-glow" d="${NODE_HEX_OUTER}" fill="none"/><path class="hv-hex-poly" d="${NODE_HEX_OUTER}"/>${isCoord ? `<path class="hv-hex-inner" d="${NODE_HEX_INNER}" fill="none"/>` : (isLead ? `<path class="hv-hex-lead" d="${NODE_HEX_INNER}" fill="none"/>` : '')}</svg>`;
         const deptAttr = deptInfo ? ` data-dept="${esc(deptInfo.short)}"` : '';
+        const leadBadgeHtml = isLead ? '<span class="hv-lead-badge">工头</span>' : '';
+        const dotsHtml = isStale
+          ? '<span class="hv-bee-dots"><i class="hv-st-dot" aria-hidden="true"></i><i class="hv-stale-dot" title="上游已返工" aria-hidden="true"></i></span>'
+          : '<i class="hv-st-dot" aria-hidden="true"></i>';
         btn.style.left = `${((p.x / w) * 100).toFixed(2)}%`;
         btn.style.top = `${((p.y / h) * 100).toFixed(2)}%`;
         btn.style.width = wPct;
         btn.style.height = hPct;
-        btn.innerHTML = `${hexSvg}<span class="hv-bee-inner is-minimal"${deptAttr}><span class="hv-bee-av">${spriteHtml(m, isIdlePool ? 'done' : st, spriteSz)}</span><span class="hv-bee-name">${esc(callsign)}</span><i class="hv-st-dot" aria-hidden="true"></i></span>`;
+        btn.innerHTML = `${hexSvg}<span class="hv-bee-inner is-minimal"${deptAttr}>${leadBadgeHtml}<span class="hv-bee-av">${spriteHtml(m, isIdlePool ? 'done' : st, spriteSz)}</span><span class="hv-bee-name">${esc(callsign)}</span>${dotsHtml}</span>`;
         beesEl.appendChild(btn);
       }
     }
@@ -1931,7 +1976,8 @@
       const rec = stInfo.members[name] || {};
       const st = rec.visualState || 'idle';
       const stLbl = st === 'wait' && rec.blockedOn ? `等待 @${rec.blockedOn}` : (isCoord ? '协调中枢' : (BEE_LABEL[st] || st));
-      const canAccept = !isCoord && stInfo.live && !m.killed && !snap?.closed && ['review', 'blocked'].includes(rec.taskState);
+      const foreignOwner = Boolean(snap?.conversationId && m.sessionOwner && m.sessionOwner !== snap.conversationId);
+      const canAccept = !isCoord && stInfo.live && !m.killed && !snap?.closed && !foreignOwner && !m.upstreamStale && ['review', 'blocked'].includes(rec.taskState);
       const stripEvents = evidence.stripMap.get(name) || [];
 
       const memberEntries = evidence.timeline.filter(item => {
@@ -1949,6 +1995,8 @@
       const sessLabel = rawSessLbl || (sg === 'idle' ? '空闲待命' : (sMeta?.label || ''));
       const sessRgb = m.sessionRgb || (sg === 'idle' ? 'var(--sw-session-idle-rgb)' : (sMeta?.rgb || 'var(--sw-session-amber-rgb)'));
       if (!isCoord) {
+        if (m.leadChannel) summaryParts.push(`<span class="mb-role-pill is-lead">工头 #${esc(m.leadChannel)}</span>`);
+        if (m.upstreamStale) summaryParts.push('<span class="bs-tag warn">上游已返工</span>');
         if (deptInfo) summaryParts.push(`<span class="hv-dept-tag is-${deptInfo.cls}">${esc(deptInfo.short)}</span>`);
         if (m.slotLabel) summaryParts.push(`<span class="bs-slot-badge">${esc(m.slotLabel)}</span>`);
         const sub = m.variant || ENGINE_LABEL[m.engine] || m.engine || '';

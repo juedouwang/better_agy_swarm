@@ -60,27 +60,49 @@
       </section>
 
       <section id="tab-feed" class="pane" role="tabpanel" aria-labelledby="nav-feed" hidden>
-        <div id="feed-filter-bar" class="feed-filter-bar" hidden>
-          <div id="feed-filter-segs" class="segments" role="group" aria-label="消息筛选">
-            <button id="feed-filter-all" type="button" data-feed-filter="all" aria-pressed="true">全部 <span id="cnt-feed-all" class="seg-cnt">0</span></button>
-            <button id="feed-filter-milestones" type="button" data-feed-filter="milestones" aria-pressed="false">关键进展 <span id="cnt-feed-milestones" class="seg-cnt">0</span></button>
-            <button id="feed-filter-issues" type="button" data-feed-filter="issues" aria-pressed="false">阻塞与异常 <span id="cnt-feed-issues" class="seg-cnt">0</span></button>
-          </div>
-          <div class="feed-translator-bar">
-            <div id="feed-view-mode" class="segments feed-lang-segs" role="group" aria-label="消息语言视图" hidden>
-              <button type="button" data-feed-lang="translated" aria-pressed="true">译文</button>
-              <button type="button" data-feed-lang="original" aria-pressed="false">原文</button>
+        <div id="mb-workspace" class="mb-workspace">
+          <aside id="mb-rail" class="mb-rail" aria-label="会话列表"></aside>
+          <div class="mb-stage">
+            <div id="mb-conv-picker" class="mb-conv-picker"></div>
+            <div id="mb-subch-strip" class="mb-subch-strip" hidden></div>
+            <div id="mb-head" class="mb-head">
+              <div id="mb-head-title-wrap" class="mb-head-title-wrap"></div>
+              <div class="mb-head-tools">
+                <span id="mb-readonly-badge" class="bs-tag muted mb-ro-badge" hidden></span>
+                <div class="mb-search-box">
+                  <svg class="mb-search-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.6 10.6L14 14"/></svg>
+                  <input id="mb-search-input" class="mb-ch-search" type="text" placeholder="搜索 / @成员" aria-label="搜索当前频道消息">
+                  <button type="button" id="mb-search-clr" class="mb-search-clr" title="清空" hidden>✕</button>
+                </div>
+                <div id="feed-view-mode" class="segments feed-lang-segs" role="group" aria-label="语言视图" hidden>
+                  <button type="button" data-feed-lang="translated" aria-pressed="true">译文</button>
+                  <button type="button" data-feed-lang="original" aria-pressed="false">原文</button>
+                </div>
+                <button id="feed-listener-toggle" type="button" class="feed-listener-pill" role="switch" aria-checked="false">
+                  <span class="feed-listener-dot" aria-hidden="true"></span>
+                  <span class="feed-listener-label">🎧 监听蜂</span>
+                </button>
+                <button id="mb-compose-toggle" type="button" class="ghost-btn sm mb-compose-toggle" aria-pressed="false" aria-label="展开输入框" title="插话" hidden>✎</button>
+              </div>
             </div>
-            <button id="feed-listener-toggle" type="button" class="feed-listener-pill" role="switch" aria-checked="false" title="启用内置 Antigravity flash 模型同声传译消息板">
-              <span class="feed-listener-dot" aria-hidden="true"></span>
-              <span class="feed-listener-label">🎧 启动监听蜂</span>
-            </button>
+            <div id="mb-pin-slot" hidden></div>
+            <div id="mb-filter-note" class="mb-filter-note" hidden></div>
+            <div id="feed-older-wrap" class="feed-older-wrap" hidden>
+              <button id="older" type="button" class="ghost-btn sm" hidden>↑ 加载更早消息</button>
+            </div>
+            <ol id="messages" class="mb-list"></ol>
+            <form id="composer" class="bs-composer mb-composer-wrap" hidden>
+              <div class="mb-composer-top">
+                <div id="mb-composer-ats" class="mb-composer-ats"></div>
+                <button id="mb-compose-close" type="button" class="icon-btn" aria-label="收起输入框" title="收起">✕</button>
+              </div>
+              <div class="bs-composer-row">
+                <textarea id="compose-text" rows="1" placeholder="输入消息（Ctrl+Enter 发送）" aria-label="消息输入框" required></textarea>
+                <button type="submit" class="bs-primary-btn sm">发送</button>
+              </div>
+            </form>
           </div>
         </div>
-        <div id="feed-older-wrap" class="feed-older-wrap" hidden>
-          <button id="older" type="button" class="ghost-btn sm" hidden>↑ 加载更早消息</button>
-        </div>
-        <ol id="messages"></ol>
       </section>
 
       <section id="tab-members" class="pane" role="tabpanel" aria-labelledby="nav-members" hidden>
@@ -121,15 +143,6 @@
         <div id="raw-content"></div>
       </section>
     </div>
-
-    <form id="composer" class="bs-composer" hidden>
-      <div class="composer-inner">
-        <div class="bs-composer-row">
-          <textarea id="compose-text" rows="2" placeholder="输入协调消息，可用 @成员 指定收件人（Ctrl+Enter 发送）" aria-label="协调员消息" required></textarea>
-          <button type="submit" class="bs-primary-btn">发送</button>
-        </div>
-      </div>
-    </form>
   </main>
 
   <div id="bs-inspector-backdrop" class="bs-inspector-backdrop hidden"></div>
@@ -145,6 +158,7 @@
       </div>
     </header>
     <div id="bs-inspector-member" class="bs-ins-member"></div>
+    <div id="bs-inspector-evidence" class="bs-ins-evidence hidden"></div>
     <div id="bs-inspector-error" class="bs-ins-error hidden" role="status"></div>
     <nav class="bs-ins-tabs" aria-label="成员详情">
       <button type="button" data-inspect-tab="stream">活动</button>
@@ -172,8 +186,12 @@
 
       <section data-inspect-panel="controls" class="hidden">
         <div id="bs-worker-controls" class="bs-ctrl-card">
-          <h3>快捷操作</h3>
+          <div class="ov-ws-head">
+            <h3>快捷操作</h3>
+            <span id="bs-inspector-readonly" class="bs-tag muted hidden">只读围观</span>
+          </div>
           <div class="bs-btn-row">
+            <button id="bs-worker-confirm-dispatch" type="button" class="bs-primary-btn sm hidden">确认派发</button>
             <button id="bs-worker-accept" type="button" class="bs-primary-btn sm">验收完成</button>
             <button id="bs-worker-retry" type="button" class="ghost-btn sm">重试</button>
             <button id="bs-worker-native" type="button" class="ghost-btn sm">打开会话</button>
@@ -228,7 +246,7 @@
         <form id="bs-direct-form" class="bs-ctrl-card">
           <div class="bs-field">
             <label for="bs-direct-text">私聊追问</label>
-            <textarea id="bs-direct-text" rows="3" placeholder="向该 Worker 私下追问（不上公共消息板，Ctrl+Enter 发送）" required></textarea>
+            <textarea id="bs-direct-text" rows="3" placeholder="输入追问内容（Ctrl+Enter 发送）" required></textarea>
           </div>
           <div class="bs-btn-row"><button type="submit" class="bs-primary-btn">发送私聊</button></div>
         </form>

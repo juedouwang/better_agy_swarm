@@ -90,7 +90,9 @@
   const reqTab = params.get('tab');
   const normalizedTab = reqTab === 'hive' ? 'graph' : reqTab;
   const initTab = ['overview', 'feed', 'members', 'graph', 'divisions'].includes(normalizedTab) ? normalizedTab : 'overview';
-  let snap = null, tab = initTab, hiveLinkMode = 'all', feedFilter = 'all', feedLang = 'translated', replay = null;
+  let snap = null, tab = initTab, hiveLinkMode = 'all', feedLang = 'translated', replay = null;
+  let activeConvId = '', activeChannelByConv = Object.create(null);
+  let convMenuOpen = false, feedSearch = '', feedMemberFilter = '', composerOpen = false;
   let providers = [], offset = 0, polling = null, paging = null, rawVersion = 0;
   let pollTimer = null, fastUntil = Date.now() + 12000;
   let initialError = '', preparingReplay = false, replayTicket = 0, translatorBusy = false;
@@ -152,7 +154,7 @@
     getSnap: () => snap, getProviders: () => providers, getEngineHealth: () => snap?.engineHealth || {},
     canOpenConversation: () => typeof window.sidecar?.openConversation === 'function',
     openConversation: id => run(() => window.sidecar.openConversation(id)),
-    openWorker: name => inspector.open(name),
+    openWorker: (name, view) => inspector.open(name, view),
     chooseTab: next => chooseTab(next),
     jumpSeq: seq => jumpSeq(seq),
     copy: text => run(async () => { await navigator.clipboard.writeText(text); toast('已复制'); }),
@@ -162,6 +164,22 @@
   const divisions = window.BetterSwarmAgents.createDivisions(host);
   const inspector = window.BetterSwarmInspector.createInspector(host);
   const acceptPending = new Set();
+  const confirmDispatchPending = new Set();
+  function isMemberWritable(m) {
+    if (!snap || snap.closed || !m || m.killed) return false;
+    if (snap.member && snap.member !== 'coordinator') return false;
+    if (snap.conversationId && m.sessionOwner && m.sessionOwner !== snap.conversationId) return false;
+    return true;
+  }
+  function isConversationReadOnly(conv, ch) {
+    if (!snap || snap.closed) return true;
+    if (snap.member && snap.member !== 'coordinator') return true;
+    return Boolean(conv?.readOnly || ch?.archived);
+  }
+  function readOnlyLabel(conv, ch) {
+    if (snap?.closed || conv?.kind === 'history' || conv?.kind === 'legacy' || ch?.archived) return '历史归档 · 只读';
+    return '只读围观';
+  }
   function bumpFastPoll() {
     fastUntil = Math.max(fastUntil, Date.now() + 12000);
   }
@@ -180,36 +198,73 @@
       if (!document.hidden) void poll();
     }, nextPollDelay());
   }
-  function accept(name) {
+  function accept(name, opts = {}) {
     const member = getMember(name);
-    if (!member || snap.closed || member.killed || !['review', 'blocked'].includes(member.taskState) || acceptPending.has(name)) return;
+    const taskId = opts.taskId || member?.currentTaskId || '';
+    const taskObj = taskId ? snap?.tasks?.[taskId] : null;
+    const effState = taskObj?.state || member?.taskState;
+    const isStale = Boolean(taskObj?.upstreamStale || member?.upstreamStale);
+    if (!member || !isMemberWritable(member) || isStale || !['review', 'blocked'].includes(effState) || acceptPending.has(name)) return;
     acceptPending.add(name);
+    const payload = { action: 'task', name, task_state: 'done' };
+    if (snap?.tasks && taskId) payload.taskId = taskId;
     return run(async () => {
       try {
-        await request('/api/worker/action', 'POST', scoped({ action: 'task', name, task_state: 'done' }));
+        await request('/api/worker/action', 'POST', scoped(payload));
         toast(`已验收 @${name}`);
         bumpFastPoll();
         await poll(true);
       } finally { acceptPending.delete(name); }
     });
   }
-  const taskLabels = { queued: '排队中', active: '进行中', review: '待审查', done: '已完成', blocked: '已阻塞', failed: '已失败', cancelled: '已取消' };
+  function confirmDispatch(name, opts = {}) {
+    const member = getMember(name);
+    if (!member || !isMemberWritable(member) || confirmDispatchPending.has(name)) return;
+    const taskId = opts.taskId || member.currentTaskId || '';
+    const taskRec = taskId ? snap?.tasks?.[taskId] : null;
+    const rawLease = opts.leaseVersion !== undefined && opts.leaseVersion !== ''
+      ? Number(opts.leaseVersion)
+      : (taskRec?.leaseVersion ?? member.leaseVersion);
+    const requestId = `ui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const payload = { action: 'confirm_dispatch', name, requestId };
+    if (taskId) payload.taskId = taskId;
+    if (Number.isInteger(rawLease)) payload.leaseVersion = rawLease;
+    confirmDispatchPending.add(name);
+    return run(async () => {
+      try {
+        await request('/api/worker/action', 'POST', scoped(payload));
+        toast(`已确认派发 @${name}`);
+        bumpFastPoll();
+        await poll(true);
+      } finally { confirmDispatchPending.delete(name); }
+    });
+  }
+  const taskLabels = { queued: '排队中', active: '进行中', review: '待验收', done: '已验收', blocked: '已阻塞', failed: '已失败', cancelled: '已取消' };
   const procLabels = { working: '工作中', waiting: '等待中', parked: '已休眠', idle: '空闲', error: '运行异常', killed: '已终止' };
   const capLabels = { readonly: '只读', workspace: '工作区读写', full: '完全放行' };
   const taskTagCls = { done: 'ok', active: 'info', review: 'warn', blocked: 'warn', failed: 'bad', queued: 'muted', cancelled: 'muted' };
-  const protoMeta = {
-    done: ['已完成', 'ok'],
-    review: ['待审查', 'warn'],
-    checkpoint: ['阶段进展', 'info'],
-    blocked: ['已阻塞', 'warn'],
-    failed: ['运行异常', 'bad'],
-  };
+  const engineShort = { antigravity: 'AGY', codex: 'CX', claude: 'CL', opencode: 'OC', pi: 'PI', dsh: 'DSH' };
+  const CH_RGBS = [
+    'var(--sw-session-amber-rgb)',
+    'var(--sw-session-teal-rgb)',
+    'var(--sw-session-violet-rgb)',
+    'var(--sw-session-coral-rgb)',
+  ];
   const expandedMsgs = new Set();
+  const expandedCheckpoints = new Set();
   const origToggleSeqs = new Set();
   const feedClk = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const shortClk = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
   function fmtFeedTime(raw) {
     const d = raw ? new Date(raw) : null;
     return d && !Number.isNaN(d.getTime()) ? feedClk.format(d) : String(raw || '');
+  }
+  function fmtShortTime(raw) {
+    if (!raw) return '';
+    const s = String(raw);
+    if (/^\d{2}:\d{2}(:\d{2})?$/.test(s)) return s.slice(0, 5);
+    const d = new Date(s);
+    return !Number.isNaN(d.getTime()) ? shortClk.format(d) : s.slice(0, 5);
   }
   function memberLink(name) {
     return getMember(name) && name !== 'coordinator' ? `<button type="button" class="member-link" data-worker="${esc(name)}">@${esc(name)}</button>` : `<strong>@${esc(name)}</strong>`;
@@ -236,10 +291,6 @@
       return `\x00LINK${idx}\x00`;
     });
     let safe = esc(src);
-    safe = safe.replace(/\[(done|review|checkpoint|blocked|failed)\]/gi, (_, k) => {
-      const meta = protoMeta[k.toLowerCase()];
-      return meta ? `<span class="bs-tag ${meta[1]}">${meta[0]}</span>` : _;
-    });
     safe = safe.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
     safe = safe.replace(/(^|[\s(（，、：；。>]|&quot;|&#39;)@([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})/g, (full, pre, name) => {
       const found = getMember(name) || getMember(name.toLowerCase());
@@ -303,6 +354,11 @@
       const deptKey = m.department && deptShort[m.department] ? m.department : '';
       const deptPill = deptKey ? `<span class="hv-dept-tag is-${esc(deptKey)}">${esc(deptShort[deptKey])}</span>` : '';
       const slotPill = !isCoord && m.slotLabel ? `<span class="bs-slot-badge">${esc(m.slotLabel)}</span>` : '';
+      const leadPill = !isCoord && m.leadChannel ? `<span class="mb-role-pill is-lead">工头</span>` : '';
+      const stalePill = !isCoord && m.upstreamStale ? `<span class="bs-tag warn">上游已返工</span>` : '';
+      const manualPill = !isCoord && m.dispatchStatus === 'ready_manual' ? `<span class="bs-tag info">待确认派发</span>` : '';
+      const foreignOwner = !isCoord && Boolean(snap?.conversationId && m.sessionOwner && m.sessionOwner !== snap.conversationId);
+      const roPill = foreignOwner ? `<span class="bs-tag muted">只读围观</span>` : '';
       const metaParts = isCoord
         ? ['协调者', engineLabel(m.engine)]
         : [engineLabel(m.engine), m.variant, capLabels[m.capability]].filter(Boolean);
@@ -310,153 +366,649 @@
         ? metaParts.map(p => `<span class="member-seg">${esc(p)}</span>`).join('<span class="member-sep" aria-hidden="true">·</span>')
         : `<span class="member-seg">${esc(m.role)}</span>`;
       const note = m.boundaryNote || m.errorSummary || m.taskNote || '';
-      const canAccept = !snap.closed && !m.killed && !isCoord && ['review', 'blocked'].includes(m.taskState);
+      const writable = isMemberWritable(m);
+      const canConfirmDispatch = writable && !isCoord && m.dispatchStatus === 'ready_manual';
+      const canAccept = writable && !isCoord && !m.upstreamStale && ['review', 'blocked'].includes(m.taskState);
       const callsignHtml = !isCoord && m.callsign && m.callsign.toLowerCase() !== m.name.toLowerCase()
         ? `<strong>${esc(m.callsign)}</strong>`
+        : '';
+      const actionsHtml = (canConfirmDispatch || canAccept)
+        ? `<div class="member-actions">
+            ${canConfirmDispatch ? `<button type="button" class="bs-primary-btn sm" data-confirm-dispatch="${esc(m.name)}"${m.currentTaskId ? ` data-task-id="${esc(m.currentTaskId)}"` : ''}${Number.isInteger(m.leaseVersion) ? ` data-lease-version="${m.leaseVersion}"` : ''}>确认派发</button>` : ''}
+            ${canAccept ? `<button type="button" class="ov-accept-btn" data-accept="${esc(m.name)}"${m.currentTaskId ? ` data-task-id="${esc(m.currentTaskId)}"` : ''}>验收</button>` : ''}
+          </div>`
         : '';
       return `<article class="member-card"${!isCoord ? ` data-worker="${esc(m.name)}"` : ''}>
         <span class="bs-bee-tile sz-md"${tileBg ? ` style="${esc(tileBg)}"` : ''} aria-hidden="true"><img alt="" width="33" height="27" src="${esc(src)}"></span>
         <div class="member-main">
-          <div class="member-top">${callsignHtml}${memberLink(m.name)}<span class="bs-tag ${cls}">${esc(statusText)}</span></div>
+          <div class="member-top">${callsignHtml}${memberLink(m.name)}<span class="bs-tag ${cls}">${esc(statusText)}</span>${leadPill}${stalePill}${manualPill}${roPill}</div>
           <div class="member-sub">${deptPill}${slotPill}${metaHtml}</div>
           ${note ? `<div class="member-note" title="${esc(note)}">${esc(note)}</div>` : ''}
         </div>
-        ${canAccept ? `<button type="button" class="ov-accept-btn" data-accept="${esc(m.name)}">验收</button>` : ''}
+        ${actionsHtml}
         ${!isCoord ? '<span class="member-chevron" aria-hidden="true">›</span>' : ''}
       </article>`;
     }).join('') || '<p class="bs-muted">暂无成员。</p>';
   }
-  function msgTagKind(m) {
-    const sig = m.taskState || (m.done ? 'review' : '');
-    if (sig === 'failed' || sig === 'blocked') return 'issues';
-    if (sig === 'done' || sig === 'review' || sig === 'checkpoint') return 'milestones';
-    const txt = String(m.text || '');
-    if (/\[(blocked|failed)\]/i.test(txt)) return 'issues';
-    if (/\[(done|review|checkpoint)\]/i.test(txt)) return 'milestones';
-    const updates = m.taskUpdates && typeof m.taskUpdates === 'object' ? Object.values(m.taskUpdates) : [];
-    for (const u of updates) {
-      const st = typeof u === 'string' ? u : u?.state;
-      if (st === 'blocked' || st === 'failed') return 'issues';
-      if (st === 'done' || st === 'review') return 'milestones';
+  function channelRgb(ch, idx = 0) {
+    if (ch?.rgb) return ch.rgb;
+    if (ch?.id === 'main' || ch?.name === 'main' || ch?.kind === 'main') return CH_RGBS[0];
+    if (ch?.kind === 'lead') return CH_RGBS[1];
+    if (ch?.kind === 'huddle') return CH_RGBS[2];
+    return CH_RGBS[(idx % (CH_RGBS.length - 1)) + 1];
+  }
+  function channelLabel(ch) {
+    if (!ch) return '主群';
+    if (ch.short) return ch.short;
+    if (ch.id === 'main' || ch.name === 'main') return '主群';
+    return ch.name || ch.id;
+  }
+  function msgSessionId(m, fallbackConvId) {
+    if (m && typeof m.sessionId === 'string' && m.sessionId) return m.sessionId;
+    return fallbackConvId || 'legacy-main';
+  }
+  function getConversations() {
+    if (!snap) return { list: [], isFallback: false };
+    if (Array.isArray(snap.conversations) && snap.conversations.length) {
+      const list = snap.conversations.map(c => {
+        const rawChs = Array.isArray(c.channels) && c.channels.length
+          ? c.channels
+          : [{ id: 'main', name: '主群', kind: 'main', archived: Boolean(c.readOnly), rgb: CH_RGBS[0], members: [], messageCount: c.messageCount || 0 }];
+        const channels = rawChs.map((ch, idx) => ({
+          ...ch,
+          id: ch.id || ch.name || 'main',
+          name: ch.name || ch.id || 'main',
+          rgb: channelRgb(ch, idx),
+          members: Array.isArray(ch.members) ? ch.members : [],
+        }));
+        return { ...c, label: c.label || c.title || c.id, channels };
+      });
+      return { list, isFallback: false };
     }
-    return '';
-  }
-  function matchesFeedFilter(m, filter) {
-    return filter === 'all' || msgTagKind(m) === filter;
-  }
-  function renderFeed() {
-    $('older').hidden = !offset;
-    if ($('feed-older-wrap')) $('feed-older-wrap').hidden = !offset;
+    const convId = snap.conversationId || 'main';
     const allMsgs = snap.messages || [];
-    const trState = snap.translator || { enabled: false, running: false, pendingCount: 0, translatedCount: 0, error: null };
-    const trEnabled = Boolean(trState.enabled);
-    const trRunning = Boolean(trEnabled && (trState.running || (!snap.closed && trState.pendingCount > 0 && !trState.error)));
-    const filterBar = $('feed-filter-bar');
-    const filterSegs = $('feed-filter-segs');
-    if (filterBar) {
-      filterBar.hidden = !swarmId();
-      if (filterSegs) filterSegs.hidden = !allMsgs.length;
-      if (allMsgs.length) {
-        let mCount = 0, iCount = 0;
-        for (const m of allMsgs) {
-          const kind = msgTagKind(m);
-          if (kind === 'milestones') mCount++;
-          else if (kind === 'issues') iCount++;
-        }
-        if ($('cnt-feed-all')) $('cnt-feed-all').textContent = String(allMsgs.length);
-        if ($('cnt-feed-milestones')) $('cnt-feed-milestones').textContent = String(mCount);
-        if ($('cnt-feed-issues')) $('cnt-feed-issues').textContent = String(iCount);
-        for (const btn of filterBar.querySelectorAll('[data-feed-filter]')) {
-          btn.setAttribute('aria-pressed', String(btn.dataset.feedFilter === feedFilter));
-        }
-      }
-      const modeGroup = $('feed-view-mode');
-      if (modeGroup) {
-        modeGroup.hidden = !trEnabled;
-        for (const btn of modeGroup.querySelectorAll('[data-feed-lang]')) {
-          btn.setAttribute('aria-pressed', String(btn.dataset.feedLang === feedLang));
-        }
-      }
-      const pill = $('feed-listener-toggle');
-      if (pill) {
-        pill.disabled = translatorBusy;
-        pill.setAttribute('aria-checked', String(trEnabled));
-        pill.classList.toggle('is-active', trEnabled);
-        pill.classList.toggle('is-running', trRunning);
-        pill.classList.toggle('has-error', Boolean(trEnabled && trState.error));
-        const lbl = pill.querySelector('.feed-listener-label');
-        if (lbl) {
-          lbl.textContent = !trEnabled
-            ? '🎧 启动监听蜂'
-            : trState.error
-              ? '🎧 监听蜂异常'
-              : trRunning
-                ? '🎧 正在翻译…'
-                : '🎧 监听蜂已开启';
-        }
-        pill.title = !trEnabled
-          ? '点击启用内置 Antigravity flash 模型同声传译（默认原版 0 消耗）'
-          : (trState.error ? String(trState.error) : '已开启自动翻译 · 再次点击关闭并恢复原版消息板');
+    const decMap = new Map();
+    for (const d of snap.decisions || []) {
+      if (d?.huddle) decMap.set(d.huddle, d);
+    }
+    const chMap = new Map();
+    const ensureCh = (id, patch = {}) => {
+      const key = id || 'main';
+      const cur = chMap.get(key) || {
+        id: key,
+        name: key === 'main' ? '主群' : key,
+        kind: key === 'main' ? 'main' : 'channel',
+        archived: Boolean(snap.closed),
+        rgb: '',
+        members: [],
+        messageCount: 0,
+      };
+      const merged = { ...cur, ...patch, id: key };
+      if (!merged.members || !merged.members.length) merged.members = cur.members || [];
+      chMap.set(key, merged);
+      return merged;
+    };
+    ensureCh('main', { kind: 'main', rgb: CH_RGBS[0], members: (snap.members || []).map(m => m.name) });
+    for (const s of snap.sessions || []) {
+      if (!s?.id) continue;
+      ensureCh(s.id, {
+        name: s.label || s.short || s.id,
+        kind: s.id === 'main' ? 'main' : 'huddle',
+        rgb: s.rgb || '',
+        topic: s.topic || '',
+        roundCount: s.roundCount || 0,
+        maxRounds: s.maxRounds ?? null,
+        pausedByRoundCap: Boolean(s.pausedByRoundCap),
+      });
+    }
+    for (const ch of snap.channels || []) {
+      if (!ch?.name) continue;
+      ensureCh(ch.name, {
+        name: ch.name === 'main' ? '主群' : ch.name,
+        kind: ch.kind || (ch.name === 'main' ? 'main' : (ch.name.startsWith('huddle') ? 'huddle' : 'channel')),
+        archived: Boolean(ch.archived || snap.closed),
+        topic: ch.topic || '',
+        members: Array.isArray(ch.members) ? ch.members : [],
+        decision: decMap.get(ch.name) || null,
+      });
+    }
+    for (const m of allMsgs) {
+      const chId = m.channel || 'main';
+      const ch = ensureCh(chId);
+      ch.messageCount = (ch.messageCount || 0) + 1;
+      const sdr = m.agent || m.sender;
+      if (sdr && !m.control && !ch.members.includes(sdr)) ch.members.push(sdr);
+    }
+    const channels = [...chMap.values()].map((ch, idx) => ({
+      ...ch,
+      rgb: channelRgb(ch, idx),
+      decision: ch.decision || decMap.get(ch.id) || null,
+    }));
+    const lastMsg = allMsgs.length ? allMsgs[allMsgs.length - 1] : null;
+    const hasErr = allMsgs.some(m => !m.control && m.taskState === 'failed');
+    const hasWarn = allMsgs.some(m => !m.control && (m.taskState === 'review' || m.taskState === 'blocked'));
+    return {
+      list: [{
+        id: convId,
+        label: snap.title || '当前会话',
+        kind: snap.closed ? 'history' : 'current',
+        active: !snap.closed,
+        readOnly: Boolean(snap.closed || (snap.member && snap.member !== 'coordinator')),
+        isCurrent: true,
+        messageCount: allMsgs.length,
+        lastTime: lastMsg?.time || lastMsg?.timestamp || '',
+        alert: hasErr ? 'error' : (hasWarn ? 'warn' : null),
+        channels,
+      }],
+      isFallback: true,
+    };
+  }
+  function syncActiveSelection() {
+    const { list, isFallback } = getConversations();
+    if (!list.length) {
+      activeConvId = '';
+      return { list, conv: null, channel: null, isFallback, fallbackConvId: 'legacy-main' };
+    }
+    let conv = list.find(c => c.id === activeConvId);
+    if (!conv) {
+      conv = list.find(c => c.isCurrent) || list.find(c => c.kind === 'current') || list[0];
+      activeConvId = conv.id;
+    }
+    const channels = conv.channels || [];
+    let ch = channels.find(c => c.id === activeChannelByConv[conv.id]);
+    if (!ch) {
+      ch = channels.find(c => c.id === 'main') || channels[0] || null;
+      if (ch) activeChannelByConv[conv.id] = ch.id;
+    }
+    return { list, conv, channel: ch, isFallback, fallbackConvId: isFallback ? conv.id : 'legacy-main' };
+  }
+  function convGroupOf(conv) {
+    return (conv.kind === 'current' || conv.kind === 'peer') ? 'active' : 'history';
+  }
+  function convDotCls(conv) {
+    if (conv.kind === 'history' || conv.kind === 'legacy' || !conv.active) return 'mb-conv-dot is-archived';
+    if (conv.kind === 'peer') return 'mb-conv-dot is-guest';
+    return 'mb-conv-dot';
+  }
+  function convBadgeInfo(conv) {
+    if (conv.kind === 'current') return ['当前会话', 'ok'];
+    if (conv.kind === 'peer') return ['并发窗口', 'info'];
+    if (conv.kind === 'legacy') return ['历史归档', 'muted'];
+    if (conv.kind === 'history') return ['历史会话', 'muted'];
+    return conv.active ? ['当前会话', 'ok'] : ['历史归档', 'muted'];
+  }
+  function channelAlertOf(ch, msgs) {
+    if (Array.isArray(ch?.dag)) {
+      if (ch.dag.some(n => n.state === 'failed')) return 'error';
+      if (ch.dag.some(n => n.upstreamStale || n.state === 'review' || n.state === 'blocked' || n.dispatchStatus === 'ready_manual')) return 'warn';
+    }
+    if (msgs.some(m => !m.control && m.taskState === 'failed')) return 'error';
+    if (msgs.some(m => !m.control && (m.taskState === 'review' || m.taskState === 'blocked'))) return 'warn';
+    return null;
+  }
+  function scopedFeedMessages(convId, chId, fallbackConvId) {
+    const allMsgs = snap?.messages || [];
+    return allMsgs.filter(m => msgSessionId(m, fallbackConvId) === convId && (m.channel || 'main') === chId);
+  }
+  function resizeComposer() {
+    const ta = $('compose-text');
+    if (!ta) return;
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.min(120, Math.max(24, ta.scrollHeight))}px`;
+  }
+  function renderComposerBar(curConv, curCh, isReadOnly) {
+    const comp = $('composer');
+    const show = Boolean(swarmId()) && tab === 'feed' && !isReadOnly && composerOpen && Boolean(curCh);
+    if (comp) comp.hidden = !show;
+    const toggleBtn = $('mb-compose-toggle');
+    if (toggleBtn) {
+      toggleBtn.hidden = !swarmId() || isReadOnly;
+      toggleBtn.setAttribute('aria-pressed', String(show));
+    }
+    if (!show) return;
+    const chName = channelLabel(curCh);
+    const chMembers = (curCh.members || []).filter(n => n && n !== 'coordinator');
+    const fallbackMembers = chMembers.length ? chMembers : (snap?.members || []).filter(m => m.name !== 'coordinator' && !m.killed).map(m => m.name);
+    const quickAts = fallbackMembers.slice(0, 4).map(n =>
+      `<button type="button" class="mb-quick-at" data-insert-at="${esc(n)}">@${esc(n)}</button>`
+    ).join('');
+    if ($('mb-composer-ats')) {
+      $('mb-composer-ats').innerHTML = `<span>发往 <strong>#${esc(chName)}</strong></span>${quickAts}`;
+    }
+    const ta = $('compose-text');
+    if (ta) ta.placeholder = `发往 #${chName}（Ctrl+Enter 发送）`;
+  }
+  function renderFeedHeaderAndPins(curConv, curCh, isReadOnly, trState, trEnabled, trRunning) {
+    const titleWrap = $('mb-head-title-wrap');
+    if (titleWrap && curConv && curCh) {
+      const chName = channelLabel(curCh);
+      const titleText = curConv.channels.length > 1 ? `# ${chName}` : curConv.label;
+      const memberNames = (curCh.members || []).filter(n => getMember(n));
+      const avatars = memberNames.slice(0, 7).map(name => {
+        const m = getMember(name);
+        const src = window.SwarmHive.beeSrc(m.name, m.status);
+        const filtered = feedMemberFilter === name;
+        return `<button type="button" class="mb-avatar-btn${filtered ? ' is-filtered' : ''}" data-filter-member="${esc(name)}" title="@${esc(name)}"><img alt="" src="${esc(src)}"></button>`;
+      }).join('');
+      const stTag = curCh.statusText
+        ? `<span class="bs-tag ${isReadOnly ? 'muted' : (curCh.kind === 'lead' ? 'info' : 'ok')}">${esc(curCh.statusText)}</span>`
+        : '';
+      titleWrap.innerHTML = `<span class="mb-head-title" style="--sp-rgb:${curCh.rgb}"><span class="mb-ch-dot${isReadOnly ? ' is-muted' : ''}"></span>${esc(titleText)}</span>${avatars ? `<div class="mb-avatar-stack">${avatars}</div>` : ''}${stTag}`;
+    }
+    const roBadge = $('mb-readonly-badge');
+    if (roBadge) {
+      roBadge.hidden = !isReadOnly;
+      roBadge.textContent = isReadOnly ? readOnlyLabel(curConv, curCh) : '';
+    }
+    const searchClr = $('mb-search-clr');
+    if (searchClr) searchClr.hidden = !feedSearch;
+    const modeGroup = $('feed-view-mode');
+    if (modeGroup) {
+      modeGroup.hidden = !trEnabled;
+      for (const btn of modeGroup.querySelectorAll('[data-feed-lang]')) {
+        btn.setAttribute('aria-pressed', String(btn.dataset.feedLang === feedLang));
       }
     }
-    const visible = feedFilter === 'all' ? allMsgs : allMsgs.filter(m => matchesFeedFilter(m, feedFilter));
-    $('messages').innerHTML = visible.map(m => {
+    const pill = $('feed-listener-toggle');
+    if (pill) {
+      pill.disabled = translatorBusy;
+      pill.setAttribute('aria-checked', String(trEnabled));
+      pill.classList.toggle('is-active', trEnabled);
+      pill.classList.toggle('is-running', trRunning);
+      pill.classList.toggle('has-error', Boolean(trEnabled && trState.error));
+      const lbl = pill.querySelector('.feed-listener-label');
+      if (lbl) {
+        lbl.textContent = !trEnabled
+          ? '🎧 监听蜂'
+          : trState.error
+            ? '🎧 异常'
+            : trRunning
+              ? '🎧 翻译中…'
+              : '🎧 监听蜂';
+      }
+      pill.title = trEnabled && trState.error ? String(trState.error) : (trEnabled ? '关闭监听蜂' : '启动监听蜂');
+    }
+
+    const pinSlot = $('mb-pin-slot');
+    if (!pinSlot || !curCh) return;
+    const pins = [];
+    if (curCh.decision) {
+      const decSummary = typeof curCh.decision === 'string' ? curCh.decision : String(curCh.decision.summary || '');
+      const decId = typeof curCh.decision === 'object' && curCh.decision.id ? String(curCh.decision.id) : '';
+      if (decSummary) {
+        pins.push(`<section class="mb-pin mb-pin-decision" style="--sp-rgb:${curCh.rgb}">
+          <div class="mb-pin-head"><span class="mb-pin-head-l">📌 置顶决议</span>${decId ? `<span class="bs-tag mono">#${esc(decId)}</span>` : ''}</div>
+          <div class="mb-pin-body">${formatFeedBody(decSummary)}</div>
+        </section>`);
+      }
+    }
+    if (Array.isArray(curCh.dag) && curCh.dag.length) {
+      const nodes = curCh.dag.map((n, idx) => {
+        const cls = n.upstreamStale
+          ? 'stale'
+          : n.dispatchStatus === 'ready_manual'
+            ? 'review'
+            : (n.state || 'queued');
+        const stLbl = n.upstreamStale
+          ? '上游已返工'
+          : n.dispatchStatus === 'ready_manual'
+            ? '待确认'
+            : n.state === 'done'
+              ? '✓'
+              : (taskLabels[n.state] || n.state || '排队中');
+        const arrow = idx > 0 ? '<span class="mb-dag-arrow" aria-hidden="true">→</span>' : '';
+        return `${arrow}<button type="button" class="mb-dag-node is-${esc(cls)}" data-worker="${esc(n.name)}">${esc(n.name)} ${esc(stLbl)}</button>`;
+      }).join('');
+      pins.push(`<section class="mb-pin mb-pin-dag" style="--sp-rgb:${curCh.rgb}">
+        <div class="mb-pin-head"><span class="mb-pin-head-l">⛓ 任务依赖</span><span class="bs-tag muted">${curCh.dag.length} 节点</span></div>
+        <div class="mb-dag-chain">${nodes}</div>
+      </section>`);
+    }
+    if (pins.length) {
+      pinSlot.innerHTML = `<div class="mb-pin-stack">${pins.join('')}</div>`;
+      pinSlot.hidden = false;
+    } else {
+      pinSlot.innerHTML = '';
+      pinSlot.hidden = true;
+    }
+  }
+  function renderFeedRailAndPickers(list, curConv, curCh, fallbackConvId) {
+    const rail = $('mb-rail');
+    const picker = $('mb-conv-picker');
+    const subchStrip = $('mb-subch-strip');
+    const allMsgs = snap?.messages || [];
+    const convCount = conv => {
+      if (Number.isFinite(conv.messageCount)) return conv.messageCount;
+      return allMsgs.filter(m => msgSessionId(m, fallbackConvId) === conv.id).length;
+    };
+    const chCount = (convId, ch) => {
+      if (Number.isFinite(ch.messageCount)) return ch.messageCount;
+      return scopedFeedMessages(convId, ch.id, fallbackConvId).length;
+    };
+    if (rail) {
+      const groups = [
+        { key: 'active', title: '当前与活跃' },
+        { key: 'history', title: '历史归档' },
+      ];
+      rail.innerHTML = groups.map(g => {
+        const convs = list.filter(c => convGroupOf(c) === g.key);
+        if (!convs.length) return '';
+        return `<div class="mb-rail-group">
+          <div class="mb-rail-title"><span>${esc(g.title)}</span><span>${convs.length}</span></div>
+          ${convs.map(conv => {
+            const active = conv.id === curConv.id;
+            const archived = convGroupOf(conv) === 'history' || !conv.active;
+            const [badgeTxt] = convBadgeInfo(conv);
+            const cnt = convCount(conv);
+            const alertDot = conv.alert === 'error'
+              ? '<span class="mb-alert-dot is-err"></span>'
+              : conv.alert === 'warn' ? '<span class="mb-alert-dot"></span>' : '';
+            const subHtml = active && conv.channels.length > 1
+              ? `<div class="mb-subch-list">${conv.channels.map(ch => {
+                  const cActive = ch.id === curCh?.id;
+                  const cMsgs = scopedFeedMessages(conv.id, ch.id, fallbackConvId);
+                  const cAlertKind = channelAlertOf(ch, cMsgs);
+                  const cAlert = cAlertKind === 'error'
+                    ? '<span class="mb-alert-dot is-err"></span>'
+                    : cAlertKind === 'warn' ? '<span class="mb-alert-dot"></span>' : '';
+                  return `<button type="button" class="mb-subch-item${cActive ? ' is-active' : ''}" data-pick-ch="${esc(ch.id)}" style="--sp-rgb:${ch.rgb}">
+                    <span class="mb-ch-dot${ch.archived ? ' is-muted' : ''}"></span>
+                    <span class="mb-subch-name"># ${esc(channelLabel(ch))}</span>
+                    ${cAlert}<span class="mb-cnt">${chCount(conv.id, ch)}</span>
+                  </button>`;
+                }).join('')}</div>`
+              : '';
+            return `<button type="button" class="mb-conv-item${active ? ' is-active' : ''}${archived ? ' is-archived' : ''}" data-pick-conv="${esc(conv.id)}">
+              <span class="${convDotCls(conv)}"></span>
+              <span class="mb-conv-main">
+                <span class="mb-conv-top"><span class="mb-conv-name">${esc(conv.label)}</span><span class="mb-conv-time">${esc(fmtShortTime(conv.lastTime))}</span></span>
+                <span class="mb-conv-sub"><span>${esc(badgeTxt)}</span><span>·</span><span>${cnt} 条</span>${alertDot}</span>
+              </span>
+            </button>${subHtml}`;
+          }).join('')}
+        </div>`;
+      }).join('');
+    }
+    if (picker && curConv) {
+      const [curBadge, curBadgeCls] = convBadgeInfo(curConv);
+      const curCnt = convCount(curConv);
+      const renderMenuItem = conv => {
+        const active = conv.id === curConv.id;
+        const archived = convGroupOf(conv) === 'history' || !conv.active;
+        const [bTxt] = convBadgeInfo(conv);
+        const cnt = convCount(conv);
+        const alertDot = conv.alert === 'error'
+          ? '<span class="mb-alert-dot is-err"></span>'
+          : conv.alert === 'warn' ? '<span class="mb-alert-dot"></span>' : '';
+        return `<button type="button" class="mb-conv-item${active ? ' is-active' : ''}${archived ? ' is-archived' : ''}" data-pick-conv="${esc(conv.id)}">
+          <span class="${convDotCls(conv)}"></span>
+          <span class="mb-conv-main">
+            <span class="mb-conv-top"><span class="mb-conv-name">${esc(conv.label)}</span><span class="mb-conv-time">${esc(fmtShortTime(conv.lastTime))}</span></span>
+            <span class="mb-conv-sub"><span>${esc(bTxt)}</span><span>·</span><span>${cnt} 条</span>${conv.channels.length > 1 ? `<span>· ${conv.channels.length} 频道</span>` : ''}${alertDot}</span>
+          </span>
+        </button>`;
+      };
+      const activeList = list.filter(c => convGroupOf(c) === 'active');
+      const histList = list.filter(c => convGroupOf(c) === 'history');
+      const menuHtml = convMenuOpen
+        ? `<div class="mb-conv-menu" role="listbox">
+            ${activeList.length && histList.length ? '<div class="mb-rail-title"><span>当前与活跃</span></div>' : ''}
+            ${activeList.map(renderMenuItem).join('')}
+            ${histList.length ? `<div class="mb-rail-title"><span>历史归档</span></div>${histList.map(renderMenuItem).join('')}` : ''}
+          </div>`
+        : '';
+      picker.innerHTML = `<button type="button" id="mb-conv-trigger" class="mb-conv-trigger" aria-expanded="${convMenuOpen}">
+        <span class="${convDotCls(curConv)}"></span>
+        <span class="mb-conv-trigger-title">${esc(curConv.label)}</span>
+        <span class="bs-tag ${curBadgeCls}">${esc(curBadge)}</span>
+        <span class="mb-cnt">${curCnt}</span>
+        <span class="mb-conv-trigger-chev">${convMenuOpen ? '▴' : '▾'}</span>
+      </button>${menuHtml}`;
+    }
+    if (subchStrip && curConv) {
+      if (curConv.channels.length >= 2) {
+        subchStrip.hidden = false;
+        subchStrip.innerHTML = curConv.channels.map(ch => {
+          const active = ch.id === curCh?.id;
+          const cMsgs = scopedFeedMessages(curConv.id, ch.id, fallbackConvId);
+          const cAlertKind = channelAlertOf(ch, cMsgs);
+          const cAlert = cAlertKind === 'error'
+            ? '<span class="mb-alert-dot is-err"></span>'
+            : cAlertKind === 'warn' ? '<span class="mb-alert-dot"></span>' : '';
+          return `<button type="button" class="hv-s-pill${active ? ' is-active' : ''}${ch.archived ? ' is-archived' : ''}" data-pick-ch="${esc(ch.id)}" style="--sp-rgb:${ch.rgb}">
+            <span class="hv-s-dot"></span><span>${esc(channelLabel(ch))}</span>${cAlert}<span class="mb-cnt">${chCount(curConv.id, ch)}</span>
+          </button>`;
+        }).join('');
+      } else {
+        subchStrip.hidden = true;
+        subchStrip.innerHTML = '';
+      }
+    }
+  }
+  function renderFeedStream(curConv, curCh, fallbackConvId, isReadOnly, trState, trEnabled, trRunning) {
+    const filterNote = $('mb-filter-note');
+    const listEl = $('messages');
+    if (!curConv || !curCh) {
+      if (filterNote) filterNote.hidden = true;
+      listEl.innerHTML = '<li class="empty">还没有消息。</li>';
+      return;
+    }
+    let visible = scopedFeedMessages(curConv.id, curCh.id, fallbackConvId);
+    const totalInChannel = visible.length;
+    if (feedMemberFilter) {
+      visible = visible.filter(m => {
+        const sdr = m.agent || m.sender || '';
+        return sdr === feedMemberFilter
+          || (Array.isArray(m.mentions) && m.mentions.includes(feedMemberFilter))
+          || (Array.isArray(m.recipients) && m.recipients.includes(feedMemberFilter))
+          || String(m.text || '').includes('@' + feedMemberFilter);
+      });
+    }
+    const q = feedSearch.trim().toLowerCase();
+    if (q) {
+      visible = visible.filter(m => {
+        const sdr = String(m.agent || m.sender || '');
+        const mem = getMember(sdr);
+        return String(m.text || '').toLowerCase().includes(q)
+          || String(m.translation?.text || '').toLowerCase().includes(q)
+          || sdr.toLowerCase().includes(q)
+          || String(mem?.callsign || '').toLowerCase().includes(q);
+      });
+    }
+    if (filterNote) {
+      if (feedMemberFilter || q) {
+        const parts = [];
+        if (feedMemberFilter) parts.push(`@${feedMemberFilter}`);
+        if (q) parts.push(`“${feedSearch.trim()}”`);
+        filterNote.innerHTML = `<span>当前筛选：${esc(parts.join(' · '))}（${visible.length} 条）</span><button type="button" class="link-btn" id="mb-clear-filters">清除筛选</button>`;
+        filterNote.hidden = false;
+      } else {
+        filterNote.hidden = true;
+      }
+    }
+    if (!visible.length) {
+      listEl.innerHTML = totalInChannel
+        ? '<li class="empty">当前筛选下暂无匹配消息。<button type="button" class="link-btn" id="mb-clear-filters">清除筛选</button></li>'
+        : '<li class="empty">当前频道暂无消息。</li>';
+      return;
+    }
+    listEl.innerHTML = visible.map(m => {
       const seq = Number(m.seq);
       const sender = m.agent || m.sender || 'coordinator';
       const isCoord = sender === 'coordinator';
       const mem = getMember(sender);
-      const src = window.SwarmHive.beeSrc(sender, mem?.status || 'waiting');
-      const tileBg = window.SwarmHive.tileBgForEngine?.(mem?.engine || (isCoord ? 'antigravity' : ''), isCoord ? '#f5bd38' : (mem?.variantAccent || mem?.visual?.color)) || '';
       const rawTime = m.time || m.timestamp || '';
-      const chTag = m.channel && m.channel !== 'main' ? `<span class="bs-tag">${esc(m.channel)}</span>` : '';
-      const origBody = String(m.text || (m.control ? '系统事件' : ''));
+      const origBody = String(m.text || '');
+
+      if (m.control) {
+        const ctrlText = origBody || String(m.control.summary || m.control.message || m.control.type || m.control.kind || '系统事件');
+        const ctrlKind = String(m.control.type || m.control.kind || '');
+        const pillCls = /unlock|dispatch|grant/i.test(ctrlKind) ? ' is-unlock' : /warn|circuit|cap|pause|revoke/i.test(ctrlKind) ? ' is-sentinel' : '';
+        return `<li id="msg-${seq}" class="mb-event"><span class="mb-event-pill${pillCls}">${esc(ctrlText)}</span></li>`;
+      }
+
       const hasTr = Boolean(m.translation && m.translation.text);
       const wantTr = trEnabled && (feedLang === 'translated' ? !origToggleSeqs.has(seq) : origToggleSeqs.has(seq));
       const showTr = wantTr && hasTr;
       const rawBody = showTr ? String(m.translation.text) : origBody;
+
+      if (m.isCheckpoint === true) {
+        const open = expandedCheckpoints.has(seq);
+        const who = isCoord ? '协调者' : (mem?.callsign || sender);
+        return `<li id="msg-${seq}" class="mb-ckpt${open ? ' is-open' : ''}" data-toggle-ckpt="${seq}">
+          <span class="mb-ckpt-dot"></span>
+          <span class="mb-ckpt-who">${esc(who)}</span>
+          <span class="mb-ckpt-text">${esc(rawBody)}</span>
+          <span class="mb-ckpt-time" title="${esc(rawTime)}">${esc(fmtFeedTime(rawTime))}</span>
+        </li>`;
+      }
+
+      const src = window.SwarmHive.beeSrc(sender, mem?.status || 'waiting');
+      const tileBg = window.SwarmHive.tileBgForEngine?.(mem?.engine || (isCoord ? 'antigravity' : ''), isCoord ? '#f5bd38' : (mem?.variantAccent || mem?.visual?.color)) || '';
+      const callsign = isCoord ? '协调者' : (mem?.callsign || sender);
+      const senderBtn = !isCoord && mem
+        ? `<button type="button" class="mb-sender" data-worker="${esc(sender)}">${esc(callsign)}</button>`
+        : `<span class="mb-sender">${esc(callsign)}</span>`;
+      const handleHtml = `<span class="mb-handle">@${esc(sender)}</span>`;
+      const rolePill = isCoord
+        ? '<span class="mb-role-pill is-queen">协调者</span>'
+        : mem?.leadChannel ? '<span class="mb-role-pill is-lead">工头</span>' : '';
+      const engCode = !isCoord ? (engineShort[mem?.engine] || '') : '';
+      const engPill = engCode ? `<span class="mb-eng-pill">${esc(engCode)}</span>` : '';
       const langCtrl = trEnabled
         ? (hasTr
-          ? `<button type="button" class="msg-lang-btn" data-toggle-orig="${seq}">${showTr ? '看原文' : (feedLang === 'translated' ? '返回译文' : '看译文')}</button>`
-          : (!m.control ? (trState.error ? `<span class="bs-tag warn" title="${esc(trState.error)}">译文待重试</span>` : (trRunning ? '<span class="msg-translating">翻译中…</span>' : '')) : ''))
+          ? `<button type="button" class="msg-lang-btn" data-toggle-orig="${seq}">${showTr ? '看原文' : '看译文'}</button>`
+          : (trState.error ? `<span class="bs-tag warn" title="${esc(trState.error)}">译文待重试</span>` : (trRunning ? '<span class="msg-translating">翻译中…</span>' : '')))
         : '';
+
       const lineCount = rawBody.split(/\r?\n/).length;
       const isLong = rawBody.length > 320 || lineCount > 6;
       const isOpen = expandedMsgs.has(seq);
-      return `<li id="msg-${seq}" class="msg-row${isCoord ? ' is-coord' : ''}">
-        <div class="msg-gutter">
+      const bodyHtml = formatFeedBody(rawBody);
+      const expandBtn = isLong ? `<button type="button" class="msg-more" data-toggle-msg="${seq}">${isOpen ? '收起 ▴' : `展开全文 (${lineCount} 行) ▾`}</button>` : '';
+
+      const taskObj = (m.taskId && snap?.tasks?.[m.taskId]) || (mem?.currentTaskId && snap?.tasks?.[mem.currentTaskId]) || null;
+      const ev = m.evidence || mem?.evidence || null;
+      const evPillsHtml = (isErrCard) => {
+        if (!ev) return '';
+        return [
+          ev.files ? `<span class="mb-ev">${esc(ev.files)}</span>` : '',
+          ev.test ? `<span class="mb-ev ${isErrCard ? 'bad' : 'ok'}">${esc(ev.test)}</span>` : '',
+          ev.path ? `<button type="button" class="mb-ev diff" data-worker="${esc(sender)}" data-inspect-tab="diff" title="${esc(ev.path)}">${esc(ev.path)}</button>` : '',
+        ].join('');
+      };
+
+      const isDelivery = m.taskState === 'review' || m.taskState === 'done' || m.done === true;
+      const isIssue = m.taskState === 'failed' || m.taskState === 'blocked';
+      const writable = !isReadOnly && isMemberWritable(mem);
+
+      let contentHtml = '';
+      if (isDelivery) {
+        const resolvedDone = m.taskState === 'done'
+          || (m.taskId ? taskObj?.state === 'done' : mem?.taskState === 'done');
+        const upstreamStale = Boolean(taskObj?.upstreamStale || mem?.upstreamStale);
+        const dispatchStatus = taskObj?.dispatchStatus || mem?.dispatchStatus || '';
+        const leaseVer = taskObj?.leaseVersion ?? mem?.leaseVersion;
+        const resolvedTaskId = m.taskId || taskObj?.taskId || mem?.currentTaskId || '';
+        const l1Badge = resolvedDone ? '<span class="bs-tag ok">已验收</span>' : '<span class="bs-tag warn">待验收</span>';
+        const staleBadge = upstreamStale ? '<span class="bs-tag warn">上游已返工</span>' : '';
+        const actionBtns = [];
+        if (!isCoord && mem) {
+          actionBtns.push(`<button type="button" class="ghost-btn sm" data-worker="${esc(sender)}" data-inspect-tab="diff">看变更</button>`);
+        }
+        if (writable && !isCoord && !resolvedDone && !upstreamStale && (mem?.taskState === 'review' || m.taskState === 'review' || m.done)) {
+          actionBtns.push(`<button type="button" class="bs-primary-btn sm" data-accept="${esc(sender)}"${resolvedTaskId ? ` data-task-id="${esc(resolvedTaskId)}"` : ''}>验收</button>`);
+        } else if (writable && !isCoord && dispatchStatus === 'ready_manual') {
+          actionBtns.push(`<button type="button" class="bs-primary-btn sm" data-confirm-dispatch="${esc(sender)}"${resolvedTaskId ? ` data-task-id="${esc(resolvedTaskId)}"` : ''}${Number.isInteger(leaseVer) ? ` data-lease-version="${leaseVer}"` : ''}>确认派发</button>`);
+        }
+        contentHtml = `<div class="mb-card is-delivery ${resolvedDone ? 'is-done' : 'is-review'}">
+          <div class="mb-card-body mb-msg-body${showTr ? ' is-translated' : ''}${isLong && !isOpen ? ' is-clamped' : ''}">${bodyHtml}</div>
+          ${expandBtn ? `<div style="padding:0 11px 6px">${expandBtn}</div>` : ''}
+          <div class="mb-card-foot">
+            <div class="mb-ev-pills">${l1Badge}${staleBadge}${evPillsHtml(false)}</div>
+            ${actionBtns.length ? `<div class="mb-card-actions">${actionBtns.join('')}</div>` : ''}
+          </div>
+        </div>`;
+      } else if (isIssue) {
+        const isFailed = m.taskState === 'failed';
+        const stage = m.failedStage || (isFailed ? mem?.failedStage : '') || '';
+        const blockedOn = !isFailed ? (m.blockedOn || mem?.blockedOn || '') : '';
+        const l1Badge = isFailed ? '<span class="bs-tag bad">已失败</span>' : '<span class="bs-tag warn">已阻塞</span>';
+        const stageBadge = stage ? `<span class="bs-tag bad mono">${esc(stage)}</span>` : '';
+        const blockBadge = blockedOn ? `<span class="bs-tag warn">等待 @${esc(blockedOn)}</span>` : '';
+        const detailBtn = !isCoord && mem ? `<button type="button" class="ghost-btn sm" data-worker="${esc(sender)}">查看详情</button>` : '';
+        contentHtml = `<div class="mb-card ${isFailed ? 'is-error' : 'is-blocked'}">
+          <div class="mb-card-body mb-msg-body${showTr ? ' is-translated' : ''}${isLong && !isOpen ? ' is-clamped' : ''}">${bodyHtml}</div>
+          ${expandBtn ? `<div style="padding:0 11px 6px">${expandBtn}</div>` : ''}
+          <div class="mb-card-foot">
+            <div class="mb-ev-pills">${l1Badge}${stageBadge}${blockBadge}${evPillsHtml(isFailed)}</div>
+            ${detailBtn ? `<div class="mb-card-actions">${detailBtn}</div>` : ''}
+          </div>
+        </div>`;
+      } else {
+        contentHtml = `<div class="mb-msg-body${showTr ? ' is-translated' : ''}${isLong && !isOpen ? ' is-clamped' : ''}">${bodyHtml}</div>${expandBtn}`;
+      }
+
+      return `<li id="msg-${seq}" class="mb-msg">
+        <div class="mb-msg-gutter">
           <span class="bs-bee-tile sz-sm"${tileBg ? ` style="${esc(tileBg)}"` : ''} aria-hidden="true"><img alt="" width="22" height="18" src="${esc(src)}"></span>
         </div>
-        <div class="msg-main">
-          <header class="msg-head">
-            ${memberLink(sender)}
+        <div class="mb-msg-main">
+          <header class="mb-msg-head">
+            ${senderBtn}
+            ${handleHtml}
+            ${rolePill}${engPill}${langCtrl}
             <span class="seq">#${seq}</span>
-            ${chTag}
-            ${langCtrl}
-            <time title="${esc(rawTime)}">${esc(fmtFeedTime(rawTime))}</time>
+            <time class="mb-msg-time" title="${esc(rawTime)}">${esc(fmtFeedTime(rawTime))}</time>
           </header>
-          <div class="msg-body${showTr ? ' is-translated' : ''}${isLong && !isOpen ? ' is-clamped' : ''}">${formatFeedBody(rawBody)}</div>
-          ${isLong ? `<button type="button" class="msg-more" data-toggle-msg="${seq}">${isOpen ? '收起 ▴' : `展开全文 (${lineCount} 行) ▾`}</button>` : ''}
+          ${contentHtml}
         </div>
       </li>`;
-    }).join('') || (allMsgs.length
-      ? '<li class="empty">当前筛选条件下暂无消息。<button type="button" class="link-btn" data-feed-reset="1">显示全部消息</button></li>'
-      : '<li class="empty">还没有消息。</li>');
+    }).join('');
+  }
+  function renderFeed() {
+    $('older').hidden = !offset;
+    if ($('feed-older-wrap')) $('feed-older-wrap').hidden = !offset;
+    const trState = snap.translator || { enabled: false, running: false, pendingCount: 0, translatedCount: 0, error: null };
+    const trEnabled = Boolean(trState.enabled);
+    const trRunning = Boolean(trEnabled && (trState.running || (!snap.closed && trState.pendingCount > 0 && !trState.error)));
+    const { list, conv, channel, fallbackConvId } = syncActiveSelection();
+    const isReadOnly = isConversationReadOnly(conv, channel);
+    if (isReadOnly) composerOpen = false;
+    renderFeedRailAndPickers(list, conv, channel, fallbackConvId);
+    renderFeedHeaderAndPins(conv, channel, isReadOnly, trState, trEnabled, trRunning);
+    renderFeedStream(conv, channel, fallbackConvId, isReadOnly, trState, trEnabled, trRunning);
+    renderComposerBar(conv, channel, isReadOnly);
+    if ($('cnt-feed') && conv) {
+      const cnt = Number.isFinite(conv.messageCount)
+        ? conv.messageCount
+        : (snap.messages || []).filter(m => msgSessionId(m, fallbackConvId) === conv.id).length;
+      $('cnt-feed').textContent = String(cnt);
+    }
   }
   function jumpSeq(seq) {
     const origin = swarmId();
-    const curTarget = (snap?.messages || []).find(m => Number(m.seq) === seq);
-    if (feedFilter !== 'all' && curTarget && !matchesFeedFilter(curTarget, feedFilter)) {
-      feedFilter = 'all';
-    }
+    const focusTarget = target => {
+      if (!target) return;
+      const { list, isFallback, fallbackConvId } = syncActiveSelection();
+      const targetConv = msgSessionId(target, fallbackConvId);
+      if (list.some(c => c.id === targetConv)) {
+        activeConvId = targetConv;
+        activeChannelByConv[targetConv] = target.channel || 'main';
+      }
+      if (feedSearch || feedMemberFilter) {
+        feedSearch = '';
+        feedMemberFilter = '';
+        if ($('mb-search-input')) $('mb-search-input').value = '';
+      }
+    };
+    focusTarget((snap?.messages || []).find(m => Number(m.seq) === seq));
     chooseTab('feed');
     return run(async () => {
       while (origin === swarmId() && offset && Number(snap.messages[0]?.seq) > seq) await previousPage();
       if (origin === swarmId()) {
-        const afterTarget = (snap?.messages || []).find(m => Number(m.seq) === seq);
-        if (feedFilter !== 'all' && (!afterTarget || !matchesFeedFilter(afterTarget, feedFilter))) {
-          feedFilter = 'all';
-          renderFeed();
-        }
+        focusTarget((snap?.messages || []).find(m => Number(m.seq) === seq));
+        renderFeed();
         $(`msg-${seq}`)?.scrollIntoView({ block: 'center' });
       }
     });
@@ -522,9 +1074,12 @@
     $('closed').hidden = !snap?.closed;
     $('add').disabled = !active || snap.closed;
     $('export').disabled = !active;
-    $('composer').hidden = !active || snap.closed || snap.member !== 'coordinator' || tab !== 'feed';
+    if (!active || snap.closed || tab !== 'feed') $('composer').hidden = true;
     if ($('cnt-feed')) {
-      const nFeed = active ? (snap.totalMessages ?? snap.messages?.length ?? 0) : 0;
+      const sel = active ? syncActiveSelection() : null;
+      const nFeed = active
+        ? (sel?.conv && Number.isFinite(sel.conv.messageCount) ? sel.conv.messageCount : (snap.totalMessages ?? snap.messages?.length ?? 0))
+        : 0;
       $('cnt-feed').hidden = !active;
       $('cnt-feed').textContent = active ? String(nFeed) : '';
     }
@@ -568,10 +1123,18 @@
         inspector.close({ restoreFocus: false });
         $('add-dialog').close();
         $('composer').reset();
+        if ($('compose-text')) $('compose-text').style.height = '';
         $('raw-content').replaceChildren();
         expandedMsgs.clear();
+        expandedCheckpoints.clear();
         origToggleSeqs.clear();
-        feedFilter = 'all';
+        activeConvId = '';
+        activeChannelByConv = Object.create(null);
+        convMenuOpen = false;
+        feedSearch = '';
+        feedMemberFilter = '';
+        composerOpen = false;
+        if ($('mb-search-input')) $('mb-search-input').value = '';
         ++replayTicket;
         preparingReplay = false;
         replay = null;
@@ -650,14 +1213,113 @@
     const btn = buttons[(index + buttons.length) % buttons.length];
     chooseTab(btn.dataset.tab); btn.focus();
   };
+  if ($('mb-search-input')) {
+    $('mb-search-input').addEventListener('input', ev => {
+      feedSearch = ev.target.value;
+      if ($('mb-search-clr')) $('mb-search-clr').hidden = !feedSearch;
+      if (swarmId() && tab === 'feed') {
+        const { conv, channel, fallbackConvId } = syncActiveSelection();
+        const trState = snap.translator || { enabled: false, running: false, pendingCount: 0, translatedCount: 0, error: null };
+        const trEnabled = Boolean(trState.enabled);
+        const trRunning = Boolean(trEnabled && (trState.running || (!snap.closed && trState.pendingCount > 0 && !trState.error)));
+        renderFeedStream(conv, channel, fallbackConvId, isConversationReadOnly(conv, channel), trState, trEnabled, trRunning);
+      }
+    });
+  }
+  if ($('mb-search-clr')) {
+    $('mb-search-clr').onclick = () => {
+      feedSearch = '';
+      if ($('mb-search-input')) $('mb-search-input').value = '';
+      if (swarmId()) renderFeed();
+    };
+  }
+  if ($('mb-compose-toggle')) {
+    $('mb-compose-toggle').onclick = () => {
+      if (!swarmId()) return;
+      const { conv, channel } = syncActiveSelection();
+      if (isConversationReadOnly(conv, channel)) return;
+      composerOpen = !composerOpen;
+      renderComposerBar(conv, channel, false);
+      if (composerOpen) {
+        resizeComposer();
+        $('compose-text')?.focus();
+      }
+    };
+  }
+  if ($('mb-compose-close')) {
+    $('mb-compose-close').onclick = () => {
+      composerOpen = false;
+      if (swarmId()) {
+        const { conv, channel } = syncActiveSelection();
+        renderComposerBar(conv, channel, isConversationReadOnly(conv, channel));
+      }
+    };
+  }
+  document.addEventListener('click', ev => {
+    if (convMenuOpen && !ev.target.closest('#mb-conv-picker')) {
+      convMenuOpen = false;
+      if (swarmId() && tab === 'feed') renderFeed();
+    }
+  });
   $('board').addEventListener('click', ev => {
-    const btn = ev.target.closest('[data-worker], [data-accept], [data-jump], [data-toggle-msg], [data-feed-filter], [data-feed-reset], [data-feed-lang], [data-toggle-orig]');
-    if (!btn) return;
-    if (btn.dataset.feedFilter) {
-      feedFilter = btn.dataset.feedFilter;
-      renderFeed();
+    if (ev.target.closest('#mb-conv-trigger')) {
+      convMenuOpen = !convMenuOpen;
+      if (swarmId()) renderFeed();
       return;
     }
+    const pickConv = ev.target.closest('[data-pick-conv]');
+    if (pickConv) {
+      activeConvId = pickConv.dataset.pickConv;
+      convMenuOpen = false;
+      feedMemberFilter = '';
+      feedSearch = '';
+      composerOpen = false;
+      if ($('mb-search-input')) $('mb-search-input').value = '';
+      if (swarmId()) renderFeed();
+      return;
+    }
+    const pickCh = ev.target.closest('[data-pick-ch]');
+    if (pickCh) {
+      if (activeConvId) activeChannelByConv[activeConvId] = pickCh.dataset.pickCh;
+      feedMemberFilter = '';
+      composerOpen = false;
+      if (swarmId()) renderFeed();
+      return;
+    }
+    const ckpt = ev.target.closest('[data-toggle-ckpt]');
+    if (ckpt) {
+      const s = Number(ckpt.dataset.toggleCkpt);
+      if (expandedCheckpoints.has(s)) expandedCheckpoints.delete(s); else expandedCheckpoints.add(s);
+      if (swarmId()) renderFeed();
+      return;
+    }
+    const filterMem = ev.target.closest('[data-filter-member]');
+    if (filterMem) {
+      const name = filterMem.dataset.filterMember;
+      feedMemberFilter = feedMemberFilter === name ? '' : name;
+      if (swarmId()) renderFeed();
+      return;
+    }
+    if (ev.target.id === 'mb-clear-filters') {
+      feedMemberFilter = '';
+      feedSearch = '';
+      if ($('mb-search-input')) $('mb-search-input').value = '';
+      if (swarmId()) renderFeed();
+      return;
+    }
+    const insertAt = ev.target.closest('[data-insert-at]');
+    if (insertAt) {
+      const ta = $('compose-text');
+      if (ta) {
+        const tag = `@${insertAt.dataset.insertAt} `;
+        ta.value = ta.value ? `${ta.value.trimEnd()} ${tag}` : tag;
+        resizeComposer();
+        ta.focus();
+      }
+      return;
+    }
+    const btn = ev.target.closest('[data-worker], [data-accept], [data-confirm-dispatch], [data-jump], [data-toggle-msg], [data-feed-lang], [data-toggle-orig]');
+    if (!btn) return;
     if (btn.dataset.feedLang) {
       feedLang = btn.dataset.feedLang === 'original' ? 'original' : 'translated';
       origToggleSeqs.clear();
@@ -670,11 +1332,6 @@
       renderFeed();
       return;
     }
-    if (btn.dataset.feedReset) {
-      feedFilter = 'all';
-      renderFeed();
-      return;
-    }
     if (btn.dataset.toggleMsg) {
       const s = Number(btn.dataset.toggleMsg);
       if (expandedMsgs.has(s)) expandedMsgs.delete(s); else expandedMsgs.add(s);
@@ -682,8 +1339,21 @@
       return;
     }
     if (btn.dataset.jump) { jumpSeq(Number(btn.dataset.jump)); return; }
-    if (btn.dataset.worker) inspector.open(btn.dataset.worker);
-    if (btn.dataset.accept) accept(btn.dataset.accept);
+    if (btn.dataset.confirmDispatch) {
+      confirmDispatch(btn.dataset.confirmDispatch, { taskId: btn.dataset.taskId, leaseVersion: btn.dataset.leaseVersion });
+      return;
+    }
+    if (btn.dataset.accept) {
+      accept(btn.dataset.accept, { taskId: btn.dataset.taskId });
+      return;
+    }
+    if (btn.dataset.worker) inspector.open(btn.dataset.worker, btn.dataset.inspectTab || 'stream');
+  });
+  $('board').addEventListener('dblclick', ev => {
+    const filterMem = ev.target.closest('[data-filter-member]');
+    if (filterMem && filterMem.dataset.filterMember && filterMem.dataset.filterMember !== 'coordinator') {
+      inspector.open(filterMem.dataset.filterMember);
+    }
   });
   if ($('feed-listener-toggle')) {
     $('feed-listener-toggle').onclick = () => {
@@ -692,9 +1362,9 @@
       run(async () => {
         if (!currentlyEnabled) {
           const ok = await ask(
-            '开启监听蜂同声传译？',
-            'Better Swarm 将记住此偏好：下次及当前蜂群有新对话时，自动在后台静默调用 Antigravity 内置 flash 模型翻译成人话并直接显示（消耗少量额度）。可随时在右上角一键关闭，或单条切换原文。',
-            '启动监听蜂',
+            '开启监听蜂？',
+            '开启后将自动翻译消息板内容，可随时关闭或单条切换原文。',
+            '启动',
           );
           if (!ok) return;
         }
@@ -705,10 +1375,10 @@
           if (!currentlyEnabled) {
             feedLang = 'translated';
             origToggleSeqs.clear();
-            toast('已开启监听蜂：后续将自动用内置 flash 模型显示译文');
+            toast('已开启监听蜂');
           } else {
             origToggleSeqs.clear();
-            toast('已关闭监听蜂（恢复原版消息板，0 额外消耗）');
+            toast('已关闭监听蜂');
           }
           bumpFastPoll();
           await poll(true);
@@ -750,19 +1420,26 @@
   $('refresh').onclick = () => { bumpFastPoll(); void poll(true); };
   $('composer').onsubmit = ev => {
     ev.preventDefault();
-    const input = $('compose-text'), btn = $('composer').querySelector('button'), text = input.value.trim();
-    if (!text || btn.disabled) return;
+    const input = $('compose-text'), btn = $('composer').querySelector('button[type="submit"]'), text = input.value.trim();
+    const { conv, channel } = syncActiveSelection();
+    if (!text || btn.disabled || isConversationReadOnly(conv, channel)) return;
+    const chId = channel?.id || 'main';
+    const postBody = chId && chId !== 'main' ? { text, channel: chId } : { text };
     btn.disabled = true;
     run(async () => {
       try {
-        await request('/api/post', 'POST', scoped({ text }));
-        if (input.value.trim() === text) input.value = '';
-        toast('消息已发送');
+        await request('/api/post', 'POST', scoped(postBody));
+        if (input.value.trim() === text) {
+          input.value = '';
+          input.style.height = '';
+        }
+        toast(chId !== 'main' ? `已发送至 #${channelLabel(channel)}` : '消息已发送');
         bumpFastPoll();
         await poll();
       } finally { btn.disabled = false; }
     });
   };
+  $('compose-text').addEventListener('input', resizeComposer);
   $('compose-text').onkeydown = ev => {
     if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') { ev.preventDefault(); $('composer').requestSubmit(); }
   };

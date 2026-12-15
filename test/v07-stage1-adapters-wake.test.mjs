@@ -140,7 +140,7 @@ test('argument prompts use unique private files above threshold while stdin and 
   const f = fixture(t);
   for (const id of ['dsh', 'opencode', 'pi']) {
     const adapter = createAdapter(getProvider(id, { env: f.env }));
-    const prompt = 'ÍêÕûÌáÊ¾\n'.repeat(1000);
+    const prompt = 'ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ê¾\n'.repeat(1000);
     const first = adapter.buildTurnCommand({ prompt, promptDir: path.join(f.temp, 'prompts') });
     const second = adapter.buildTurnCommand({ prompt, promptDir: path.join(f.temp, 'prompts') });
     assert.notEqual(first.promptFile, second.promptFile);
@@ -182,6 +182,7 @@ test('legacy initialization seeds immediately, restart preserves cursor and init
   const f = fixture(t);
   await makeSwarm(f);
   const old = await board.postMessage('wake', { sender: 'worker', text: '@coordinator historical', env: f.env });
+  rmSync(cursorFile(f), { force: true });
   const wake = watcher(t, f);
   assert.equal(readJsonSafe(cursorFile(f)).initialized, true);
   assert.equal(readJsonSafe(cursorFile(f)).cursors['wake::conv-wake'].lastWokenSeq, old.seq);
@@ -215,6 +216,7 @@ test('swarms created after watcher initialization wake normally and late-discove
   assert.equal(readJsonSafe(cursorFile(f, 'new')).cursors['new::conv-new'].lastWokenSeq, posted.seq);
   await makeSwarm(f, 'legacy');
   const historical = await board.postMessage('legacy', { sender: 'worker', text: '@coordinator old swarm', env: f.env });
+  rmSync(cursorFile(f, 'legacy'), { force: true });
   const stateFile = path.join(getSwarmDir('legacy', f.env), 'members.json');
   const state = readJsonSafe(stateFile);
   state.createdAt = '2020-01-01T00:00:00.000Z';

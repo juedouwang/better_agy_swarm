@@ -112,7 +112,7 @@ export function createWakeWatcher({ env = process.env, agentApiBin, debounceMs =
     const cancelled = new Set(workers.filter(member => member.taskState === 'cancelled').map(member => member.name));
     const messages = board.readMessages(swarm.swarmId, { sinceSeq: cursor.lastWokenSeq, all: true, env: dataEnv })
       .filter(message => channel ? message.channel === channel.name : !guestHuddles.some(ch => message.channel === ch.name))
-      .filter(message => channel || message.sender !== 'coordinator' && !cancelled.has(message.sender))
+      .filter(message => message.sender !== 'coordinator' && (channel || !cancelled.has(message.sender)))
       .filter(message => !isCheckpoint(message.text))
       .filter(message => channel || message.recipients?.includes('coordinator')
         || ['blocked', 'failed'].includes(message.taskState)

@@ -198,24 +198,33 @@ test('persistent repo swarm: repo-index registration, English callsigns, idle ha
   assert.equal(idleState.members['dev-beta'].activeChannel, null);
   assert.equal(board.isMainQueenBusy(idleState, { excludeConversationId: 'conv-session-b' }), false);
 
-  // Session B attaches to idle persistent swarm -> seamless hot handover
-  const handover = await f.callOk('bswarm', {
+  // Session B attaches to persistent swarm -> v0.7 peer lane (no implicit hijacking); explicit takeover still hands over
+  const attached = await f.callOk('bswarm', {
     action: 'init',
     repo_root: f.repo,
     conversation_id: 'conv-session-b',
   });
+  assert.equal(attached.mode, 'lane_attached');
+  assert.equal(attached.created, false);
+  assert.equal(attached.swarm_id, swarmId);
+  assert.equal(attached.persistent, true);
+  assert.deepEqual([...attached.idle_members].sort(), ['dev-alpha', 'dev-beta']);
+  assert.equal(board.getSwarmState(swarmId, { env: f.env }).conversationId, 'conv-session-a');
+
+  const handover = await f.callOk('bswarm', {
+    action: 'init',
+    repo_root: f.repo,
+    takeover: true,
+    conversation_id: 'conv-session-b',
+  });
   assert.equal(handover.mode, 'handover');
-  assert.equal(handover.created, false);
-  assert.equal(handover.swarm_id, swarmId);
-  assert.equal(handover.persistent, true);
-  assert.deepEqual([...handover.idle_members].sort(), ['dev-alpha', 'dev-beta']);
 
   const afterHandover = board.getSwarmState(swarmId, { env: f.env });
   assert.equal(afterHandover.conversationId, 'conv-session-b');
   assert.equal(afterHandover.members.coordinator.conversationId, 'conv-session-b');
 
-  // Close & reopen persistent swarm -> restores closed=false and repo-index entry
-  await f.callOk('bswarm', { action: 'close', swarm_id: swarmId, conversation_id: 'conv-session-b' });
+  // Close project & reopen persistent swarm -> restores closed=false and repo-index entry
+  await f.callOk('bswarm_admin', { action: 'close_project', swarm_id: swarmId, conversation_id: 'conv-session-b' });
   assert.equal(board.findPersistentSwarmByRepo(f.repo, { env: f.env }), null);
   await f.callOk('bswarm', { action: 'reopen', swarm_id: swarmId, conversation_id: 'conv-session-c' });
   const reopened = board.getSwarmState(swarmId, { env: f.env });
@@ -264,28 +273,27 @@ test('busy main queen conflict attaches guest session without hijacking, runs re
   await f.callOk('bswarm', { action: 'task', swarm_id: swarmId, name: 'idle-vet', task_state: 'done', conversation_id: 'conv-a' });
   await board.updateMember(swarmId, { name: 'idle-vet', patch: { status: 'waiting' }, env: f.env });
 
-  // Session B calls init without takeover -> attached_conflict; Session A keeps Queen!
+  // Session B calls init without takeover -> v0.7 peer lane; Session A keeps primary conversationId!
   const conflict = await f.callOk('bswarm', {
     action: 'init',
     repo_root: f.repo,
     title: 'Session B Side Investigation',
     conversation_id: 'conv-b',
   });
-  assert.equal(conflict.mode, 'attached_conflict');
+  assert.equal(conflict.mode, 'lane_attached');
   assert.equal(conflict.created, false);
   assert.equal(conflict.swarm_id, swarmId);
-  assert.equal(conflict.queen_conversation_id, 'conv-a');
-  assert.ok(conflict.busy_members.includes('main-busy'));
+  assert.ok(conflict.active_lanes.includes('conv-a'));
+  assert.ok(conflict.active_lanes.includes('conv-b'));
   assert.ok(conflict.idle_members.includes('idle-vet'));
-  assert.match(conflict.hint, /huddle_open/);
 
   const stateConflict = board.getSwarmState(swarmId, { env: f.env });
   assert.equal(stateConflict.conversationId, 'conv-a', 'Session B must never hijack Session A queen');
-  assert.ok(stateConflict.attachedSessions['conv-b']);
+  assert.ok(stateConflict.sessionLanes['conv-b']?.active);
 
-  // Guest Session B is blocked from main coordinator mutations like close
-  const guestClose = await f.callRaw('bswarm', { action: 'close', swarm_id: swarmId, conversation_id: 'conv-b' });
-  assert.equal(guestClose.isError, true);
+  // Peer Session B cannot mutate Session A's busy worker
+  const crossMutate = await f.callRaw('bswarm', { action: 'task', swarm_id: swarmId, name: 'main-busy', task_state: 'cancelled', conversation_id: 'conv-b' });
+  assert.equal(crossMutate.isError, true);
 
   // Busy guard: trying to pull busy #main worker into huddle MUST fail
   const stealBusy = await f.callRaw('bswarm', {
@@ -327,7 +335,7 @@ test('busy main queen conflict attaches guest session without hijacking, runs re
   assert.equal(stateHuddle.members[autoBeeName].activeChannel, 'huddle-auth');
   assert.equal(stateHuddle.members['main-busy'].activeChannel, 'main');
 
-  // Guest Session B can post to its own huddle, cannot post to #main
+  // Peer Session B posts to its own huddle and carries its sessionId on main posts
   const guestPostHuddle = await f.callOk('bswarm_board', {
     action: 'post',
     swarm_id: swarmId,
@@ -336,14 +344,14 @@ test('busy main queen conflict attaches guest session without hijacking, runs re
     conversation_id: 'conv-b',
   });
   assert.equal(guestPostHuddle.channel, 'huddle-auth');
-  const guestPostMain = await f.callRaw('bswarm_board', {
+  const peerPostMain = await f.callOk('bswarm_board', {
     action: 'post',
     swarm_id: swarmId,
     channel: 'main',
-    text: 'Trying to pollute main',
+    text: 'Peer session update',
     conversation_id: 'conv-b',
   });
-  assert.equal(guestPostMain.isError, true);
+  assert.equal(peerPostMain.sessionId, 'conv-b');
 
   // Sidecar snapshot exposes sessions + callsigns + sessionGroup while huddle is active
   const activeSnap = f.api.getSwarm({ conversationId: 'conv-b', omitRaw: '1' });
@@ -930,13 +938,13 @@ test('init defaults to persistent for repo_root, handover keeps previous session
   const redirectedSnap = f.api.getSwarm({ conversationId: 'conv-legacy', omitRaw: '1' });
   assert.equal(redirectedSnap.activeSwarmId, initA.swarm_id);
 
-  // 4. Session B calls init with same repo_root (no persistent flag) -> hot handover to same swarm!
+  // 4. Session B calls init with same repo_root (no persistent flag) -> attaches peer lane to same swarm!
   const initB = await f.callOk('bswarm', {
     action: 'init',
     repo_root: f.repo,
     conversation_id: 'conv-shared-b',
   });
-  assert.equal(initB.mode, 'handover');
+  assert.equal(initB.mode, 'lane_attached');
   assert.equal(initB.swarm_id, initA.swarm_id);
 
   // BOTH Session A and Session B see the SAME shared persistent swarm in Sidecar!

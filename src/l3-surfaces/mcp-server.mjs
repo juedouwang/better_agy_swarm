@@ -1,6 +1,7 @@
+import * as runner from '../l2-providers/runner.mjs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { writeFileSync, mkdirSync, writeSync, createReadStream } from 'node:fs';
+import { writeFileSync, mkdirSync, writeSync, createReadStream, existsSync, readdirSync, rmSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import * as board from '../l1-board/board.mjs';
 import * as batchStore from '../l1-board/batch-store.mjs';
@@ -28,7 +29,7 @@ const deptChoice = choice(DEPARTMENTS);
 const BSWARM_ACTIONS = ['init', 'add', 'status', 'switch', 'retry', 'kill', 'close', 'task', 'huddle_open', 'huddle_conclude', 'reopen'];
 const BOARD_ACTIONS = ['join', 'post', 'read', 'wait'];
 const BATCH_ACTIONS = ['create', 'run', 'claim', 'submit', 'status', 'results', 'retry', 'cancel', 'reduce'];
-const ADMIN_ACTIONS = ['plan', 'diff', 'export', 'channel_create', 'channel_join', 'channel_leave', 'channel_archive', 'providers', 'divisions', 'dispatch', 'force_cleanup'];
+const ADMIN_ACTIONS = ['plan', 'diff', 'export', 'channel_create', 'channel_join', 'channel_leave', 'channel_archive', 'providers', 'divisions', 'dispatch', 'force_cleanup', 'confirm_dispatch', 'lead_grant', 'lead_revoke', 'close_project'];
 function tool(name, description, properties, required = ['action']) {
   return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } };
 }
@@ -67,6 +68,8 @@ const tools = [
     request_id: str, brief: str, engine: str, model: str, variant: str, reasoning_effort: str,
     workspace: workspaceChoice, capability: capabilityChoice, department: deptChoice, role_slot: str, specialty: str,
     fork_from: str, force: bool, task_id: str, task_version: int, lease_version: int,
+    depends_on: { type: 'array', items: obj }, auto_dispatch: bool, ack_stale: bool,
+    max_subworkers: int, grant_version: int, reuse_idle: bool, task_state: stateChoice, note: str,
     goal_title: str, goal_line: str, plan: obj, goal: obj, tasks: obj, threads: { type: 'array', items: obj },
   }),
 ];
@@ -283,17 +286,29 @@ export function createMcpHandler({ env = process.env } = {}) {
     }
     const argConv = typeof args.conversation_id === 'string' && args.conversation_id.trim() ? args.conversation_id.trim() : '';
     const conv = envId.envConv || argConv;
+    if (conv && state.sessionLanes?.[conv]?.active) return { isWorker: false, isGuest: false, conversationId: conv, lockedMember: null };
     if (conv && state.attachedSessions?.[conv]) return { isWorker: false, isGuest: true, conversationId: conv, lockedMember: null };
     const argMember = argConv ? resolveMemberForConversation(state, argConv) : null;
     if (argMember && argMember !== 'coordinator') {
       return { isWorker: true, envLocked: false, lockedMember: argMember, crossSwarm: false };
     }
-    return { isWorker: false, envLocked: false, lockedMember: null, crossSwarm: false };
+    return { isWorker: false, envLocked: false, lockedMember: null, crossSwarm: false, conversationId: conv || state.conversationId };
   }
   function guardManage(state, args) {
     if (['diff', 'export', 'providers', 'divisions'].includes(args.action)) return;
     const trust = resolveCallerTrust(state, args);
-    if (trust.isWorker) throw new Error('Recursion guard: workers cannot create nested swarms or mutate swarm management');
+    if (trust.isWorker) {
+      const lead = state.leadGrants?.[trust.lockedMember];
+      if (!trust.crossSwarm && lead?.active && isNativeAntigravityMember(state.members[trust.lockedMember]) && ['dispatch', 'confirm_dispatch', 'task', 'retry'].includes(args.action)) {
+        const taskMember = state.tasks?.[args.task_id]?.assignee;
+        const targets = [...(args.names || []), ...(args.name && state.members[args.name] ? [args.name] : []), ...(taskMember ? [taskMember] : []), ...Object.keys(args.tasks && !Array.isArray(args.tasks) ? args.tasks : {})];
+        const channel = args.channel || (args.action === 'dispatch' ? lead.channel : state.members[args.name || taskMember]?.activeChannel);
+        if (channel !== lead.channel || targets.some(name => state.members[name]?.activeChannel !== lead.channel)) throw new Error('403 Scoped Lead channel boundary');
+        board.assertLeadAuthority(state, { memberName: trust.lockedMember, channel, grantVersion: args.grant_version });
+        return;
+      }
+      throw new Error('Recursion guard: workers cannot create nested swarms or mutate swarm management');
+    }
     if (trust.isGuest && !['huddle_open', 'huddle_conclude', 'status'].includes(args.action)) throw new Error('Guest sessions may only manage their own huddles');
   }
   const resolve = (args, { ignoreArgConversation = false } = {}) => {
@@ -346,12 +361,11 @@ export function createMcpHandler({ env = process.env } = {}) {
           await board.reopenSwarm(repoSwarm.swarmId, { conversationId, env });
           mode = 'reopened';
         } else {
-          const mainBusy = board.isMainQueenBusy(repoSwarm, { excludeConversationId: conversationId });
-          const handover = !mainBusy || args.takeover === true || repoSwarm.conversationId === conversationId;
+          const handover = args.takeover === true;
           await (handover
             ? board.handoverCoordinator(repoSwarm.swarmId, { conversationId, env })
-            : board.attachSession(repoSwarm.swarmId, { conversationId, label: args.title || null, env }));
-          mode = handover ? 'handover' : 'attached_conflict';
+            : board.attachSessionLane(repoSwarm.swarmId, { conversationId, label: args.title || null, env }));
+          mode = handover ? 'handover' : 'lane_attached';
         }
         let latest = board.getSwarmState(repoSwarm.swarmId, { env });
         if (projectTitle && !latest.title) {
@@ -359,7 +373,8 @@ export function createMcpHandler({ env = process.env } = {}) {
         }
         const providers = providerSummary({ repoRoot: latest.repoRoot, env, includeUnavailable: true });
         return {
-          mode, created: false,
+          mode, created: false, session_id: conversationId,
+          active_lanes: Object.values(latest.sessionLanes || {}).filter(lane => lane.active).map(lane => lane.sessionId),
           swarm_id: latest.swarmId, title: latest.title, persistent: true,
           idle_members: board.findIdleMembers(latest, {}).map(m => m.name),
           active_huddles: Object.values(latest.channels || {}).filter(ch => ch.kind === 'huddle' && !ch.archived),
@@ -394,6 +409,12 @@ export function createMcpHandler({ env = process.env } = {}) {
     if (!existing && !id && wantPersistent && args.repo_root) {
       id = board.allocateProjectSwarmId(args.repo_root, { env });
     }
+    let handoverMode = null;
+    if (existing?.persistent && !existing.closed && args.takeover === true && conversationId && existing.conversationId !== conversationId) {
+      await board.handoverCoordinator(existing.swarmId, { conversationId, env });
+      existing = board.getSwarmState(existing.swarmId, { env });
+      handoverMode = 'handover';
+    }
     const resolvedTitle = wantPersistent && projectTitle ? projectTitle : args.title;
     let swarm = existing
       ? (!existing.persistent && args.title !== undefined ? await board.setTitle(id, { title: args.title, env }) : existing)
@@ -408,6 +429,7 @@ export function createMcpHandler({ env = process.env } = {}) {
     const divisions = divisionSummary({ repoRoot: latestSwarm.repoRoot, env, providers });
     if (compact) {
       return {
+        ...(handoverMode ? { mode: handoverMode } : {}),
         swarm_id: latestSwarm.swarmId,
         title: latestSwarm.title || '',
         created: !existing,
@@ -428,7 +450,7 @@ export function createMcpHandler({ env = process.env } = {}) {
   }
   async function idempotentAdmin(id, state, args, operation) {
     if (!args.request_id) return operation();
-    const callerKey = args.action === 'join' ? args.name : (args.conversation_id || state.conversationId || 'coordinator');
+    const callerKey = args.action === 'join' ? args.name : (callerContext(state, args).parentLead || callerContext(state, args).sessionId || 'coordinator');
     const key = [getSwarmDir(id, env), callerKey, args.action, args.request_id].join(':');
     const previous = mutationQueues.get(key) || Promise.resolve();
     const pending = previous.catch(() => {}).then(async () => {
@@ -447,27 +469,66 @@ export function createMcpHandler({ env = process.env } = {}) {
     mutationQueues.set(key, pending);
     try { return await pending; } finally { if (mutationQueues.get(key) === pending) mutationQueues.delete(key); }
   }
+  function callerContext(state, args) {
+    const trust = resolveCallerTrust(state, args);
+    const lead = trust.isWorker ? state.leadGrants?.[trust.lockedMember] : null;
+    return { sessionId: lead?.sessionId || (trust.isWorker ? state.members[trust.lockedMember]?.sessionOwner : null) || trust.conversationId || env.ANTIGRAVITY_CONVERSATION_ID || args.conversation_id || state.conversationId,
+      actor: lead?.active ? trust.lockedMember : 'coordinator', parentLead: lead?.active ? trust.lockedMember : null };
+  }
+  async function dispatchEvents(id, events) {
+    if (runner.dispatchDagEvents) return runner.dispatchDagEvents(id, events || [], { env });
+    const state = board.getSwarmState(id, { env });
+    for (const event of events || []) {
+      const member = state.members[event.assignee];
+      if (event.type === 'auto_dispatched' && member && !isNativeAntigravityMember(member)) triggerWorkerWakeup({ swarmId: id, memberName: member.name, env });
+    }
+  }
+  async function clearReusedSession(id, member) {
+    await board.updateMember(id, { name: member.name, patch: { sessionId: null, forkSource: null, forkMode: null,
+      ...(isNativeAntigravityMember(member) ? { conversationId: null } : {}) }, env });
+    if (runner.clearMemberRunnerSessionState) await runner.clearMemberRunnerSessionState(id, member.name, { env });
+    else {
+      const logs = path.join(getSwarmDir(id, env), 'logs');
+      if (existsSync(logs)) for (const file of readdirSync(logs)) {
+        if (file.startsWith(member.name + '.') && /summary|fork-context|session/.test(file)) rmSync(path.join(logs, file), { force: true });
+      }
+    }
+  }
+  async function wakeDispatched(id, member, result = {}) {
+    const state = board.getSwarmState(id, { env });
+    const task = state.tasks?.[member.currentTaskId];
+    if ((task?.dispatchStatus || member.dispatchStatus) !== 'dispatched') return result;
+    if (isNativeAntigravityMember(member)) result.nativePrompt = buildNativeWorkerPrompt({ swarmId: id, ...member,
+      channels: member.activeChannel ? [member.activeChannel] : [], recentMessages: recentSessionMessages(id, { channel: member.activeChannel, env }) });
+    else result.wakeup = triggerWorkerWakeup({ swarmId: id, memberName: member.name, env });
+    return result;
+  }
   async function doDispatch(id, state, args) {
     guardManage(state, args);
-    if (!args.fork_from || (args.fork_from !== 'coordinator' && !Object.hasOwn(state.members, args.fork_from))) throw new Error('fork_from must name coordinator or an existing member');
     if (!args.name || !isSafeMemberName(args.name)) throw new Error('Valid name is required');
+    if (args.fork_from && args.fork_from !== 'coordinator' && !state.members[args.fork_from]) throw new Error('Unknown fork source');
     return idempotentAdmin(id, state, args, async () => {
-      const source = state.members[args.fork_from];
-      const recent = board.readMessages(id, { all: true, env }).filter(message => !message.control && message.kind !== 'control' && message.type !== 'control').slice(-10);
-      let diffStat = '';
-      try { diffStat = getWorkspaceDiff(source?.workspace || state.repoRoot, { maxChars: 0 }).diffStat; } catch {}
-      const summaryFile = path.join(getSwarmDir(id, env), 'logs', args.name + '.fork-context.md');
-      const summaryText = ['# Fork context', '## Source', JSON.stringify({ name: args.fork_from, engine: source?.engine || null, sessionId: source?.sessionId || null, brief: source?.brief || null, workspace: source?.workspace || state.repoRoot }), '## Recent board messages', ...recent.map(message => JSON.stringify(message)), '## Swarm decisions', JSON.stringify(state.decisions || []), '## Workspace diff stat', diffStat || '(no diff stat)'].join('\n');
-      mkdirSync(path.dirname(summaryFile), { recursive: true });
-      writeFileSync(summaryFile, summaryText, 'utf8');
-      const added = await doAdd(id, state, { ...args, action: 'add', workspace: args.workspace === 'branch' ? 'branch' : 'share', no_spawn: true, isolatedDispatch: true }, { compact: false });
-      const target = added.member;
-      const predictedMode = args.fork_from !== 'coordinator' && !isNativeAntigravityMember(target) && supportsNativeFork(target.engine) && source?.engine === target.engine && Boolean(source?.sessionId) ? 'native' : 'summary';
-      const member = await board.updateMember(id, { name: args.name, patch: { forkSource: { memberName: args.fork_from, engine: source?.engine || null, sessionId: source?.sessionId || null, summaryFile }, forkMode: predictedMode }, env });
-      const response = { swarm_id: id, member, fork_mode: predictedMode, summary_file: summaryFile };
-      if (isNativeAntigravityMember(member)) response.nativePrompt = added.nativePrompt;
-      else response.wakeup = triggerWorkerWakeup({ swarmId: id, memberName: args.name, env });
-      return response;
+      const context = callerContext(state, args);
+      const grant = context.parentLead ? state.leadGrants[context.parentLead] : null;
+      const channel = args.channel || grant?.channel || 'main';
+      const added = await doAdd(id, state, { ...args, action: 'dispatch', channel,
+        reuse_idle: args.reuse_idle === true || Boolean(state.members[args.name] && board.isPoolIdle(state, state.members[args.name])),
+        workspace: args.fork_from ? (args.workspace === 'branch' ? 'branch' : 'share') : args.workspace,
+        no_spawn: true, isolatedDispatch: Boolean(args.fork_from) }, { compact: false });
+      let member = added.member;
+      const response = { ...added, swarm_id: id };
+      if (args.fork_from) {
+        const source = state.members[args.fork_from];
+        const summaryFile = path.join(getSwarmDir(id, env), 'logs', member.name + '.fork-context.md');
+        const recent = board.readMessages(id, { all: true, env }).filter(message => !message.control && (!message.sessionId || message.sessionId === context.sessionId)).slice(-10);
+        mkdirSync(path.dirname(summaryFile), { recursive: true });
+        writeFileSync(summaryFile, ['# Fork context', JSON.stringify({ name: args.fork_from, brief: source?.brief, sessionId: source?.sessionId }), ...recent.map(message => JSON.stringify(message)), '## Swarm decisions', JSON.stringify(state.decisions || [])].join('\n'), 'utf8');
+        const mode = args.fork_from !== 'coordinator' && !isNativeAntigravityMember(member) && supportsNativeFork(member.engine) && source?.engine === member.engine && source?.sessionId ? 'native' : 'summary';
+        member = await board.updateMember(id, { name: member.name, patch: { forkSource: { memberName: args.fork_from, engine: source?.engine || null, sessionId: source?.sessionId || null, summaryFile }, forkMode: mode }, env });
+        Object.assign(response, { member, fork_mode: mode, summary_file: summaryFile });
+      }
+      delete response.nativePrompt;
+      return wakeDispatched(id, member, response);
     });
   }
   async function doForceCleanup(id, state, args) {
@@ -522,7 +583,9 @@ export function createMcpHandler({ env = process.env } = {}) {
     });
   }
   async function doAdd(id, state, args, { compact = true } = {}) {
-    guardManage(state, { ...args, action: 'add' });
+    guardManage(state, { ...args, action: args.action === 'dispatch' ? 'dispatch' : 'add' });
+    const context = callerContext(state, args);
+    const callerSession = context.sessionId;
     if (state.closed) throw new Error('Swarm is closed');
     if (args.workers !== undefined) {
       if (args.name !== undefined || args.brief !== undefined || args.tasks !== undefined || args.n !== undefined) {
@@ -561,18 +624,22 @@ export function createMcpHandler({ env = process.env } = {}) {
     if (args.reuse_idle === true && args.workers === undefined && args.tasks === undefined && args.n === undefined) {
       const policy = enforceDivisionPolicy({ department: args.department, roleSlot: args.role_slot, specialty: args.specialty,
         name: baseName, brief: sharedBrief, capability: args.capability, workspace: args.workspace }, { repoRoot: state.repoRoot, env, providers });
-      for (const member of board.findIdleMembers(state, { department: args.department, slotId: policy.slotId })) {
-        if (member.department === 'builder' && member.managed && member.workspace) {
+      for (const member of board.findIdleMembers(state, { department: args.department, slotId: policy.slotId }).sort((a, b) => Number(b.name === baseName) - Number(a.name === baseName))) {
+        if (member.managed && member.workspace) {
           const refresh = await refreshCleanWorktree(member.workspace, { repoRoot: state.repoRoot, baseCommit: member.baseCommit });
           if (refresh.refreshed === false) continue;
         }
-        const assigned = await board.assignMemberToTask(id, { name: member.name, brief: sharedBrief, channel: args.channel,
-          sessionOwner: args.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID || state.conversationId,
-          capability: member.capability, baseCommit: member.baseCommit, env });
-        const result = assigned?.member ? assigned : { member: board.getSwarmState(id, { env }).members[member.name] };
-        if (isNativeAntigravityMember(result.member)) result.nativePrompt = buildNativeWorkerPrompt({ swarmId: id, ...result.member,
-          brief: sharedBrief, briefSeq: result.briefPost?.seq || 0, channels: args.channel ? [args.channel] : [], recentMessages: recentSessionMessages(id, { channel: args.channel, env }) });
-        else if (!args.no_spawn) result.wakeup = triggerWorkerWakeup({ swarmId: id, memberName: member.name, env });
+        const assigned = await board.dispatchTask(id, { name: member.name, brief: sharedBrief, channel: args.channel,
+          sessionId: callerSession, dependsOn: args.depends_on, autoDispatch: args.auto_dispatch !== false,
+          parentLead: context.parentLead, grantVersion: args.grant_version, capability: member.capability, baseCommit: member.baseCommit, reason: 'reuse_assign', env });
+        if (assigned.crossSession) {
+          await clearReusedSession(id, member);
+          const workspace = await provisionWorkspaceAsync({ mode: member.capability !== 'readonly' && member.mode === 'inherit' && Object.values(state.members).some(other => other.name !== 'coordinator' && other.name !== member.name && other.mode === 'inherit' && other.capability !== 'readonly' && (other.sessionOwner || state.conversationId) !== callerSession && !['done', 'cancelled'].includes(other.taskState)) ? 'share' : (member.mode || 'inherit'), repoRoot: state.repoRoot, swarmId: id,
+            memberName: member.name, leaseVersion: assigned.leaseVersion || member.leaseVersion + 1, env });
+          await board.updateMember(id, { name: member.name, patch: workspace, env });
+        }
+        const result = { ...assigned, member: board.getSwarmState(id, { env }).members[member.name] };
+        if (!args.no_spawn) await wakeDispatched(id, result.member, result);
         return compact ? { ...fitCompactAddResponse(id, [{ result, plan: { ...plans[0], name: member.name }, noSpawn: args.no_spawn }]), reused: true } : { ...result, reused: true };
       }
     }
@@ -584,7 +651,7 @@ export function createMcpHandler({ env = process.env } = {}) {
       }
       seenNames.add(plan.name);
       const channel = plan.channel || args.channel;
-      if (channel && (!Object.hasOwn(state.channels, channel) || state.channels[channel].archived)) throw new Error('Unknown or archived channel');
+      if (channel && channel !== 'main' && (!Object.hasOwn(state.channels, channel) || state.channels[channel].archived)) throw new Error('Unknown or archived channel');
       const department = plan.department || args.department;
       const reqEngine = plan.engine ?? args.engine;
       const reqVariant = plan.variant ?? args.variant;
@@ -608,7 +675,8 @@ export function createMcpHandler({ env = process.env } = {}) {
         { repoRoot: state.repoRoot, env },
       );
       const capability = policy.locked ? policy.defaults.capability : (reqCapability || resolvedSelection.capability || policy.defaults.capability || 'workspace');
-      const workspaceMode = args.isolatedDispatch ? args.workspace : (policy.defaults.workspace || plan.workspace || args.workspace || 'inherit');
+      let workspaceMode = args.isolatedDispatch ? args.workspace : (policy.defaults.workspace || plan.workspace || args.workspace || 'inherit');
+      if (capability !== 'readonly' && workspaceMode === 'inherit' && Object.values(state.members).some(member => member.name !== 'coordinator' && member.mode === 'inherit' && member.capability !== 'readonly' && (member.sessionOwner || state.conversationId) !== callerSession && !['done', 'cancelled'].includes(member.taskState))) workspaceMode = 'share';
       if (capability !== 'readonly' && workspaceMode === 'inherit' && board.isInheritWriteLocked(state)) throw new Error('Inherit write lock is active due to an unverifiable process. Use workspace: "share" or force_cleanup.');
       specs.push({
         plan, department, slotId: policy.slotId, slotLabel: policy.slotLabel,
@@ -627,13 +695,20 @@ export function createMcpHandler({ env = process.env } = {}) {
     }
     let addedResults;
     try {
-      addedResults = await board.addMembers(id, provisioning.map(item => {
+      const memberSpecs = provisioning.map(item => {
         const { plan, department, slotId, slotLabel, selection, capability, workspace, channel } = item.value;
         return {
           name: plan.name, callsign: plan.callsign || args.callsign, brief: plan.brief, ...selection, role: 'worker',
           department: department || null, slotId, slotLabel, capability, channel, ...workspace,
+          sessionId: callerSession, sessionOwner: callerSession, dependsOn: args.depends_on, autoDispatch: args.auto_dispatch !== false, parentLead: context.parentLead, grantVersion: args.grant_version,
         };
-      }), { env });
+      });
+      if (memberSpecs.length > 1 && callerSession === state.conversationId && args.action !== 'dispatch' && !args.depends_on?.length && args.auto_dispatch !== false && !context.parentLead) {
+        addedResults = await board.addMembers(id, memberSpecs, { env });
+      } else {
+        addedResults = [];
+        for (const spec of memberSpecs) addedResults.push(await board.addMember(id, { ...spec, env }));
+      }
     } catch (error) {
       for (const item of provisioning) {
         try { cleanupWorkspace({ ...item.value.workspace, repoRoot: state.repoRoot, env }); } catch {}
@@ -643,10 +718,10 @@ export function createMcpHandler({ env = process.env } = {}) {
     const entries = provisioning.map((item, idx) => {
       const { plan, capability, workspace, channel, noSpawn } = item.value;
       const result = addedResults[idx];
-      if (isNativeAntigravityMember(result.member)) {
+      if (isNativeAntigravityMember(result.member) && result.member.dispatchStatus === 'dispatched') {
         result.nativePrompt = buildNativeWorkerPrompt({ swarmId: id, ...plan, ...workspace, briefSeq: result.briefPost?.seq || 0, channels: channel ? [channel] : [], capability, recentMessages: recentSessionMessages(id, { channel, env }) });
       }
-      if (!isNativeAntigravityMember(result.member) && !noSpawn) {
+      if (!isNativeAntigravityMember(result.member) && !noSpawn && result.member.dispatchStatus === 'dispatched') {
         result.wakeup = triggerWorkerWakeup({ swarmId: id, memberName: plan.name, env });
       }
       return { result, plan, noSpawn };
@@ -807,7 +882,7 @@ export function createMcpHandler({ env = process.env } = {}) {
     const conversationId = args.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID;
     const target = args.sender && state.members[args.sender];
     if (target && isNativeAntigravityMember(target) && !target.conversationId && conversationId
-      && args.sender !== 'coordinator' && !trust.isGuest && !trust.crossSwarm
+      && args.sender !== 'coordinator' && !state.sessionLanes?.[conversationId]?.active && !trust.isGuest && !trust.crossSwarm
       && (!trust.lockedMember || trust.lockedMember === args.sender)
       && resolveEnvIdentity().envAgent !== 'coordinator' && conversationId !== state.conversationId) {
       await board.joinMember(id, { name: args.sender, conversationId, env });
@@ -817,11 +892,19 @@ export function createMcpHandler({ env = process.env } = {}) {
     args = { ...args, channel: guestChannel(state, args, trust) };
     if (trust.isGuest && (args.accept?.length || args.task_updates || args.task_state || args.blocked_on || args.sender && args.sender !== 'coordinator')) throw new Error('Guest sessions cannot mutate tasks or spoof members');
     let effectiveSender = args.sender || 'coordinator';
-    const mergedTaskUpdates = args.task_updates ? { ...args.task_updates } : {};
+    const mergedTaskUpdates = args.task_updates ? Object.fromEntries(Object.entries(args.task_updates).map(([name, value]) =>
+      [name, value && typeof value === 'object' ? { ...value, ackStale: value.ack_stale === true || value.ackStale === true } : value])) : {};
     if (Array.isArray(args.accept) && args.accept.length) {
       for (const target of args.accept) mergedTaskUpdates[target] = 'done';
     }
     const hasTaskUpdates = Object.keys(mergedTaskUpdates).length > 0;
+    if (!trust.isWorker) {
+      const callerSession = callerContext(state, args).sessionId;
+      for (const name of Object.keys(mergedTaskUpdates)) {
+        const owner = state.members[name]?.sessionOwner || state.members[name]?.lastSessionOwner;
+        if (owner && owner !== callerSession) throw new Error('403 Cross-session task update forbidden');
+      }
+    }
     if (trust.isWorker) {
       if (trust.crossSwarm) throw new Error('Recursion guard: workers cannot post to another swarm');
       if (hasTaskUpdates) throw new Error('Workers cannot pass task_updates');
@@ -834,6 +917,7 @@ export function createMcpHandler({ env = process.env } = {}) {
         effectiveSender = args.sender;
       }
     } else if (effectiveSender !== 'coordinator') {
+      if (state.sessionLanes?.[conversationId]?.active) throw new Error('403 Coordinator lane cannot spoof a worker');
       if (hasTaskUpdates) throw new Error('Only coordinator may pass task_updates');
       if (args.task_state === 'cancelled') throw new Error('Only coordinator may cancel tasks');
     }
@@ -845,11 +929,13 @@ export function createMcpHandler({ env = process.env } = {}) {
       blockedOn: args.blocked_on,
       taskUpdates: hasTaskUpdates ? mergedTaskUpdates : undefined,
       requestId: args.request_id,
+      sessionId: callerContext(state, args).sessionId, ackStale: args.ack_stale === true, grantVersion: args.grant_version,
       callerKey: effectiveSender !== 'coordinator' ? effectiveSender : (args.conversation_id || state.conversationId || 'coordinator'),
       payloadHash: board.canonicalPayloadHash({ text: args.text, sender: effectiveSender, channel: args.channel, taskState: args.task_state, blockedOn: args.blocked_on, taskUpdates: hasTaskUpdates ? mergedTaskUpdates : undefined }),
       env,
     });
     if (message.idempotentReplay === true) return message;
+    await dispatchEvents(id, message.dagEvents);
     if (message.taskUpdates) {
       for (const [targetName, spec] of Object.entries(message.taskUpdates)) {
         const nextState = typeof spec === 'string' ? spec : spec?.state;
@@ -904,6 +990,37 @@ export function createMcpHandler({ env = process.env } = {}) {
   }
   async function doManage(id, state, args) {
     guardManage(state, args);
+    const context = callerContext(state, args);
+    const callerSession = context.sessionId;
+    const targetName = args.name || state.tasks?.[args.task_id]?.assignee;
+    if (['task', 'kill', 'retry', 'switch', 'lead_grant', 'lead_revoke'].includes(args.action)) {
+      const targets = [...(args.names || []), ...(targetName ? [targetName] : []), ...Object.keys(args.tasks && !Array.isArray(args.tasks) ? args.tasks : {})];
+      for (const name of targets) {
+        const owner = state.members[name]?.sessionOwner || state.members[name]?.lastSessionOwner;
+        if (owner && owner !== callerSession) throw new Error('403 Cross-session mutation forbidden');
+      }
+    }
+    if (args.action === 'confirm_dispatch') {
+      const result = await board.confirmDispatch(id, { name: args.name, taskId: args.task_id, leaseVersion: args.lease_version,
+        actor: context.actor, actorSessionId: context.actor === 'coordinator' ? callerSession : null,
+        grantVersion: args.grant_version, requestId: args.request_id, callerKey: context.parentLead || callerSession, env });
+      if (result.idempotentReplay) return result;
+      return wakeDispatched(id, board.getSwarmState(id, { env }).members[result.name], result);
+    }
+    if (args.action === 'lead_grant') return board.grantLead(id, { memberName: args.name, channel: args.channel,
+      sessionId: callerSession, maxSubworkers: args.max_subworkers ?? 4, requestId: args.request_id, callerKey: callerSession, env });
+    if (args.action === 'lead_revoke') {
+      const result = await board.revokeLead(id, { memberName: args.name, sessionId: callerSession,
+        requestId: args.request_id, callerKey: callerSession, env });
+      const stopped = [];
+      for (const name of result.subworkers || []) stopped.push({ name, ...(await stopWorkerProcess({ swarmId: id, memberName: name, env })), worktreePreserved: true });
+      return { ...result, stopped };
+    }
+    if (args.action === 'close_project') {
+      if (runner.closeSessionLaneAndCleanup) return runner.closeSessionLaneAndCleanup(id, { closeProject: true, env });
+      await board.closeSessionLane(id, { closeProject: true, env });
+      return closeSwarmAndCleanup(id, { env });
+    }
     if (args.action === 'dispatch') return doDispatch(id, state, args);
     if (args.action === 'force_cleanup') return doForceCleanup(id, state, args);
     if (args.action === 'export') return exportArchive(id, env);
@@ -923,12 +1040,24 @@ export function createMcpHandler({ env = process.env } = {}) {
       if (!plan || typeof plan !== 'object' || Array.isArray(plan)) throw new Error('Plan object or goal_title/goal_line is required');
       return board.writePlan(id, { plan, env });
     }
-    if (args.action === 'close') return closeSwarmAndCleanup(id, { env });
+    if (args.action === 'close') {
+      if (Object.keys(state.sessionLanes || {}).length) {
+        if (runner.closeSessionLaneAndCleanup) return runner.closeSessionLaneAndCleanup(id, { sessionId: callerSession, closeProject: false, env });
+        const result = await board.closeSessionLane(id, { sessionId: callerSession, closeProject: false, env });
+        for (const member of result.laneMembers || []) await stopWorkerProcess({ swarmId: id, memberName: member.name, env });
+        if (result.closedProject) await closeSwarmAndCleanup(id, { env });
+        return result;
+      }
+      return closeSwarmAndCleanup(id, { env });
+    }
     if (args.action === 'task') {
       const res = await board.updateTaskState(id, {
         name: args.name, names: args.names, tasks: args.tasks, taskState: args.task_state,
-        note: args.note, blockedOn: args.blocked_on, actor: 'coordinator', env,
+        note: args.note, blockedOn: args.blocked_on, actor: context.actor, callerSessionId: callerSession,
+        taskId: args.task_id, taskVersion: args.task_version, leaseVersion: args.lease_version,
+        ackStale: args.ack_stale === true, grantVersion: args.grant_version, env,
       });
+      await dispatchEvents(id, res.dagEvents);
       for (const cancelledName of res.cancelledNames) {
         await stopWorkerProcess({ swarmId: id, memberName: cancelledName, env }).catch(() => {});
         res.updated[cancelledName] = board.getSwarmState(id, { env }).members[cancelledName];
@@ -939,7 +1068,7 @@ export function createMcpHandler({ env = process.env } = {}) {
       };
     }
     const channelActions = { channel_create: board.createChannel, channel_join: board.subscribeChannel, channel_leave: board.unsubscribeChannel, channel_archive: board.archiveChannel };
-    if (Object.hasOwn(channelActions, args.action)) return channelActions[args.action](id, { name: args.channel, memberName: args.name || 'coordinator', env });
+    if (Object.hasOwn(channelActions, args.action)) return channelActions[args.action](id, { name: args.channel, memberName: args.name || 'coordinator', sessionId: callerSession, callerSessionId: callerSession, env });
     if (args.action === 'diff') {
       const name = args.name || env.BSWARM_AGENT || 'coordinator';
       if (!Object.hasOwn(state.members, name)) throw new Error('Unknown member');
@@ -949,7 +1078,7 @@ export function createMcpHandler({ env = process.env } = {}) {
     if (!Object.hasOwn(state.members, args.name) || args.name === 'coordinator') throw new Error('Unknown worker');
     const member = state.members[args.name];
     if (args.action === 'retry') {
-      await board.bumpTaskAttempt(id, { name: args.name, env });
+      await board.bumpTaskAttempt(id, { name: args.name, actor: context.actor, grantVersion: args.grant_version, callerSessionId: callerSession, env });
       const isListener = member.role === 'listener';
       await board.updateMember(id, {
         name: args.name,
@@ -960,7 +1089,7 @@ export function createMcpHandler({ env = process.env } = {}) {
         eventReason: 'retry', eventActor: 'coordinator', env,
       });
       if (!isListener) {
-        await board.postMessage(id, { sender: 'coordinator', text: `@${args.name} Retry your assigned task. ${member.brief || ''}`, skipAutoReopen: true, env });
+        await board.postMessage(id, { sender: 'coordinator', text: `@${args.name} Retry your assigned task. ${member.brief || ''}`, sessionId: callerSession, skipAutoReopen: true, env });
       }
       return triggerWorkerWakeup({ swarmId: id, memberName: args.name, env });
     }
@@ -994,7 +1123,7 @@ export function createMcpHandler({ env = process.env } = {}) {
     const stop = await stopWorkerProcess({ swarmId: id, memberName: args.name, env });
     if (args.action === 'kill') {
       if (stop?.stopped === false) return { ...board.getSwarmState(id, { env }).members[args.name], stopped: false, liveness: stop.liveness || 'unverifiable', fenced: true, worktreePreserved: true, reason: 'unverifiable_process' };
-      const killed = await board.killMember(id, { name: args.name, actor: 'coordinator', env });
+      const killed = await board.killMember(id, { name: args.name, actor: context.actor, callerSessionId: callerSession, env });
       if (killed.managed && killed.workspace) {
         let clean = false;
         if (!killed.quarantined) {

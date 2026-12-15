@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, realpathSync, appendFileSync } from 'node:fs';
 import path from 'node:path';
 import { getSwarmDir, getSwarmsRoot, getConvIndexPath, getRepoIndexPath, normalizeRepoKey, deriveProjectSwarmId, assertSafeId, isSafeId, isSafeMemberName } from '../l0-foundation/paths.mjs';
@@ -10,7 +10,7 @@ import {
 import { STOP_REASONS } from '../l0-foundation/error-summary.mjs';
 
 const VALID_CAPABILITIES = new Set(['readonly', 'workspace', 'full']);
-const VALID_STOP_REASONS = new Set(STOP_REASONS);
+const VALID_STOP_REASONS = new Set([...STOP_REASONS, 'circuit_open', 'quota_exhausted', 'permission_denied', 'unverifiable_process']);
 const VALID_DEPARTMENTS = new Set(DEPARTMENTS);
 const TASK_STATE_SET = new Set(TASK_STATES);
 const WORKER_POST_TASK_STATE_SET = new Set([...WORKER_POST_TASK_STATES, 'done']);
@@ -80,8 +80,17 @@ export function getSwarmState(swarmId, { env = process.env } = {}) {
   if (!isPlainObject(state) || typeof state.swarmId !== 'string') throw new Error(`Unknown or corrupt swarm: ${swarmId}`);
   return state;
 }
+function pruneIdempotency(state) {
+  if (state.idempotency) {
+    const cutoff = Date.now() - 86400000;
+    const entries = Object.entries(state.idempotency).filter(([, entry]) => Date.parse(entry.createdAt) >= cutoff)
+      .sort((a, b) => Date.parse(a[1].createdAt) - Date.parse(b[1].createdAt)).slice(-500);
+    state.idempotency = Object.fromEntries(entries);
+  }
+}
 function save(state, env) {
   state.updatedAt = new Date().toISOString();
+  pruneIdempotency(state);
   writeJsonAtomic(statePath(state.swarmId, env), state);
 }
 async function mutate(id, options, fn, { allowClosed = false } = {}) {
@@ -89,11 +98,106 @@ async function mutate(id, options, fn, { allowClosed = false } = {}) {
   if (!existsSync(statePath(id, env))) throw new Error(`Unknown or corrupt swarm: ${id}`);
   return withDirLock(path.join(getSwarmDir(id, env), '.lock'), () => {
     const state = getSwarmState(id, { env });
+    state.tasks ||= {};
+    pruneIdempotency(state);
+    reconcileBoardTail(state, env);
     if (state.closed && !allowClosed) throw new Error('Swarm is closed');
     const result = fn(state, env);
-    save(state, env);
+    if (!result?.idempotentReplay) save(state, env);
     return result ?? state;
   });
+}
+function postReceipt(rec, recovered = false) {
+  return { seq: rec.seq, timestamp: rec.timestamp, sender: rec.sender, channel: rec.channel,
+    recipients: rec.recipients || [], taskState: rec.taskState ?? null, taskUpdates: rec.taskUpdates ?? null,
+    done: Boolean(rec.done), ...(recovered ? { recovered: true } : {}) };
+}
+function reconcileBoardTail(state, env) {
+  const file = boardPath(state.swarmId, env);
+  const { lastRecord } = repairJsonlTailAndReadLast(file);
+  const lastSeq = state.lastSeq || 0;
+  if (!(lastRecord?.seq > lastSeq)) return;
+  state.idempotency ||= {};
+  for (const rec of readJsonl(file).filter(item => Number.isSafeInteger(item.seq) && item.seq > lastSeq).sort((a, b) => a.seq - b.seq)) {
+    const sender = state.members[rec.sender];
+    if (rec.taskSnapshots) {
+      for (const [name, snapshot] of Object.entries(rec.taskSnapshots)) {
+        const member = state.members[name];
+        if (!member) continue;
+        if (member.currentTaskId !== snapshot.currentTaskId) {
+          if (!snapshot.task || !FINAL_TASK_STATES.has(member.taskState) || snapshot.task.leaseVersion <= (member.leaseVersion || 1)) continue;
+          member.currentTaskId = snapshot.currentTaskId;
+          member.leaseVersion = snapshot.task.leaseVersion;
+        }
+        Object.assign(member, snapshot.member);
+        if (snapshot.task) state.tasks[snapshot.task.taskId] = snapshot.task;
+      }
+    } else {
+      for (const [name, raw] of Object.entries(rec.taskUpdates || {})) {
+        const target = state.members[name];
+        if (!target) continue;
+        const spec = typeof raw === 'string' ? { state: raw } : raw;
+        if (spec?.state && TASK_STATE_SET.has(spec.state)) applyTaskTransition(state, target, spec.state, { seq: rec.seq, now: rec.timestamp, note: spec.note, blockedOn: spec.blockedOn });
+      }
+      if (sender && isWorkerMember(sender) && !rec.control && sender.taskState !== 'cancelled') {
+        let next = rec.taskState || (REOPENABLE_STATES.has(sender.taskState) ? 'active' : null);
+        if (next === 'done') next = 'review';
+        if (next && TASK_STATE_SET.has(next)) applyTaskTransition(state, sender, next, { seq: rec.seq, now: rec.timestamp, note: ['blocked', 'failed'].includes(next) ? rec.text : null, blockedOn: rec.blockedOn });
+      }
+    }
+    if (sender) {
+      sender.lastPostSeq = rec.seq;
+      if (!sender.pid) sender.status = (rec.done || rec.taskState && TERMINAL_STATE_SET.has(rec.taskState) || sender.taskState === 'cancelled') ? 'waiting' : 'working';
+    }
+    const discussion = state.channels?.[rec.channel];
+    if (rec.sender !== 'coordinator' && !rec.control && discussion?.kind === 'huddle') {
+      discussion.roundCount = (discussion.roundCount || 0) + 1;
+      if (discussion.roundCount >= discussion.maxRounds) discussion.pausedByRoundCap = true;
+    }
+    state.lastSeq = rec.seq;
+    if (rec.requestId) {
+      const callerKey = rec.callerKey || rec.sender;
+      const action = rec.action || 'post';
+      state.idempotency[`${callerKey}:${action}:${rec.requestId}`] = { requestId: rec.requestId, callerKey, action,
+        payloadHash: rec.payloadHash, createdAt: rec.timestamp, seq: rec.seq, response: postReceipt(rec, true) };
+    }
+  }
+  save(state, env);
+}
+const FINAL_TASK_STATES = new Set(['done', 'cancelled']);
+function conflict(message) { return Object.assign(new Error(`409 ${message}`), { statusCode: 409 }); }
+function checkVersion(member, guards = {}) {
+  if (guards.taskId !== undefined && guards.taskId !== member.currentTaskId ||
+      guards.taskVersion !== undefined && guards.taskVersion !== member.taskVersion) throw conflict('Stale Task Version');
+  if (guards.leaseVersion !== undefined && guards.leaseVersion !== member.leaseVersion) throw conflict('Stale Lease Version');
+}
+function createMemberTask(state, member, leaseVersion) {
+  const now = new Date().toISOString();
+  const taskId = randomUUID();
+  Object.assign(member, { currentTaskId: taskId, taskVersion: 1, leaseVersion, leaseReleased: false, dispatchStatus: 'dispatched' });
+  state.tasks[taskId] = { taskId, taskVersion: 1, sessionId: member.sessionOwner || state.conversationId || null,
+    channel: member.activeChannel || 'main', assignee: member.name, leaseVersion, brief: member.brief,
+    state: member.taskState, dispatchStatus: 'dispatched', autoDispatch: true, dependsOn: [], upstreamStale: false,
+    staleUpstream: [], blockedOn: member.blockedOn || null, note: member.taskNote || null,
+    createdAt: now, updatedAt: member.taskUpdatedAt || now, readyAt: null, seq: member.taskSeq || 0 };
+}
+function syncMemberTask(state, member) {
+  const task = state.tasks?.[member.currentTaskId];
+  if (!task || task.assignee !== member.name) return;
+  Object.assign(task, { state: member.taskState, taskVersion: member.taskVersion, dispatchStatus: member.dispatchStatus,
+    updatedAt: member.taskUpdatedAt, seq: member.taskSeq, blockedOn: member.blockedOn ?? null, note: member.taskNote ?? null });
+  if (FINAL_TASK_STATES.has(member.taskState)) member.leaseReleased = true;
+}
+function applyTaskTransition(state, member, nextState, options = {}) {
+  if (member.currentTaskId && FINAL_TASK_STATES.has(member.taskState) && !FINAL_TASK_STATES.has(nextState)) {
+    member.taskState = nextState;
+    createMemberTask(state, member, (member.leaseVersion || 1) + 1);
+  }
+  if (nextState === 'active' && ['review', 'blocked', 'failed'].includes(member.taskState) && member.currentTaskId) {
+    member.taskVersion = (member.taskVersion || 1) + 1;
+  }
+  applyMemberTaskTransition(member, nextState, options);
+  syncMemberTask(state, member);
 }
 function memberOf(state, name) {
   const member = state.members[name];
@@ -114,6 +218,7 @@ function normalizeTaskUpdateEntry(spec, fallbackState) {
     const state = spec.state ?? fallbackState;
     if (typeof state !== 'string' || !TASK_STATE_SET.has(state)) throw new Error(`Invalid taskState: ${state}`);
     const out = { state };
+    for (const key of ['taskId', 'taskVersion', 'leaseVersion']) if (spec[key] !== undefined) out[key] = spec[key];
     if (spec.note !== undefined) out.note = clipNote(spec.note);
     if (spec.blockedOn !== undefined) {
       if (spec.blockedOn !== null && typeof spec.blockedOn !== 'string') throw new Error('Invalid blockedOn');
@@ -139,8 +244,9 @@ function applyMemberTaskTransition(member, nextState, { seq = 0, now = new Date(
   else if (!['blocked', 'failed'].includes(nextState)) member.taskNote = null;
 }
 
-function appendPost(state, { sender = 'coordinator', text, channel, control, taskState, taskUpdates, blockedOn, turnId, skipAutoReopen = false }, env) {
+function appendPost(state, { sender = 'coordinator', text, channel, control, taskState, taskUpdates, blockedOn, turnId, skipAutoReopen = false, taskId, taskVersion, leaseVersion, requestId, callerKey, payloadHash }, env) {
   const member = memberOf(state, sender);
+  checkVersion(member, { taskId, taskVersion, leaseVersion });
   if (member.status === 'killed') throw new Error('Member is killed');
   if (typeof text !== 'string' || !text.trim()) throw new Error('Message text is required');
   if (channel !== undefined && channel !== null && typeof channel !== 'string') throw new Error('Invalid channel');
@@ -176,7 +282,9 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
         throw new Error(`Invalid taskUpdates target: ${targetName}`);
       }
       if (target.status === 'killed') throw new Error(`Cannot update task state for killed member: ${targetName}`);
-      parsedUpdates.set(targetName, normalizeTaskUpdateEntry(rawSpec));
+      const spec = normalizeTaskUpdateEntry(rawSpec);
+      checkVersion(target, spec);
+      parsedUpdates.set(targetName, spec);
     }
   }
 
@@ -204,7 +312,7 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
       const target = state.members[targetName];
       if (isWorkerMember(target) && target.status !== 'killed' && REOPENABLE_STATES.has(target.taskState)) {
         const from = target.taskState ?? null;
-        applyMemberTaskTransition(target, 'active', { seq, now });
+        applyTaskTransition(state, target, 'active', { seq, now });
         recordTaskEvent(state, { member: targetName, from, to: 'active', seq, actor: sender, reason: 'mention_reopen', turnId: cleanTurnId }, env);
         appliedUpdates[targetName] = 'active';
       }
@@ -214,7 +322,7 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
   for (const [targetName, spec] of parsedUpdates.entries()) {
     const target = state.members[targetName];
     const from = target.taskState ?? null;
-    applyMemberTaskTransition(target, spec.state, { seq, now, note: spec.note, blockedOn: spec.blockedOn });
+    applyTaskTransition(state, target, spec.state, { seq, now, note: spec.note, blockedOn: spec.blockedOn });
     recordTaskEvent(state, { member: targetName, from, to: spec.state, seq, actor: sender, reason: 'task_update', note: target.taskNote, blockedOn: target.blockedOn, turnId: cleanTurnId }, env);
     if (!target.pid && TERMINAL_STATE_SET.has(spec.state)) target.status = 'waiting';
     releaseFinishedMember(state, target);
@@ -234,22 +342,29 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
       const cleanBlocked = typeof blockedOn === 'string' && blockedOn.trim() ? blockedOn.trim() : null;
       const from = member.taskState ?? null;
       if (signal === 'review') {
-        applyMemberTaskTransition(member, 'review', { seq, now, note: null });
+        applyTaskTransition(state, member, 'review', { seq, now, note: null });
         recordTaskEvent(state, { member: sender, from, to: 'review', seq, actor: sender, reason: 'post_signal', turnId: cleanTurnId }, env);
       } else if (signal === 'blocked') {
         resolvedBlockedOn = cleanBlocked || routing.recipients[0] || 'coordinator';
-        applyMemberTaskTransition(member, 'blocked', { seq, now, note: text, blockedOn: resolvedBlockedOn });
+        applyTaskTransition(state, member, 'blocked', { seq, now, note: text, blockedOn: resolvedBlockedOn });
         recordTaskEvent(state, { member: sender, from, to: 'blocked', seq, actor: sender, reason: 'post_signal', note: member.taskNote, blockedOn: resolvedBlockedOn, turnId: cleanTurnId }, env);
       } else if (signal === 'failed') {
-        applyMemberTaskTransition(member, 'failed', { seq, now, note: text });
+        applyTaskTransition(state, member, 'failed', { seq, now, note: text });
         recordTaskEvent(state, { member: sender, from, to: 'failed', seq, actor: sender, reason: 'post_signal', note: member.taskNote, turnId: cleanTurnId }, env);
       } else if (REOPENABLE_STATES.has(member.taskState)) {
-        applyMemberTaskTransition(member, 'active', { seq, now });
+        applyTaskTransition(state, member, 'active', { seq, now });
         recordTaskEvent(state, { member: sender, from, to: 'active', seq, actor: sender, reason: 'post_signal', turnId: cleanTurnId }, env);
       }
     }
   }
 
+  const taskSnapshots = {};
+  for (const name of new Set([sender, ...Object.keys(appliedUpdates)])) {
+    const target = state.members[name];
+    if (!isWorkerMember(target)) continue;
+    const { currentTaskId, taskState, taskVersion, dispatchStatus, taskUpdatedAt, taskSeq, blockedOn, taskNote, leaseReleased, activeTurnId } = target;
+    taskSnapshots[name] = { currentTaskId, member: { taskState, taskVersion, dispatchStatus, taskUpdatedAt, taskSeq, blockedOn, taskNote, leaseReleased, activeTurnId }, task: state.tasks?.[currentTaskId] || null };
+  }
   const message = {
     seq,
     timestamp: now,
@@ -257,6 +372,8 @@ function appendPost(state, { sender = 'coordinator', text, channel, control, tas
     text,
     channel: resolvedChannel,
     ...(control ? { control } : {}),
+    ...(requestId ? { requestId, callerKey, payloadHash } : {}),
+    ...(Object.keys(taskSnapshots).length ? { taskSnapshots } : {}),
     ...(signal ? { taskState: signal } : {}),
     ...(Object.keys(appliedUpdates).length ? { taskUpdates: appliedUpdates } : {}),
     ...(resolvedBlockedOn ? { blockedOn: resolvedBlockedOn } : {}),
@@ -293,10 +410,11 @@ export async function createSwarm({ swarmId = randomUUID(), title = '', repoRoot
       if (readJsonSafe(statePath(swarmId, env))) throw new Error(`Swarm already exists: ${swarmId}`);
       const timestamp = new Date().toISOString();
       const state = { swarmId, title, repoRoot: root, conversationId: conversationId || null,
-        createdAt: timestamp, updatedAt: timestamp, lastSeq: 0, closed: false, persistent: Boolean(persistent), decisions: [], attachedSessions: {}, channels: {},
+        createdAt: timestamp, updatedAt: timestamp, lastSeq: 0, closed: false, persistent: Boolean(persistent), decisions: [], attachedSessions: {}, channels: {}, tasks: {},
         members: { coordinator: { name: 'coordinator', callsign: 'Queen', role: 'coordinator', engine: 'antigravity', status: 'working', taskState: null, conversationId: conversationId || null, joinedAt: timestamp } } };
       mkdirSync(getSwarmDir(swarmId, env), { recursive: true });
       appendFileSync(boardPath(swarmId, env), '', { mode: 0o600 });
+      writeJsonAtomic(path.join(getSwarmDir(swarmId, env), 'wake-cursors.json'), { initialized: true, cursors: {} });
       save(state, env);
       if (conversationId) { Object.defineProperty(index, conversationId, { value: swarmId, enumerable: true, configurable: true, writable: true }); writeJsonAtomic(indexPath, index); }
       if (state.persistent && root) await registerRepo(state, env);
@@ -338,10 +456,12 @@ export function addMember(id, options = {}) {
       taskState: role === 'worker' ? 'queued' : null, taskUpdatedAt: now, taskNote: null, taskSeq: 0, blockedOn: null, activeTurnId: null, lastCompletedTurnId: null,
       conversationId: null, joinedAt: now };
     state.members[name] = member;
+    if (isWorkerMember(member)) createMemberTask(state, member, 1);
     if (channel) state.channels[channel].members.push(name);
     const briefPost = skipPost ? null : appendPost(state, { sender: 'coordinator', text: `@${name} ${brief}`, skipAutoReopen: true }, env);
     if (isWorkerMember(member)) {
       if (briefPost) member.taskSeq = briefPost.seq;
+      syncMemberTask(state, member);
       recordTaskEvent(state, { member: name, from: null, to: 'queued', actor: 'coordinator', reason: 'add_member' }, env);
     }
     return { swarmId: id, member, briefPost };
@@ -386,10 +506,12 @@ export function addMembers(id, specs = [], { env = process.env } = {}) {
         blockedOn: null, activeTurnId: null, lastCompletedTurnId: null, conversationId: null, joinedAt: now,
       };
       state.members[item.name] = member;
+      if (isWorkerMember(member)) createMemberTask(state, member, 1);
       if (item.channel) state.channels[item.channel].members.push(item.name);
       const briefPost = skipPost ? null : appendPost(state, { sender: 'coordinator', text: `@${item.name} ${item.brief}`, skipAutoReopen: true }, reqEnv);
       if (isWorkerMember(member)) {
         if (briefPost) member.taskSeq = briefPost.seq;
+      syncMemberTask(state, member);
         recordTaskEvent(state, { member: item.name, from: null, to: 'queued', actor: 'coordinator', reason: 'add_member' }, reqEnv);
       }
       results.push({ swarmId: id, member, briefPost });
@@ -426,6 +548,8 @@ export function updateMember(id, options = {}) {
     'error', 'stopReason', 'errorSummary',
     'taskState', 'taskNote', 'taskUpdatedAt', 'taskSeq', 'blockedOn', 'activeTurnId', 'lastCompletedTurnId',
     'callsign', 'activeChannel', 'sessionOwner', 'boundaryNote', 'savedCapability',
+    'currentTaskId', 'taskVersion', 'leaseVersion', 'leaseReleased', 'dispatchStatus', 'fenced', 'quarantined',
+    'quarantinedWorkspaces', 'infraFailStreak', 'infraFailTimestamps', 'forkSource', 'forkMode',
   ]);
   for (const key of Object.keys(patch)) if (!allowed.has(key)) throw new Error(`Unsupported member field: ${key}`);
   if (patch.extraArgs !== undefined && (!Array.isArray(patch.extraArgs) || patch.extraArgs.some(arg => typeof arg !== 'string'))) throw new Error('extraArgs must be a string array');
@@ -442,6 +566,7 @@ export function updateMember(id, options = {}) {
   if (patch.errorSummary !== undefined && patch.errorSummary !== null && typeof patch.errorSummary !== 'string') throw new Error('Invalid errorSummary');
   return mutate(id, options, (state, env) => {
     const member = memberOf(state, name);
+    checkVersion(member, options);
     if (member.status === 'killed' && !(member.role === 'listener' && eventReason === 'revive_listener')) {
       throw new Error('Member is killed');
     }
@@ -456,6 +581,11 @@ export function updateMember(id, options = {}) {
     }
     if (expectedTurnId !== undefined && member.activeTurnId !== expectedTurnId) return member;
     const prevTaskState = member.taskState ?? null;
+    if (member.currentTaskId && FINAL_TASK_STATES.has(prevTaskState) && patch.taskState && !FINAL_TASK_STATES.has(patch.taskState)) {
+      member.taskState = patch.taskState;
+      createMemberTask(state, member, (member.leaseVersion || 1) + 1);
+    }
+    if ((options.isSwitch || patch.taskState === 'active' && ['review', 'blocked', 'failed'].includes(prevTaskState)) && member.currentTaskId && !FINAL_TASK_STATES.has(prevTaskState)) member.taskVersion = (member.taskVersion || 1) + 1;
     Object.assign(member, patch);
     if (patch.slotId !== undefined) member.slotId = patch.slotId || null;
     if (patch.slotLabel !== undefined) member.slotLabel = patch.slotLabel || null;
@@ -474,10 +604,11 @@ export function updateMember(id, options = {}) {
         turnId: patch.activeTurnId ?? patch.lastCompletedTurnId ?? null,
       }, env);
     }
+    syncMemberTask(state, member);
     return member;
   });
 }
-export function updateTaskState(id, { name, names, tasks, taskState, note, blockedOn, actor = 'coordinator', env = process.env } = {}) {
+export function updateTaskState(id, { name, names, tasks, taskState, note, blockedOn, taskId, taskVersion, leaseVersion, actor = 'coordinator', env = process.env } = {}) {
   const targetNames = [...new Set([
     ...(typeof name === 'string' && name ? [name] : []),
     ...(Array.isArray(names) ? names.filter(item => typeof item === 'string' && item) : []),
@@ -499,6 +630,7 @@ export function updateTaskState(id, { name, names, tasks, taskState, note, block
       const target = state.members[targetName];
       if (!Object.hasOwn(state.members, targetName) || !isWorkerMember(target)) throw new Error(`Unknown or non-worker member: ${targetName}`);
       if (target.status === 'killed') throw new Error(`Member is killed: ${targetName}`);
+      checkVersion(target, { taskId, taskVersion, leaseVersion, ...plan.get(targetName) });
     }
     const now = new Date().toISOString();
     const updated = {};
@@ -508,7 +640,7 @@ export function updateTaskState(id, { name, names, tasks, taskState, note, block
       const from = target.taskState ?? null;
       const prevBlockedOn = target.blockedOn ?? null;
       const prevNote = target.taskNote ?? null;
-      applyMemberTaskTransition(target, spec.state, { seq: state.lastSeq || 0, now, note: spec.note, blockedOn: spec.blockedOn });
+      applyTaskTransition(state, target, spec.state, { seq: state.lastSeq || 0, now, note: spec.note, blockedOn: spec.blockedOn });
       if (!target.pid && TERMINAL_STATE_SET.has(spec.state)) target.status = 'waiting';
       releaseFinishedMember(state, target);
       if (spec.state === 'cancelled') cancelledNames.push(targetName);
@@ -545,7 +677,25 @@ export function readPlan(swarmId, { env = process.env } = {}) {
   const parsed = readJsonSafe(planPath(swarmId, env), null);
   return isPlainObject(parsed) ? parsed : null;
 }
-export function postMessage(id, options = {}) { return mutate(id, options, (state, env) => appendPost(state, options, env)); }
+export function postMessage(id, options = {}) {
+  return mutate(id, options, (state, env) => {
+    const { requestId, sender = 'coordinator', payloadHash: suppliedHash, callerKey = sender, env: ignoredEnv, ...payload } = options;
+    if (!requestId) return appendPost(state, options, env);
+    const payloadHash = suppliedHash || canonicalPayloadHash(payload);
+    state.idempotency ||= {};
+    const key = `${callerKey}:post:${requestId}`;
+    const entry = state.idempotency[key];
+    if (entry) {
+      if (entry.payloadHash !== payloadHash) throw conflict('Idempotency Conflict');
+      return { ...entry.response, idempotentReplay: true };
+    }
+    const message = appendPost(state, { ...options, requestId, callerKey, payloadHash }, env);
+    const response = postReceipt(message);
+    if (Buffer.byteLength(JSON.stringify(response)) > 4096) throw new Error('Idempotency response exceeds 4 KiB');
+    state.idempotency[key] = { requestId, callerKey, action: 'post', payloadHash, createdAt: message.timestamp, seq: message.seq, response };
+    return message;
+  });
+}
 export function readMessages(id, { sinceSeq = 0, memberName, all = false, channel, limit, maxChars, env = process.env } = {}) {
   const state = getSwarmState(id, { env });
   const filtered = readJsonl(boardPath(id, env)).filter(msg => msg.seq > sinceSeq
@@ -604,7 +754,7 @@ export function killMember(id, options = {}) {
     member.activeTurnId = null;
     if (isWorkerMember(member) && !['done', 'failed', 'cancelled'].includes(member.taskState)) {
       const from = member.taskState ?? null;
-      applyMemberTaskTransition(member, 'cancelled', { seq: state.lastSeq || 0, note: null });
+      applyTaskTransition(state, member, 'cancelled', { seq: state.lastSeq || 0, note: null });
       recordTaskEvent(state, { member: options.name, from, to: 'cancelled', actor: options.actor || 'coordinator', reason: 'kill' }, env);
     }
     return member;
@@ -761,9 +911,14 @@ function isInActiveHuddle(state, member) {
   return Object.values(state.channels || {}).some(channel => channel.kind === 'huddle' && !channel.archived
     && (channel.members || []).includes(member.name));
 }
+export function isPoolIdle(state, member) {
+  if (!member || member.role !== 'worker' || member.status === 'killed' || member.fenced || member.pid !== null || isInActiveHuddle(state, member)) return false;
+  if (['review', 'blocked', 'failed'].includes(member.taskState)) return false;
+  if (member.leaseReleased === undefined) return !isMemberBusy(member);
+  return member.leaseReleased === true && (member.currentTaskId == null || FINAL_TASK_STATES.has(state.tasks?.[member.currentTaskId]?.state ?? member.taskState));
+}
 export function findIdleMembers(state, { department, slotId } = {}) {
-  return Object.values(state.members || {}).filter(member => member.role !== 'coordinator'
-    && member.status !== 'killed' && !isMemberBusy(member) && !isInActiveHuddle(state, member)
+  return Object.values(state.members || {}).filter(member => isPoolIdle(state, member)
     && (department === undefined || member.department === department) && (slotId === undefined || member.slotId === slotId));
 }
 export function assignMemberToTask(id, { name, brief, channel = 'main', sessionOwner, boundaryNote, capability, baseCommit, env = process.env } = {}) {
@@ -771,7 +926,7 @@ export function assignMemberToTask(id, { name, brief, channel = 'main', sessionO
   if (capability !== undefined && !VALID_CAPABILITIES.has(capability)) throw new Error(`Invalid capability: ${capability}`);
   return mutate(id, { env }, state => {
     const member = memberOf(state, name);
-    if (isMemberBusy(member)) throw new Error('Member is currently busy and cannot be reassigned');
+    if (member.fenced || isInActiveHuddle(state, member) || member.currentTaskId && !FINAL_TASK_STATES.has(member.taskState) || isMemberBusy(member)) throw conflict('Member Busy');
     if (member.role === 'coordinator' || member.status === 'killed') throw new Error('Member cannot be reassigned');
     if (isInActiveHuddle(state, member)) throw new Error('Member is currently busy and cannot be reassigned');
     if (channel !== 'main') channelOf(state, channel);
@@ -781,8 +936,10 @@ export function assignMemberToTask(id, { name, brief, channel = 'main', sessionO
     if (capability !== undefined) member.capability = capability;
     if (baseCommit !== undefined) member.baseCommit = baseCommit;
     applyMemberTaskTransition(member, 'active');
+    createMemberTask(state, member, (member.leaseVersion || 1) + 1);
     const post = appendPost(state, { sender: 'coordinator', text: `@${name} ${brief}`, channel, skipAutoReopen: true }, env);
     member.taskSeq = post.seq;
+    syncMemberTask(state, member);
     recordTaskEvent(state, { member: name, from, to: 'active', actor: 'coordinator', reason: 'reuse_assign', force: true }, env);
     return { swarmId: id, member, post };
   });
@@ -796,7 +953,7 @@ export function openHuddle(id, { name, topic, ownerConversationId, ownerLabel, m
     if (Object.hasOwn(state.channels, name)) throw new Error('Channel already exists');
     const members = [...new Set(memberNames)].map(memberName => {
       const member = memberOf(state, memberName);
-      if (member.role === 'coordinator' || member.status === 'killed' || isMemberBusy(member) || isInActiveHuddle(state, member)) throw new Error('Member is currently busy');
+      if (!isPoolIdle(state, member)) throw new Error('Member is currently busy');
       return member;
     });
     const now = new Date().toISOString();
@@ -805,6 +962,9 @@ export function openHuddle(id, { name, topic, ownerConversationId, ownerLabel, m
       roundCount: 0, maxRounds, pausedByRoundCap: false, createdAt: now, archivedAt: null, summary: null };
     state.channels[name] = channel;
     for (const member of members) {
+      member.leaseVersion = (member.leaseVersion || 1) + 1;
+      member.currentTaskId = null;
+      member.leaseReleased = false;
       member.savedCapability = member.savedCapability ?? member.capability;
       Object.assign(member, { capability: 'readonly', activeChannel: name, sessionOwner: channel.ownerConversationId,
         status: 'working', taskState: 'active', boundaryNote: `[Huddle #${name}] ${topic.trim()} (readonly \u00b7 max ${maxRounds} rounds)` });
@@ -830,7 +990,7 @@ export function concludeHuddle(id, { name, summary, actor = 'coordinator', env =
     for (const member of releasedMembers) {
       member.capability = member.savedCapability || member.capability;
       Object.assign(member, { savedCapability: null, activeChannel: null, sessionOwner: null,
-        status: 'waiting', taskState: 'done', boundaryNote: `Standby \u00b7 concluded #${name}` });
+        status: 'waiting', taskState: 'done', leaseReleased: true, boundaryNote: `Standby \u00b7 concluded #${name}` });
     }
     const decision = { id: randomUUID().slice(0, 8), huddle: name, topic: channel.topic, summary: summary.trim(), participants: [...channel.members], concludedAt: now };
     state.decisions = [...(state.decisions || []), decision].slice(-30);
@@ -838,4 +998,59 @@ export function concludeHuddle(id, { name, summary, actor = 'coordinator', env =
     for (const member of releasedMembers) { member.status = 'waiting'; member.taskState = 'done'; }
     return { swarmId: id, channel, releasedMembers, decision, mainPost };
   });
+}
+
+export function canonicalPayloadHash(payload) {
+  function canonical(value, key) {
+    if (typeof value === 'string' && (key === 'channel' || key === 'blockedOn')) return value.trim();
+    if (Array.isArray(value)) return value.map(item => canonical(item));
+    if (value && typeof value === 'object') {
+      const result = {};
+      for (const name of Object.keys(value).sort()) {
+        if (['request_id', 'toolSummary', 'timeout_ms'].includes(name) || value[name] === undefined) continue;
+        result[name] = canonical(value[name], name);
+      }
+      return result;
+    }
+    return value;
+  }
+  return createHash('sha256').update(JSON.stringify(canonical(payload))).digest('hex');
+}
+
+export function setInheritWriteLock(id, { env = process.env, ...lock } = {}) {
+  return mutate(id, { env }, state => { state.inheritWriteLock = lock; return state.inheritWriteLock; });
+}
+export function clearInheritWriteLock(id, { env = process.env } = {}) {
+  return mutate(id, { env }, state => { state.inheritWriteLock = null; });
+}
+export function isInheritWriteLocked(state) { return Boolean(state.inheritWriteLock); }
+
+export function executeIdempotentMutation(id, { requestId, callerKey, action, payload, env = process.env, allowClosed = false }, fn) {
+  if (!requestId) return mutate(id, { env }, fn, { allowClosed });
+  const payloadHash = canonicalPayloadHash(payload);
+  return mutate(id, { env }, (state, reqEnv) => {
+    state.idempotency ||= {};
+    const key = `${callerKey}:${action}:${requestId}`;
+    const existing = state.idempotency[key];
+    if (existing) {
+      if (existing.payloadHash !== payloadHash) throw Object.assign(new Error('409 Idempotency Conflict'), { statusCode: 409 });
+      return { ...existing.response, idempotentReplay: true };
+    }
+    const response = fn(state, reqEnv);
+    if (response && typeof response.then === 'function') throw new Error('Idempotent mutation callback must be synchronous');
+    if (Buffer.byteLength(JSON.stringify(response ?? null)) > 4096) throw new Error('Idempotency response exceeds 4 KiB');
+    state.idempotency[key] = { requestId, callerKey, action, payloadHash, createdAt: new Date().toISOString(), seq: state.lastSeq || 0, response: response ?? null };
+    return response;
+  }, { allowClosed });
+}
+
+export function bumpTaskVersionOnSwitch(id, { name, env = process.env, ...guards } = {}) {
+  return mutate(id, { env }, state => {
+    const member = memberOf(state, name); checkVersion(member, guards);
+    if (member.currentTaskId && !FINAL_TASK_STATES.has(member.taskState)) { member.taskVersion = (member.taskVersion || 1) + 1; syncMemberTask(state, member); }
+    return member;
+  });
+}
+export function bumpTaskAttempt(id, { name, env = process.env, ...guards } = {}) {
+  return bumpTaskVersionOnSwitch(id, { name, env, ...guards });
 }

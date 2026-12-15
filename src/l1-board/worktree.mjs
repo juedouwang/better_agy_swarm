@@ -109,16 +109,18 @@ function branchExists(root, branch) {
   return verify.status === 0;
 }
 
-function assertWorkspaceTarget({ root, mode, swarmId, memberName, env }) {
+function assertWorkspaceTarget({ root, mode, swarmId, memberName, leaseVersion, env }) {
+  if (leaseVersion !== undefined && (!Number.isSafeInteger(leaseVersion) || leaseVersion < 1)) throw new Error('Invalid leaseVersion');
+  const leaseName = leaseVersion === undefined ? memberName : `${memberName}-L${leaseVersion}`;
   const worktreesRoot = getWorktreesRoot(env);
-  const workspace = path.join(worktreesRoot, swarmId, memberName);
+  const workspace = path.join(worktreesRoot, swarmId, leaseName);
   if (!isPathInside(worktreesRoot, workspace) || isPathInside(root, worktreesRoot) || normPath(worktreesRoot) === normPath(root)
       || isPathInside(workspace, root)) throw new Error('Unsafe workspace repository boundary');
   mkdirSync(path.dirname(workspace), { recursive: true });
   if (!isPathInside(worktreesRoot, workspace) || existsSync(workspace)) throw new Error('Workspace path already exists or escapes root');
   const asciiSlug = swarmId.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[._-]+|[._-]+$/g, '').slice(0, 8);
   const branchTag = asciiSlug || createHash('sha256').update(swarmId).digest('hex').slice(0, 8);
-  return { worktreesRoot, workspace, branch: `bswarm/${branchTag}/${memberName}` };
+  return { worktreesRoot, workspace, branch: `bswarm/${branchTag}/${leaseName}` };
 }
 
 export function isGitRepo(dir) {
@@ -136,8 +138,9 @@ function checkedBase(workspace, baseRef) {
   if (typeof baseRef !== 'string' || !baseRef || baseRef.startsWith('-')) throw new Error('Invalid base reference');
   return git(workspace, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`]);
 }
-export function provisionWorkspace({ mode = 'inherit', repoRoot, swarmId, memberName, env = process.env }) {
+export function provisionWorkspace({ mode = 'inherit', repoRoot, swarmId, memberName, leaseVersion, env = process.env }) {
   assertSafeId(swarmId);
+  if (leaseVersion !== undefined && (!Number.isSafeInteger(leaseVersion) || leaseVersion < 1)) throw new Error('Invalid leaseVersion');
   if (!isSafeMemberName(memberName)) throw new Error('Unsafe member name');
   const root = realpathSync(repoRoot);
   const fast = readGitHeadFast(root);
@@ -146,7 +149,7 @@ export function provisionWorkspace({ mode = 'inherit', repoRoot, swarmId, member
   if (!['share', 'branch'].includes(mode)) throw new Error('Unknown workspace mode');
   exactRepo(root);
   if (!baseCommit) throw new Error('Workspace must be a repository root');
-  const { worktreesRoot, workspace, branch } = assertWorkspaceTarget({ root, mode, swarmId, memberName, env });
+  const { worktreesRoot, workspace, branch } = assertWorkspaceTarget({ root, mode, swarmId, memberName, leaseVersion, env });
   if (mode === 'share' && branchExists(root, branch)) throw new Error('Workspace branch already exists or cannot be checked');
   mkdirSync(workspace);
   let branchCreated = false;
@@ -171,8 +174,9 @@ export function provisionWorkspace({ mode = 'inherit', repoRoot, swarmId, member
   }
 }
 
-export async function provisionWorkspaceAsync({ mode = 'inherit', repoRoot, swarmId, memberName, env = process.env }) {
+export async function provisionWorkspaceAsync({ mode = 'inherit', repoRoot, swarmId, memberName, leaseVersion, env = process.env }) {
   assertSafeId(swarmId);
+  if (leaseVersion !== undefined && (!Number.isSafeInteger(leaseVersion) || leaseVersion < 1)) throw new Error('Invalid leaseVersion');
   if (!isSafeMemberName(memberName)) throw new Error('Unsafe member name');
   const root = realpathSync(repoRoot);
   const fast = readGitHeadFast(root);
@@ -181,7 +185,7 @@ export async function provisionWorkspaceAsync({ mode = 'inherit', repoRoot, swar
   if (!['share', 'branch'].includes(mode)) throw new Error('Unknown workspace mode');
   exactRepo(root);
   if (!baseCommit) throw new Error('Workspace must be a repository root');
-  const { worktreesRoot, workspace, branch } = assertWorkspaceTarget({ root, mode, swarmId, memberName, env });
+  const { worktreesRoot, workspace, branch } = assertWorkspaceTarget({ root, mode, swarmId, memberName, leaseVersion, env });
   if (mode === 'share' && branchExists(root, branch)) throw new Error('Workspace branch already exists or cannot be checked');
   mkdirSync(workspace);
   let branchCreated = false;
@@ -287,7 +291,14 @@ function pruneEmptyParentDir(worktreesRoot, targetPath) {
   }
 }
 
-export function cleanupWorkspace({ workspace, mode, repoRoot, branch, managed, env = process.env }) {
+export function quarantineWorkspaceMarker({ workspace, reason }) {
+  const file = markerPath(exactRepo(workspace));
+  const marker = readJsonSafe(file);
+  if (!marker) throw new Error('Workspace ownership could not be verified');
+  writeJsonAtomic(file, { ...marker, quarantined: true, quarantineReason: reason ?? null });
+}
+
+export function cleanupWorkspace({ workspace, mode, repoRoot, branch, managed, quarantined = false, force = false, env = process.env }) {
   if (!managed) return false;
   if (!['share', 'branch'].includes(mode)) throw new Error('Invalid managed workspace mode');
   const worktreesRoot = getWorktreesRoot(env);
@@ -300,8 +311,9 @@ export function cleanupWorkspace({ workspace, mode, repoRoot, branch, managed, e
   const origin = exactRepo(repoRoot);
   if (normPath(root) === normPath(origin) || isPathInside(root, origin)) throw new Error('Refusing cleanup of source repository');
   const marker = readJsonSafe(markerPath(root));
+  if ((marker?.quarantined || quarantined) && !force) throw new Error('Refusing cleanup of quarantined workspace');
   if (!marker || normPath(marker.workspace) !== normPath(root) || normPath(marker.repoRoot) !== normPath(origin) || marker.mode !== mode || marker.branch !== branch
-      || !/^bswarm\/[a-z0-9._-]{1,8}\/[a-z0-9][a-z0-9_-]{0,31}$/.test(branch)) throw new Error('Workspace ownership could not be verified');
+      || !/^bswarm\/[a-z0-9._-]{1,8}\/[a-z0-9][a-z0-9_-]{0,31}(?:-L\d+)?$/.test(branch)) throw new Error('Workspace ownership could not be verified');
   if (mode === 'share') {
     const registered = git(origin, ['worktree', 'list', '--porcelain', '-z'])
       .split('\0')

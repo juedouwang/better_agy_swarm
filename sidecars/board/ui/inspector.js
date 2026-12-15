@@ -166,6 +166,7 @@
     const eyebrowEl = el?.querySelector('.bs-ins-eyebrow');
     const titleEl = $('bs-inspector-title');
     const memberEl = $('bs-inspector-member');
+    const evidenceEl = $('bs-inspector-evidence');
     const errEl = $('bs-inspector-error');
     const streamToolbar = el?.querySelector('.bs-ins-toolbar');
     const kindSel = $('bs-stream-kind');
@@ -173,6 +174,7 @@
     const diffEl = $('bs-diff-content');
     const directForm = $('bs-direct-form');
     const directTxt = $('bs-direct-text');
+    const directBtn = directForm?.querySelector('[type="submit"]');
     const directHist = $('bs-direct-history');
     const switchForm = $('bs-switch-form');
     const slotWrap = $('bs-switch-slot-wrap');
@@ -184,6 +186,8 @@
     const switchPrev = $('bs-switch-preview');
     const switchBtn = switchForm?.querySelector('[type="submit"]');
     const controlsWrap = $('bs-worker-controls');
+    const readonlyBadge = $('bs-inspector-readonly');
+    const confirmDispatchBtn = $('bs-worker-confirm-dispatch');
     const acceptBtn = $('bs-worker-accept');
     const retryBtn = $('bs-worker-retry');
     const nativeBtn = $('bs-worker-native');
@@ -217,6 +221,13 @@
       const detM = detail?.member;
       if (!snapM) return detM || null;
       return detM ? { ...detM, ...snapM, sessionId: detM.sessionId ?? snapM.sessionId, capability: snapM.capability || detM.capability } : snapM;
+    };
+    const isSpectatorMember = (m) => {
+      const snap = getSnap();
+      if (!snap || !m) return false;
+      if (snap.member && snap.member !== 'coordinator') return true;
+      if (snap.conversationId && m.sessionOwner && m.sessionOwner !== snap.conversationId) return true;
+      return false;
     };
 
     function syncLayout() {
@@ -514,14 +525,15 @@
         varSel.value = chosen?.variant || '';
         varSel.disabled = true;
         const ready = slots.length ? Boolean(chosen && chosen.ready !== false) : (div.effectiveMode === 'assigned');
-        if (switchBtn) switchBtn.disabled = switching || !ready;
+        if (switchBtn) switchBtn.disabled = switching || !ready || isSpectatorMember(m);
         renderSwitchPreview();
         return;
       }
 
       slotWrap?.classList.add('hidden');
-      engSel.disabled = false;
-      varSel.disabled = false;
+      const spectator = isSpectatorMember(m);
+      engSel.disabled = spectator;
+      varSel.disabled = spectator;
       const list = providers();
       const selEng = dirtySwitch ? engSel.value : (m.engine || 'codex');
       const health = host.getEngineHealth?.() || {};
@@ -549,7 +561,7 @@
         : '<option value="">无已启用品系</option>';
       varSel.value = vs.find((v) => v.id === selVar)?.id || vs[0]?.id || '';
 
-      if (switchBtn) switchBtn.disabled = switching || !prov || !prov.enabled || !prov.available || !varSel.value;
+      if (switchBtn) switchBtn.disabled = switching || spectator || !prov || !prov.enabled || !prov.available || !varSel.value;
       renderSwitchPreview();
     }
 
@@ -583,11 +595,13 @@
         tok > 0 ? `${fmtTok(tok)} tok` : '',
       ].filter(Boolean).join(' · ');
 
+      const spectator = isSpectatorMember(m);
       memberEl.innerHTML = `${beeTileHtml(m.name, m.engine, m.visual?.color, 'md')}
         <div class="bs-ins-meta">
           <div class="bs-ins-badges">
             <span class="bs-tag ${stCls}">${esc(stText)}</span>
             ${taskMeta ? `<span class="bs-tag ${taskMeta[1]}">${esc(taskMeta[0])}</span>` : ''}
+            ${spectator ? '<span class="bs-tag muted">只读围观</span>' : ''}
             ${deptTag}
             ${m.slotLabel ? `<span class="bs-slot-badge">${esc(m.slotLabel)}</span>` : ''}
             <span class="bs-pill mono">${ac ? `<span class="bs-vdot" style="background:${ac}"></span>` : ''}${esc(m.variant || engineLabel(m.engine))}</span>
@@ -596,22 +610,52 @@
           <small class="bs-muted mono">${esc(stats)}</small>
         </div>`;
 
+      if (evidenceEl) {
+        const ev = m.evidence && typeof m.evidence === 'object' ? m.evidence : {};
+        const chCount = m.changedFilesCount ?? m.changedFileCount ?? (Array.isArray(detail?.diff?.changedFiles) ? detail.diff.changedFiles.length : null);
+        const filesVal = ev.files || (Number.isFinite(chCount) ? (chCount > 0 ? `${chCount} 个文件` : '无文件变更') : '—');
+        const statusVal = ev.test || (m.failedStage ? m.failedStage : (m.dispatchStatus === 'ready_manual' ? '待确认派发' : (taskMeta ? taskMeta[0] : stText)));
+        const pathVal = ev.path || m.branch || m.workspace || m.workspace_mode || m.mode || '—';
+        const tags = [];
+        if (m.quarantined) tags.push('<span class="bs-tag bad">隔离中</span>');
+        if (m.upstreamStale) tags.push('<span class="bs-tag warn">上游已返工</span>');
+        if (m.forkMode) tags.push(`<span class="bs-tag info mono">Fork · ${esc(m.forkMode)}</span>`);
+        if (m.leadChannel) tags.push(`<span class="mb-role-pill is-lead">工头 #${esc(m.leadChannel)}</span>`);
+        if (m.dispatchStatus === 'ready_manual') tags.push('<span class="bs-tag info">待确认派发</span>');
+        evidenceEl.classList.remove('hidden');
+        evidenceEl.innerHTML = `<div class="bs-ins-ev-row"><span class="bs-ins-ev-k">变更</span><span class="bs-ins-ev-v" title="${esc(filesVal)}">${esc(filesVal)}</span></div>
+          <div class="bs-ins-ev-row"><span class="bs-ins-ev-k">状态</span><span class="bs-ins-ev-v" title="${esc(statusVal)}">${esc(statusVal)}</span></div>
+          <div class="bs-ins-ev-row"><span class="bs-ins-ev-k">路径</span><span class="bs-ins-ev-v" title="${esc(pathVal)}">${esc(pathVal)}</span></div>
+          ${tags.length ? `<div class="bs-ins-ev-tags">${tags.join('')}</div>` : ''}`;
+      }
+
       renderErrorNotice(m);
       updateChoices();
 
       const snap = getSnap();
       const alive = rawSt !== 'killed' && !m.killed && !snap?.closed;
+      const canConfirmDispatch = alive && m.dispatchStatus === 'ready_manual';
       const canAccept = alive && (taskSt === 'review' || taskSt === 'blocked');
       const canNative = Boolean((m.conversation_id || m.conversationId) && host.canOpenConversation());
       controlsWrap.classList.toggle('hidden', !alive && !canNative);
+      readonlyBadge?.classList.toggle('hidden', !spectator);
       directForm.classList.toggle('hidden', !m.external || !alive);
       directHist.classList.remove('hidden');
       switchForm.classList.toggle('hidden', !alive);
+      confirmDispatchBtn?.classList.toggle('hidden', !canConfirmDispatch);
+      if (confirmDispatchBtn) confirmDispatchBtn.disabled = spectator;
       acceptBtn?.classList.toggle('hidden', !canAccept);
+      if (acceptBtn) acceptBtn.disabled = spectator || Boolean(m.upstreamStale);
       retryBtn.textContent = '重试';
       retryBtn.classList.toggle('hidden', !alive);
+      retryBtn.disabled = spectator;
       killBtn.classList.toggle('hidden', !alive);
+      killBtn.disabled = spectator;
       nativeBtn.classList.toggle('hidden', !canNative);
+      if (directTxt) directTxt.disabled = spectator;
+      if (directBtn) directBtn.disabled = spectator;
+      if (capSel) capSel.disabled = spectator;
+      if (resetChk) resetChk.disabled = spectator;
 
       if (!detail) return;
       const cmd = detail.takeoverCommand || '';
@@ -766,7 +810,7 @@
       ev.preventDefault();
       const target = workerName;
       const text = directTxt.value.trim();
-      if (!text || !target) return;
+      if (!text || !target || isSpectatorMember(currentMember())) return;
       const btn = directForm.querySelector('[type="submit"]');
       if (btn.disabled) return;
       btn.disabled = true;
@@ -780,7 +824,7 @@
       } catch (err) {
         toast(err.message);
       } finally {
-        btn.disabled = false;
+        btn.disabled = isSpectatorMember(currentMember());
       }
     });
 
@@ -790,7 +834,7 @@
       const m = currentMember();
       const div = divisionFor(m);
       const locked = isDeptLocked(div);
-      if (!target || switching || switchBtn?.disabled) return;
+      if (!target || switching || switchBtn?.disabled || isSpectatorMember(m)) return;
       if (!locked && !varSel.value) return;
       switching = true;
       if (switchBtn) switchBtn.disabled = true;
@@ -821,23 +865,51 @@
       }
     });
 
+    confirmDispatchBtn?.addEventListener('click', async () => {
+      const target = workerName;
+      const m = currentMember();
+      if (confirmDispatchBtn.disabled || !target || isSpectatorMember(m)) return;
+      confirmDispatchBtn.disabled = true;
+      try {
+        const snap = getSnap();
+        const taskId = m?.currentTaskId || '';
+        const taskRec = taskId ? snap?.tasks?.[taskId] : null;
+        const leaseVersion = taskRec?.leaseVersion ?? m?.leaseVersion;
+        const requestId = `ins-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+        const payload = { requestId };
+        if (taskId) payload.taskId = taskId;
+        if (Number.isInteger(leaseVersion)) payload.leaseVersion = leaseVersion;
+        await doAction('confirm_dispatch', payload, target);
+        toast(`已确认派发 @${target}`);
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        confirmDispatchBtn.disabled = isSpectatorMember(currentMember());
+      }
+    });
+
     acceptBtn?.addEventListener('click', async () => {
       const target = workerName;
-      if (acceptBtn.disabled || !target) return;
+      const m = currentMember();
+      if (acceptBtn.disabled || !target || isSpectatorMember(m) || m?.upstreamStale) return;
       acceptBtn.disabled = true;
       try {
-        await doAction('task', { task_state: 'done' }, target);
+        const snap = getSnap();
+        const payload = { task_state: 'done' };
+        if (snap?.tasks && m?.currentTaskId) payload.taskId = m.currentTaskId;
+        await doAction('task', payload, target);
         toast(`已验收完成 @${target}`);
       } catch (err) {
         toast(err.message);
       } finally {
-        acceptBtn.disabled = false;
+        const cur = currentMember();
+        acceptBtn.disabled = isSpectatorMember(cur) || Boolean(cur?.upstreamStale);
       }
     });
 
     retryBtn.addEventListener('click', async () => {
       const target = workerName;
-      if (retryBtn.disabled || !target) return;
+      if (retryBtn.disabled || !target || isSpectatorMember(currentMember())) return;
       retryBtn.disabled = true;
       try {
         await doAction('retry', {}, target);
@@ -845,7 +917,7 @@
       } catch (err) {
         toast(err.message);
       } finally {
-        retryBtn.disabled = false;
+        retryBtn.disabled = isSpectatorMember(currentMember());
       }
     });
 
@@ -857,9 +929,9 @@
 
     killBtn.addEventListener('click', async () => {
       const target = workerName;
-      if (!target || killBtn.disabled) return;
+      if (!target || killBtn.disabled || isSpectatorMember(currentMember())) return;
       const ok = await ask(`终止 @${target}？`, '将停止该 Worker 进程并清理其临时 Worktree（已提交的 Board 消息会保留）。', '确认终止');
-      if (!ok || target !== workerName || killBtn.disabled) return;
+      if (!ok || target !== workerName || killBtn.disabled || isSpectatorMember(currentMember())) return;
       killBtn.disabled = true;
       try {
         await doAction('kill', {}, target);
@@ -867,7 +939,7 @@
       } catch (err) {
         toast(err.message);
       } finally {
-        killBtn.disabled = false;
+        killBtn.disabled = isSpectatorMember(currentMember());
       }
     });
 

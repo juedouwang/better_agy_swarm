@@ -989,7 +989,7 @@ test('project-named singleton swarm: uses project folder as ID & title (includin
   });
   assert.equal(addShare.added_count, 1);
   const cnState = board.getSwarmState(init1.swarm_id, { env: f.env });
-  assert.match(cnState.members['cn-builder'].branch, /^bswarm\/[a-z0-9._-]+\/cn-builder$/);
+  assert.match(cnState.members['cn-builder'].branch, /^bswarm\/[a-z0-9._-]+\/cn-builder-L1$/);
 
   // 2. Even if someone closes the project swarm, a new conversation in the same project auto-reopens the SAME fixed swarm (never forks a 2nd UUID!)
   await f.callOk('bswarm', { action: 'close', swarm_id: init1.swarm_id, conversation_id: 'conv-cn-1' });

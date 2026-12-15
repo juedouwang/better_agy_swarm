@@ -228,7 +228,7 @@ test('MCP init plan and batched workers provision parallel worktrees and roll ba
   assert.notEqual(members[0].workspace, members[1].workspace);
   assert.ok(members.every(member => readGitHeadFast(member.workspace)?.head === members[0].baseCommit));
 
-  const conflictingBranch = 'bswarm/batch-co/conflict';
+  const conflictingBranch = 'bswarm/batch-co/conflict-L1';
   execFileSync('git', ['-C', repo, 'branch', conflictingBranch], { stdio: ['ignore', 'pipe', 'pipe'] });
   const failed = await call('bswarm_add', {
     workers: [
@@ -237,7 +237,7 @@ test('MCP init plan and batched workers provision parallel worktrees and roll ba
     ],
   });
   assert.equal(failed.isError, true);
-  const rolledBack = path.join(getWorktreesRoot(env), 'batch-coldstart', 'rollback-good');
+  const rolledBack = path.join(getWorktreesRoot(env), 'batch-coldstart', 'rollback-good-L1');
   assert.equal(existsSync(rolledBack), false);
   const worktrees = execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' });
   assert.equal(worktrees.split(/\r?\n/).filter(line => line.startsWith('worktree ')).length, 3);

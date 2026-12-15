@@ -549,7 +549,7 @@ export function updateMember(id, options = {}) {
     'taskState', 'taskNote', 'taskUpdatedAt', 'taskSeq', 'blockedOn', 'activeTurnId', 'lastCompletedTurnId',
     'callsign', 'activeChannel', 'sessionOwner', 'boundaryNote', 'savedCapability',
     'currentTaskId', 'taskVersion', 'leaseVersion', 'leaseReleased', 'dispatchStatus', 'fenced', 'quarantined',
-    'quarantinedWorkspaces', 'infraFailStreak', 'infraFailTimestamps', 'forkSource', 'forkMode',
+    'quarantinedWorkspaces', 'infraFailStreak', 'infraFailTimestamps', 'infraFailTaskId', 'failedStage', 'forkSource', 'forkMode',
   ]);
   for (const key of Object.keys(patch)) if (!allowed.has(key)) throw new Error(`Unsupported member field: ${key}`);
   if (patch.extraArgs !== undefined && (!Array.isArray(patch.extraArgs) || patch.extraArgs.some(arg => typeof arg !== 'string'))) throw new Error('extraArgs must be a string array');

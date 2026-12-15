@@ -244,7 +244,7 @@ export function evaluateDagAfterTransition(state, { taskId, fromState, toState, 
 
   // 5. Downstream unlock on * -> done OR clean active -> review
   const triggersDone = toState === 'done';
-  const triggersReview = fromState === 'active' && toState === 'review' && cleanReview;
+  const triggersReview = (fromState === 'active' || fromState === 'queued') && toState === 'review' && cleanReview;
   if (!triggersDone && !triggersReview) return dagEvents;
 
   for (const down of allTasks) {

@@ -38,6 +38,21 @@ export function pickCallsign(used = [], { seed } = {}) {
   if (first) return first;
   for (let suffix = 2; ; suffix++) { const candidate = `${pool[0]}-${suffix}`; if (!taken.has(candidate.toLowerCase())) return candidate; }
 }
+const CALLSIGN_POOL_LOWER = new Map(CALLSIGN_POOL.map(name => [name.toLowerCase(), name]));
+export function normalizeMemberCallsign(requested, memberName, used = []) {
+  const trimmed = typeof requested === 'string' ? requested.trim() : '';
+  if (!trimmed || trimmed.length > 24) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'coordinator' || lower === 'queen') return null;
+  const taken = new Set(used.filter(Boolean).map(value => String(value).toLowerCase()));
+  if (taken.has(lower)) return null;
+  if (CALLSIGN_POOL_LOWER.has(lower)) return CALLSIGN_POOL_LOWER.get(lower);
+  const nameLower = String(memberName || '').trim().toLowerCase();
+  if (!nameLower) return trimmed;
+  if (lower === nameLower || /[-_\s]/.test(trimmed)) return null;
+  if (nameLower.split(/[-_]+/).includes(lower)) return null;
+  return trimmed;
+}
 function isFenceOpener(line, marker) {
   if (!marker) return false;
   if (marker[1][0] === '`' && line.slice(marker[0].length).includes('`')) return false;

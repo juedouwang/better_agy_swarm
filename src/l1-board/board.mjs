@@ -4,7 +4,7 @@ import path from 'node:path';
 import { getSwarmDir, getSwarmsRoot, getConvIndexPath, getRepoIndexPath, normalizeRepoKey, deriveProjectSwarmId, assertSafeId, isSafeId, isSafeMemberName } from '../l0-foundation/paths.mjs';
 import { writeJsonAtomic, appendJsonl, readJsonSafe, readJsonl, repairJsonlTailAndReadLast, withDirLock } from '../l0-foundation/fs-atomic.mjs';
 import {
-  pickCallsign, resolveRecipients, isDone, isCheckpoint, extractRefs, isMessageVisibleTo,
+  pickCallsign, normalizeMemberCallsign, resolveRecipients, isDone, isCheckpoint, extractRefs, isMessageVisibleTo,
   TASK_STATES, WORKER_POST_TASK_STATES, TERMINAL_TURN_STATES, DEPARTMENTS, parsePostTaskSignal,
 } from '../l0-foundation/board-routing.mjs';
 import { STOP_REASONS } from '../l0-foundation/error-summary.mjs';
@@ -515,7 +515,7 @@ export function addMember(id, options = {}) {
     const now = new Date().toISOString();
     const dagInit = hasDagConfig ? computeInitialDagStatus(state, normalizedDeps, { autoDispatch: autoDispatch !== false, now }) : null;
     const initialStatus = skipPost ? 'waiting' : (dagInit && dagInit.dispatchStatus !== 'dispatched' ? 'waiting' : 'working');
-    const member = { name, callsign: memberCallsign(state, options.callsign), activeChannel: resolvedChannel, sessionOwner: resolvedSession, lastSessionOwner: resolvedSession, boundaryNote: options.boundaryNote || null, savedCapability: null, role, department: resolvedDept, slotId: slotId || null, slotLabel: slotLabel || null, engine, capability, variant, variantAccent, profile, reasoningEffort, brief, model: model || null, workspace: workspace || state.repoRoot,
+    const member = { name, callsign: memberCallsign(state, options.callsign, name), activeChannel: resolvedChannel, sessionOwner: resolvedSession, lastSessionOwner: resolvedSession, boundaryNote: options.boundaryNote || null, savedCapability: null, role, department: resolvedDept, slotId: slotId || null, slotLabel: slotLabel || null, engine, capability, variant, variantAccent, profile, reasoningEffort, brief, model: model || null, workspace: workspace || state.repoRoot,
       mode, branch, managed, baseCommit, extraArgs: [...extraArgs], sessionId: null, lastReadSeq: 0,
       lastStepCount: 0, lastActivity: null, lastUsage: null, pid: null, turnCount: 0, error: null, stopReason: null, errorSummary: null, status: initialStatus,
       taskState: role === 'worker' ? (dagInit ? dagInit.taskState : 'queued') : null, taskUpdatedAt: now, taskNote: null, taskSeq: 0, blockedOn: dagInit?.blockedOn || null, activeTurnId: null, lastCompletedTurnId: null,
@@ -571,7 +571,7 @@ export function addMembers(id, specs = [], { env = process.env } = {}) {
       const skipPost = Boolean(item.silentBrief || item.role === 'listener');
       const now = new Date().toISOString();
       const member = {
-        name: item.name, callsign: memberCallsign(state, item.callsign), activeChannel: item.channel || 'main', sessionOwner: item.sessionOwner || state.conversationId || null, lastSessionOwner: item.sessionOwner || state.conversationId || null, boundaryNote: item.boundaryNote || null, savedCapability: null, role: item.role, department: resolvedDept, slotId: item.slotId || null, slotLabel: item.slotLabel || null,
+        name: item.name, callsign: memberCallsign(state, item.callsign, item.name), activeChannel: item.channel || 'main', sessionOwner: item.sessionOwner || state.conversationId || null, lastSessionOwner: item.sessionOwner || state.conversationId || null, boundaryNote: item.boundaryNote || null, savedCapability: null, role: item.role, department: resolvedDept, slotId: item.slotId || null, slotLabel: item.slotLabel || null,
         engine: item.engine, capability: item.capability, variant: item.variant, variantAccent: item.variantAccent,
         profile: item.profile, reasoningEffort: item.reasoningEffort, brief: item.brief, model: item.model || null,
         workspace: item.workspace || state.repoRoot, mode: item.mode, branch: item.branch, managed: item.managed,
@@ -889,9 +889,10 @@ export function listSwarms({ env = process.env } = {}) {
     return isPlainObject(state) && typeof state.swarmId === 'string' ? [state] : [];
   });
 }
-function memberCallsign(state, requested) {
-  return typeof requested === 'string' && requested.trim() ? requested.trim()
-    : pickCallsign(Object.values(state.members).map(member => member.callsign), { seed: state.swarmId || state.repoRoot });
+function memberCallsign(state, requested, memberName = '') {
+  const existing = Object.values(state.members).map(member => member.callsign);
+  return normalizeMemberCallsign(requested, memberName, existing)
+    || pickCallsign(existing, { seed: state.swarmId || state.repoRoot });
 }
 function releaseFinishedMember(state, member) {
   if (state.persistent && member.taskState === 'done' && member.activeChannel === 'main') {

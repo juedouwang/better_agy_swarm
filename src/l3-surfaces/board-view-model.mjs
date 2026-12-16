@@ -7,7 +7,7 @@ import { listJobs } from '../l1-board/batch-store.mjs';
 import { getWorkspaceDiff, getWorkspaceChangeCount } from '../l1-board/worktree.mjs';
 import { getSwarmDir } from '../l0-foundation/paths.mjs';
 import { readJsonl } from '../l0-foundation/fs-atomic.mjs';
-import { isCheckpoint, extractMentions, inferPostTaskState, pickCallsign, resolveEffectiveTaskState } from '../l0-foundation/board-routing.mjs';
+import { isCheckpoint, extractMentions, inferPostTaskState, normalizeMemberCallsign, pickCallsign, resolveEffectiveTaskState } from '../l0-foundation/board-routing.mjs';
 import { summarizeError } from '../l0-foundation/error-summary.mjs';
 import { providerSummary, resolveAdapter } from '../l2-providers/registry.mjs';
 import { divisionSummary, readTranslatorConfig } from '../l2-providers/divisions.mjs';
@@ -430,7 +430,13 @@ export function enrichMembers(swarm, { head = 0, postStats = new Map(), messages
   const sessions = swarmSessions(swarm || {});
   const divisions = suppliedDivisions || divisionSummary({ repoRoot: swarm?.repoRoot, env, providers });
   const workspaceCounts = new Map();
-  const usedCallsigns = new Set(Object.values(swarm?.members || {}).map(item => item?.callsign).filter(Boolean));
+  const usedCallsigns = new Set();
+  for (const [memberName, item] of Object.entries(swarm?.members || {})) {
+    if (memberName === 'coordinator') { usedCallsigns.add('Queen'); continue; }
+    const valid = normalizeMemberCallsign(item?.callsign, memberName, [...usedCallsigns]);
+    if (valid) usedCallsigns.add(valid);
+  }
+  const claimedCallsigns = new Set(['Queen']);
   const list = [];
   const { lastPost, lastMentionTo } = buildMessageActivityMaps(messages);
   const now = Date.now();
@@ -531,11 +537,14 @@ export function enrichMembers(swarm, { head = 0, postStats = new Map(), messages
     const isIdleStandby = !isBusyNow && (['done', 'cancelled'].includes(taskState) || m.activeChannel === null);
     const sessionGroup = name === 'coordinator' ? 'main' : huddle ? huddle.id : (isIdleStandby ? 'idle' : 'main');
     const session = sessions.find(item => item.id === sessionGroup);
-    let callsign = name === 'coordinator' ? 'Queen' : m.callsign;
+    let callsign = name === 'coordinator'
+      ? 'Queen'
+      : normalizeMemberCallsign(m.callsign, name, [...claimedCallsigns]);
     if (!callsign) {
       callsign = pickCallsign([...usedCallsigns], { seed: swarm?.swarmId || swarm?.repoRoot });
       usedCallsigns.add(callsign);
     }
+    claimedCallsigns.add(callsign);
     const changedFiles = swarm?.closed || name === 'coordinator' || role === 'listener' || rawStatus === 'killed' ? null : changedFileCount(m, workspaceCounts);
     const task = m.currentTaskId && swarm?.tasks && Object.hasOwn(swarm.tasks, m.currentTaskId) ? swarm.tasks[m.currentTaskId] : null;
     const activeGrant = swarm?.leadGrants && Object.hasOwn(swarm.leadGrants, name) && swarm.leadGrants[name]?.active ? swarm.leadGrants[name] : null;

@@ -616,10 +616,10 @@ export function createMcpHandler({ env = process.env } = {}) {
             const combined = sharedBrief
               ? `${sharedBrief}\n\nAssigned slice (${index + 1}/${args.tasks.length}): ${cleanSlice}`
               : cleanSlice;
-            return { name: `${baseName}-${index + 1}`, brief: combined, callsign: args.callsign };
+            return { name: `${baseName}-${index + 1}`, brief: combined };
           })
         : args.n !== undefined
-          ? Array.from({ length: args.n }, (_, index) => ({ name: `${baseName}-${index + 1}`, brief: sharedBrief, callsign: args.callsign }))
+          ? Array.from({ length: args.n }, (_, index) => ({ name: `${baseName}-${index + 1}`, brief: sharedBrief }))
           : [{ name: baseName, brief: sharedBrief, callsign: args.callsign }];
     if (args.reuse_idle === true && args.workers === undefined && args.tasks === undefined && args.n === undefined) {
       const policy = enforceDivisionPolicy({ department: args.department, roleSlot: args.role_slot, specialty: args.specialty,

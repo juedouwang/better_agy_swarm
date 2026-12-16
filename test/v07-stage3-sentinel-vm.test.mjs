@@ -61,6 +61,37 @@ test('archived legacy guest huddles classify as history with readable labels and
   assert.equal(legacy.messageCount, 1);
 });
 
+test('slug or handle-derived callsigns auto-heal to unique scientist callsigns while keeping custom nicknames', async t => {
+  const { CALLSIGN_POOL } = await import('../src/l0-foundation/board-routing.mjs');
+  const board = await import('../src/l1-board/board.mjs');
+  const f = fixture(t);
+  f.state.members = {
+    coordinator: { name: 'coordinator', callsign: 'Queen', role: 'coordinator', engine: 'antigravity', status: 'waiting' },
+    'astra-phase0-auditor': { name: 'astra-phase0-auditor', callsign: 'Ramanujan', role: 'worker', engine: 'codex', status: 'waiting' },
+    'ds-mmc-architect': { name: 'ds-mmc-architect', callsign: 'Architect', role: 'worker', engine: 'antigravity', status: 'waiting' },
+    'ds-mmc-astra': { name: 'ds-mmc-astra', callsign: 'Astra', role: 'worker', engine: 'codex', status: 'waiting' },
+    'stage3-forensic-auditor': { name: 'stage3-forensic-auditor', callsign: 'stage3-forensic-auditor', role: 'worker', engine: 'antigravity', status: 'killed', taskState: 'cancelled' },
+    'external-ac-critic': { name: 'external-ac-critic', callsign: 'external-ac-critic', role: 'worker', engine: 'antigravity', status: 'killed', taskState: 'cancelled' },
+    'custom-bee': { name: 'custom-bee', callsign: 'Athena', role: 'worker', engine: 'antigravity', status: 'waiting' },
+  };
+  f.save();
+  const snap = snapshot({ swarm_id: 'demo', conversationId: 'conv-a' }, f.env);
+  const byName = Object.fromEntries(snap.members.map(m => [m.name, m.callsign]));
+  assert.equal(byName['astra-phase0-auditor'], 'Ramanujan');
+  assert.equal(byName['custom-bee'], 'Athena');
+  for (const name of ['ds-mmc-architect', 'ds-mmc-astra', 'stage3-forensic-auditor', 'external-ac-critic']) {
+    assert.ok(CALLSIGN_POOL.includes(byName[name]), `expected pool callsign for ${name}, got ${byName[name]}`);
+  }
+  const allWorkers = Object.entries(byName).filter(([k]) => k !== 'coordinator').map(([, v]) => v);
+  assert.equal(new Set(allWorkers).size, allWorkers.length);
+  // Write-path guard in board.addMember also ignores slug/handle-derived callsigns
+  const addedSlug = await board.addMember('demo', { name: 'new-critic', callsign: 'new-critic', brief: 'Audit', engine: 'antigravity', env: f.env });
+  assert.ok(CALLSIGN_POOL.includes(addedSlug.member.callsign));
+  const addedToken = await board.addMember('demo', { name: 'new-architect', callsign: 'Architect', brief: 'Design', engine: 'antigravity', env: f.env });
+  assert.ok(CALLSIGN_POOL.includes(addedToken.member.callsign));
+  assert.notEqual(addedSlug.member.callsign, addedToken.member.callsign);
+});
+
 test('sentinel detects, persists, resets and does not mutate source files', async t => {
   const f = fixture(t), now = Date.parse('2026-01-02T00:00:00Z'), old = new Date(now - 1000).toISOString();
   f.state.members.dead = { name: 'dead', engine: 'codex', status: 'working', taskState: 'active', pid: 123, currentTaskId: 'dead-task', taskVersion: 1, activeTurnId: 'turn', sessionOwner: 'conv-a' };

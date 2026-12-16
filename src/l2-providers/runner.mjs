@@ -69,7 +69,7 @@ function tryAcquireDir(lockDir) {
   try {
     for (let attempt = 0; attempt < 2; attempt++) {
       try { renameSync(candidate, lockDir); acquired = true; break; }
-      catch (error) { if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(error.code)) throw error; }
+      catch (error) { if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error; }
       const claim = `${lockDir}.recovery`;
       try { mkdirSync(claim); }
       catch (error) {
@@ -77,6 +77,7 @@ function tryAcquireDir(lockDir) {
           if (clearStaleRecovery(claim)) continue;
           return null;
         }
+        if (['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) return null;
         throw error;
       }
       try {
@@ -86,12 +87,17 @@ function tryAcquireDir(lockDir) {
         let recent = false;
         try { recent = !owner && Date.now() - statSync(lockDir).mtimeMs < 1000; } catch {}
         if (recent) return null;
-        rmSync(lockDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
-      } finally { rmSync(claim, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }); }
+        try { rmSync(lockDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 20 }); }
+        catch (error) { if (['EPERM', 'EACCES', 'EBUSY', 'ENOTEMPTY'].includes(error.code)) return null; throw error; }
+      } finally {
+        try { rmSync(claim, { recursive: true, force: true, maxRetries: 6, retryDelay: 20 }); } catch {}
+      }
     }
     return acquired ? token : null;
   } finally {
-    if (!acquired) rmSync(candidate, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    if (!acquired) {
+      try { rmSync(candidate, { recursive: true, force: true, maxRetries: 6, retryDelay: 20 }); } catch {}
+    }
   }
 }
 
@@ -99,7 +105,7 @@ function releaseDirIfOwned(lockDir, token) {
   if (!token) return;
   const current = readJsonSafe(path.join(lockDir, 'owner.json'));
   if (current?.token === token) {
-    rmSync(lockDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    rmSync(lockDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 25 });
   }
 }
 

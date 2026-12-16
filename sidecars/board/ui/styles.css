@@ -992,27 +992,63 @@ button.primary:disabled, .bs-primary-btn:disabled {
 }
 .member-card[data-worker] { cursor: pointer; }
 .member-card[data-worker]:hover { border-color: var(--sw-card-border); background: var(--sw-hover); }
+.member-card.is-killed { opacity: .66; }
+.member-card.is-killed:hover { opacity: .88; }
 .member-main {
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
 }
 .member-top {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   min-width: 0;
+}
+.member-name-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.member-name-wrap strong { flex: none; color: var(--sw-fg); }
+.member-name-wrap .member-link {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+.member-status-pill { flex: none; }
+.member-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 .member-sub {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 4px 5px;
+  flex-wrap: nowrap;
+  gap: 5px;
+  min-width: 0;
   font-size: var(--text-2xs);
   color: var(--sw-fg-muted);
+}
+.member-sub > .hv-dept-tag,
+.member-sub > .bs-slot-badge { flex: none; }
+.member-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .member-sub .member-seg { white-space: nowrap; }
 .member-sub .member-sep { opacity: .55; }
@@ -2223,6 +2259,12 @@ button.primary:disabled, .bs-primary-btn:disabled {
 }
 .mb-pin-head-l { display: inline-flex; align-items: center; gap: 6px; }
 .mb-pin-body { font-size: var(--text-xs); line-height: 1.55; color: var(--sw-fg-2); overflow-wrap: anywhere; }
+.mb-pin-body.is-clamped {
+  max-height: 88px;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(180deg, #000 55%, transparent);
+  mask-image: linear-gradient(180deg, #000 55%, transparent);
+}
 .mb-dag-chain { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 .mb-dag-node {
   display: inline-flex; align-items: center; gap: 4px;

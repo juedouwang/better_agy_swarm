@@ -357,14 +357,18 @@
       const leadPill = !isCoord && m.leadChannel ? `<span class="mb-role-pill is-lead">工头</span>` : '';
       const stalePill = !isCoord && m.upstreamStale ? `<span class="bs-tag warn">上游已返工</span>` : '';
       const manualPill = !isCoord && m.dispatchStatus === 'ready_manual' ? `<span class="bs-tag info">待确认派发</span>` : '';
-      const foreignOwner = !isCoord && Boolean(snap?.conversationId && m.sessionOwner && m.sessionOwner !== snap.conversationId);
+      const isLiveMember = !m.killed && !['done', 'cancelled'].includes(m.taskState);
+      const foreignOwner = !isCoord && isLiveMember && Boolean(snap?.conversationId && m.sessionOwner && m.sessionOwner !== snap.conversationId);
       const roPill = foreignOwner ? `<span class="bs-tag muted">只读围观</span>` : '';
+      const extraBadges = `${leadPill}${stalePill}${manualPill}${roPill}`;
+      const engLbl = engineLabel(m.engine);
+      const modelOrVar = m.variant || m.model || '';
+      const redundantEng = Boolean(modelOrVar && engLbl && modelOrVar.toLowerCase().startsWith(engLbl.toLowerCase()));
       const metaParts = isCoord
-        ? ['协调者', engineLabel(m.engine)]
-        : [engineLabel(m.engine), m.variant, capLabels[m.capability]].filter(Boolean);
-      const metaHtml = metaParts.length
-        ? metaParts.map(p => `<span class="member-seg">${esc(p)}</span>`).join('<span class="member-sep" aria-hidden="true">·</span>')
-        : `<span class="member-seg">${esc(m.role)}</span>`;
+        ? ['协调者', engLbl]
+        : [redundantEng ? modelOrVar : engLbl, (!redundantEng && modelOrVar) ? modelOrVar : '', capLabels[m.capability]].filter(Boolean);
+      const metaText = metaParts.length ? metaParts.join(' · ') : String(m.role || '');
+      const metaHtml = `<span class="member-meta" title="${esc(metaText)}">${esc(metaText)}</span>`;
       const note = m.boundaryNote || m.errorSummary || m.taskNote || '';
       const writable = isMemberWritable(m);
       const canConfirmDispatch = writable && !isCoord && m.dispatchStatus === 'ready_manual';
@@ -372,16 +376,18 @@
       const callsignHtml = !isCoord && m.callsign && m.callsign.toLowerCase() !== m.name.toLowerCase()
         ? `<strong>${esc(m.callsign)}</strong>`
         : '';
+      const nameTitle = callsignHtml ? `${m.callsign} @${m.name}` : `@${m.name}`;
       const actionsHtml = (canConfirmDispatch || canAccept)
         ? `<div class="member-actions">
             ${canConfirmDispatch ? `<button type="button" class="bs-primary-btn sm" data-confirm-dispatch="${esc(m.name)}"${m.currentTaskId ? ` data-task-id="${esc(m.currentTaskId)}"` : ''}${Number.isInteger(m.leaseVersion) ? ` data-lease-version="${m.leaseVersion}"` : ''}>确认派发</button>` : ''}
             ${canAccept ? `<button type="button" class="ov-accept-btn" data-accept="${esc(m.name)}"${m.currentTaskId ? ` data-task-id="${esc(m.currentTaskId)}"` : ''}>验收</button>` : ''}
           </div>`
         : '';
-      return `<article class="member-card"${!isCoord ? ` data-worker="${esc(m.name)}"` : ''}>
+      return `<article class="member-card${m.killed || m.taskState === 'cancelled' ? ' is-killed' : ''}"${!isCoord ? ` data-worker="${esc(m.name)}"` : ''}>
         <span class="bs-bee-tile sz-md"${tileBg ? ` style="${esc(tileBg)}"` : ''} aria-hidden="true"><img alt="" width="33" height="27" src="${esc(src)}"></span>
         <div class="member-main">
-          <div class="member-top">${callsignHtml}${memberLink(m.name)}<span class="bs-tag ${cls}">${esc(statusText)}</span>${leadPill}${stalePill}${manualPill}${roPill}</div>
+          <div class="member-top"><span class="member-name-wrap" title="${esc(nameTitle)}">${callsignHtml}${memberLink(m.name)}</span><span class="bs-tag ${cls} member-status-pill">${esc(statusText)}</span></div>
+          ${extraBadges ? `<div class="member-badges">${extraBadges}</div>` : ''}
           <div class="member-sub">${deptPill}${slotPill}${metaHtml}</div>
           ${note ? `<div class="member-note" title="${esc(note)}">${esc(note)}</div>` : ''}
         </div>
@@ -511,7 +517,11 @@
     }
     let conv = list.find(c => c.id === activeConvId);
     if (!conv) {
-      conv = list.find(c => c.isCurrent) || list.find(c => c.kind === 'current') || list[0];
+      conv = list.find(c => c.isCurrent)
+        || list.find(c => c.kind === 'current')
+        || list.find(c => c.active && (c.messageCount || 0) > 0)
+        || list.find(c => (c.messageCount || 0) > 0)
+        || list[0];
       activeConvId = conv.id;
     }
     const channels = conv.channels || [];
@@ -527,11 +537,12 @@
   }
   function convDotCls(conv) {
     if (conv.kind === 'history' || conv.kind === 'legacy' || !conv.active) return 'mb-conv-dot is-archived';
-    if (conv.kind === 'peer') return 'mb-conv-dot is-guest';
+    if (conv.kind === 'peer' && !conv.isPrimary) return 'mb-conv-dot is-guest';
     return 'mb-conv-dot';
   }
   function convBadgeInfo(conv) {
     if (conv.kind === 'current') return ['当前会话', 'ok'];
+    if (conv.kind === 'peer' && conv.isPrimary) return ['主会话', 'ok'];
     if (conv.kind === 'peer') return ['并发窗口', 'info'];
     if (conv.kind === 'legacy') return ['历史归档', 'muted'];
     if (conv.kind === 'history') return ['历史会话', 'muted'];
@@ -636,9 +647,13 @@
       const decSummary = typeof curCh.decision === 'string' ? curCh.decision : String(curCh.decision.summary || '');
       const decId = typeof curCh.decision === 'object' && curCh.decision.id ? String(curCh.decision.id) : '';
       if (decSummary) {
+        const decKey = `pin-dec:${curConv?.id || ''}:${curCh.id}`;
+        const decLong = decSummary.length > 260 || decSummary.split(/\r?\n/).length > 4;
+        const decOpen = expandedMsgs.has(decKey);
         pins.push(`<section class="mb-pin mb-pin-decision" style="--sp-rgb:${curCh.rgb}">
           <div class="mb-pin-head"><span class="mb-pin-head-l">📌 置顶决议</span>${decId ? `<span class="bs-tag mono">#${esc(decId)}</span>` : ''}</div>
-          <div class="mb-pin-body">${formatFeedBody(decSummary)}</div>
+          <div class="mb-pin-body${decLong && !decOpen ? ' is-clamped' : ''}">${formatFeedBody(decSummary)}</div>
+          ${decLong ? `<button type="button" class="msg-more" data-toggle-pin="${esc(decKey)}">${decOpen ? '收起 ▴' : '展开决议 ▾'}</button>` : ''}
         </section>`);
       }
     }
@@ -1292,6 +1307,13 @@
     if (ckpt) {
       const s = Number(ckpt.dataset.toggleCkpt);
       if (expandedCheckpoints.has(s)) expandedCheckpoints.delete(s); else expandedCheckpoints.add(s);
+      if (swarmId()) renderFeed();
+      return;
+    }
+    const pinBtn = ev.target.closest('[data-toggle-pin]');
+    if (pinBtn) {
+      const k = pinBtn.dataset.togglePin;
+      if (expandedMsgs.has(k)) expandedMsgs.delete(k); else expandedMsgs.add(k);
       if (swarmId()) renderFeed();
       return;
     }

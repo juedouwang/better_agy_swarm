@@ -33,6 +33,34 @@ test('legacy messages and lanes remain isolated without rewriting the board', t 
   assert.ok(snap.tasks.t1); assert.ok(snap.leadGrants.worker); assert.equal(snap.dagEdges[0].upstreamTaskId, 't0'); assert.ok(snap.members.find(m => m.name === 'worker').evidence);
 });
 
+test('archived legacy guest huddles classify as history with readable labels and primary lane uses swarm title', t => {
+  const f = fixture(t);
+  delete f.state.sessionLanes;
+  f.state.title = '自学习缺陷检测';
+  f.state.conversationId = '91cc788d-a896-430e-ad36-cac55a359ccc';
+  f.state.attachedSessions = { 'de7401a7-cdf9-4941-8ee5-7401e7ab8d7a': { label: null, attachedAt: '2026-12-15T15:57:53.923Z' } };
+  f.state.channels['icml27-dsmmc-paper'] = { name: 'icml27-dsmmc-paper', kind: 'huddle', archived: true, ownerConversationId: 'de7401a7-cdf9-4941-8ee5-7401e7ab8d7a', members: [] };
+  f.state.members.killedOld = { name: 'killedOld', role: 'worker', engine: 'antigravity', status: 'killed', taskState: 'cancelled', sessionOwner: '91cc788d-a896-430e-ad36-cac55a359ccc' };
+  f.save();
+  f.posts([
+    { seq: 1, sender: 'coordinator', channel: 'main', text: 'legacy main message' },
+    { seq: 2, sender: 'coordinator', channel: 'icml27-dsmmc-paper', text: 'concluded huddle message' },
+  ]);
+  // Viewed from a redirected third conversation ID
+  const snap = snapshot({ swarm_id: 'demo', conversationId: 'conv-redirected' }, f.env);
+  const primary = snap.conversations.find(c => c.id === '91cc788d-a896-430e-ad36-cac55a359ccc');
+  const concluded = snap.conversations.find(c => c.id === 'de7401a7-cdf9-4941-8ee5-7401e7ab8d7a');
+  const legacy = snap.conversations.find(c => c.id === 'legacy-main');
+  assert.equal(primary.label, '自学习缺陷检测');
+  assert.equal(primary.isPrimary, true);
+  assert.equal(primary.alert, null);
+  assert.equal(concluded.kind, 'history');
+  assert.equal(concluded.active, false);
+  assert.equal(concluded.label, 'icml27-dsmmc-paper');
+  assert.equal(legacy.kind, 'legacy');
+  assert.equal(legacy.messageCount, 1);
+});
+
 test('sentinel detects, persists, resets and does not mutate source files', async t => {
   const f = fixture(t), now = Date.parse('2026-01-02T00:00:00Z'), old = new Date(now - 1000).toISOString();
   f.state.members.dead = { name: 'dead', engine: 'codex', status: 'working', taskState: 'active', pid: 123, currentTaskId: 'dead-task', taskVersion: 1, activeTurnId: 'turn', sessionOwner: 'conv-a' };

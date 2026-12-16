@@ -780,22 +780,52 @@ function normalizeMessages(rawMessages, membersMap, translationMap = new Map(), 
 function conversationData(swarm, messages, members, conv) {
   const tasks = swarm.tasks || {};
   const leadGrants = swarm.leadGrants || {};
-  const lanes = { ...(swarm.sessionLanes || {}) };
-  if (swarm.conversationId && !lanes[swarm.conversationId]) lanes[swarm.conversationId] = { active: true };
-  for (const ch of Object.values(swarm.channels || {})) if (ch.ownerConversationId && !lanes[ch.ownerConversationId]) lanes[ch.ownerConversationId] = { active: true, guest: true };
-  for (const [id, attached] of Object.entries(swarm.attachedSessions || {})) { const owner = attached?.ownerConversationId || id; if (!lanes[owner]) lanes[owner] = { active: attached?.active !== false, guest: true }; }
-  if (messages.some(m => m.sessionId === 'legacy-main') || !Object.values(lanes).some(l => l.active !== false)) lanes['legacy-main'] = { active: false };
+  const lanes = {};
+  for (const [id, lane] of Object.entries(swarm.sessionLanes || {})) {
+    lanes[id] = { ...lane, explicitLane: true };
+  }
+  if (swarm.conversationId && !lanes[swarm.conversationId]) {
+    lanes[swarm.conversationId] = { active: !swarm.closed, primary: true };
+  }
+  for (const ch of Object.values(swarm.channels || {})) {
+    if (ch.ownerConversationId && !lanes[ch.ownerConversationId]) {
+      lanes[ch.ownerConversationId] = { active: !ch.archived, guest: true };
+    }
+  }
+  for (const [id, attached] of Object.entries(swarm.attachedSessions || {})) {
+    const owner = attached?.ownerConversationId || id;
+    if (!lanes[owner]) lanes[owner] = { label: attached?.label || null, active: false, guest: true };
+    else if (attached?.label && !lanes[owner].label) lanes[owner].label = attached.label;
+  }
+  if (messages.some(m => m.sessionId === 'legacy-main') || !Object.values(lanes).some(l => l.active !== false)) {
+    lanes['legacy-main'] = { active: false };
+  }
+  const hasLiveGuestActivity = id => {
+    const hasOpenChannel = Object.values(swarm.channels || {}).some(ch => !ch.archived && (ch.ownerConversationId || ch.sessionId) === id);
+    const hasLiveMember = members.some(m => !m.killed && !['done', 'cancelled'].includes(m.taskState) && m.sessionOwner === id);
+    return hasOpenChannel || hasLiveMember;
+  };
+  for (const [id, lane] of Object.entries(lanes)) {
+    if (id === 'legacy-main') continue;
+    if (lane.guest && !lane.explicitLane) lane.active = !swarm.closed && hasLiveGuestActivity(id);
+  }
   const firstActive = Object.keys(lanes).find(id => id !== 'legacy-main' && lanes[id].active !== false);
-  const dagEdges = Object.entries(tasks).flatMap(([id,t]) => (t.dependsOn || []).map(d => { const upstreamTaskId = typeof d === 'string' ? d : d.taskId; return { from: tasks[upstreamTaskId]?.assignee || upstreamTaskId, to: t.assignee, upstreamTaskId, downstreamTaskId: id, after: d.after || 'done', state: t.state, dispatchStatus: t.dispatchStatus || null, upstreamStale: Boolean(t.upstreamStale) }; }));
-  const conversations = Object.entries(lanes).map(([id,lane]) => {
-    const active = id !== 'legacy-main' && lane.active !== false;
+  const dagEdges = Object.entries(tasks).flatMap(([id, t]) => (t.dependsOn || []).map(d => {
+    const upstreamTaskId = typeof d === 'string' ? d : d.taskId;
+    return { from: tasks[upstreamTaskId]?.assignee || upstreamTaskId, to: t.assignee, upstreamTaskId, downstreamTaskId: id, after: d.after || 'done', state: t.state, dispatchStatus: t.dispatchStatus || null, upstreamStale: Boolean(t.upstreamStale) };
+  }));
+  const conversations = Object.entries(lanes).map(([id, lane]) => {
+    const active = id !== 'legacy-main' && !swarm.closed && lane.active !== false;
     const isCurrent = id !== 'legacy-main' && id === (conv || swarm.conversationId || firstActive);
+    const isPrimary = id !== 'legacy-main' && id === swarm.conversationId;
     const kind = id === 'legacy-main' ? 'legacy' : isCurrent && active ? 'current' : active ? 'peer' : 'history';
     const owned = members.filter(m => (m.sessionOwner || m.lastSessionOwner) === id);
     const ownMessages = messages.filter(m => m.sessionId === id);
     const ids = new Set(ownMessages.map(m => m.channel));
     if (active && !lane.guest) ids.add('main');
-    for (const [chId,ch] of Object.entries(swarm.channels || {})) if ((ch.sessionId || ch.ownerConversationId || (ch.kind === 'huddle' ? null : 'legacy-main')) === id) ids.add(chId);
+    for (const [chId, ch] of Object.entries(swarm.channels || {})) {
+      if ((ch.sessionId || ch.ownerConversationId || (ch.kind === 'huddle' ? null : 'legacy-main')) === id) ids.add(chId);
+    }
     const chColors = ['teal', 'violet', 'coral'];
     let colorIdx = 0;
     const channels = [...ids].map(chId => {
@@ -820,10 +850,23 @@ function conversationData(swarm, messages, members, conv) {
         })),
       };
     });
-    return { id, isCurrent, readOnly: id === 'legacy-main' || Boolean(swarm.closed) || !active || (Boolean(conv) && id !== conv), kind, label: id === 'legacy-main' ? '历史归档 · 旧版记录' : lane.label || (isCurrent ? (swarm.title || '当前会话') : ('会话 ' + id.slice(0,8))), channels, messageCount: ownMessages.length, lastTime: ownMessages.at(-1)?.time || null, alert: owned.some(m => m.rawStatus === 'error' || m.status === 'error' || m.taskState === 'failed') ? 'error' : owned.some(m => ['review','blocked'].includes(m.taskState) || m.upstreamStale || m.dispatchStatus === 'ready_manual') ? 'warn' : null };
+    const firstNamedChannel = channels.find(ch => ch.id !== 'main');
+    const resolvedLabel = id === 'legacy-main'
+      ? '历史归档 · 旧版记录'
+      : (lane.label || (isPrimary ? (swarm.title || '主会话') : (firstNamedChannel?.name || (isCurrent ? (swarm.title || '当前会话') : ('会话 ' + id.slice(0, 8))))));
+    return {
+      id, isCurrent, isPrimary, active,
+      readOnly: id === 'legacy-main' || Boolean(swarm.closed) || !active || (Boolean(conv) && id !== conv),
+      kind, label: resolvedLabel, channels, messageCount: ownMessages.length, lastTime: ownMessages.at(-1)?.time || null,
+      alert: owned.some(m => !m.killed && (m.rawStatus === 'error' || m.status === 'error' || m.taskState === 'failed'))
+        ? 'error'
+        : owned.some(m => !m.killed && (['review', 'blocked'].includes(m.taskState) || m.upstreamStale || m.dispatchStatus === 'ready_manual'))
+          ? 'warn'
+          : null,
+    };
   });
   const rank = { current: 0, peer: 1, history: 2, legacy: 3 };
-  conversations.sort((a,b) => rank[a.kind] - rank[b.kind]);
+  conversations.sort((a, b) => rank[a.kind] - rank[b.kind] || Number(b.isPrimary) - Number(a.isPrimary));
   return { conversations, tasks, leadGrants, dagEdges };
 }
 

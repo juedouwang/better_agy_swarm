@@ -226,6 +226,7 @@
       const snap = getSnap();
       if (!snap || !m) return false;
       if (snap.member && snap.member !== 'coordinator') return true;
+      if (m.killed || ['done', 'cancelled'].includes(m.taskState)) return false;
       if (snap.conversationId && m.sessionOwner && m.sessionOwner !== snap.conversationId) return true;
       return false;
     };

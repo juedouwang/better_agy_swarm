@@ -1256,19 +1256,21 @@
     };
   }
   document.addEventListener('click', ev => {
-    if (convMenuOpen && !ev.target.closest('#mb-conv-picker')) {
+    if (convMenuOpen && ev.target?.isConnected && !ev.target.closest('#mb-conv-picker')) {
       convMenuOpen = false;
       if (swarmId() && tab === 'feed') renderFeed();
     }
   });
   $('board').addEventListener('click', ev => {
     if (ev.target.closest('#mb-conv-trigger')) {
+      ev.stopPropagation();
       convMenuOpen = !convMenuOpen;
       if (swarmId()) renderFeed();
       return;
     }
     const pickConv = ev.target.closest('[data-pick-conv]');
     if (pickConv) {
+      ev.stopPropagation();
       activeConvId = pickConv.dataset.pickConv;
       convMenuOpen = false;
       feedMemberFilter = '';
